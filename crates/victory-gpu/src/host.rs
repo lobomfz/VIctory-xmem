@@ -584,6 +584,26 @@ fn sweep() {
     crate::resource::let_go_idle();
 }
 
+/// Whether the PC's memory shared with the card is over 80 % of its budget
+/// (asked at most every 100 ms): see [`HostList::worn`].
+pub(crate) fn shared_memory_pressed() -> bool {
+    static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = now_ms();
+    let at = AT.load(Ordering::Relaxed);
+    if (at == 0 || now.saturating_sub(at) >= 100)
+        && AT.compare_exchange(at, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        && let Some([_, _, budget, used]) = host().and_then(|h| h.video_memory())
+        && budget > 0
+    {
+        let pressed = used.saturating_mul(100) / budget >= 80;
+        if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
+            tracing::info!(used_mb = used >> 20, budget_mb = budget >> 20, pressed, "the PC's memory shared with the card");
+        }
+    }
+    PRESSED.load(Ordering::Relaxed)
+}
+
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
@@ -1398,6 +1418,8 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Resets since the list was made ([`HostList::worn`]).
+    resets: AtomicU32,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -4477,6 +4499,7 @@ impl Host {
                 coming: Mutex::default(),
                 arena_uses: Default::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                resets: AtomicU32::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6821,6 +6844,7 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.arena_uses.store(false,Ordering::Release);
+        self.resets.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() { self.gpuvm.lock().unwrap_or_else(|e| e.into_inner()).clear(); }
         self.changed_something();
@@ -6867,6 +6891,25 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// Whether this list has been reset often enough to be thrown away
+    /// rather than used again ([`crate::list`]'s pool). A command allocator
+    /// keeps the most memory it ever held until it is destroyed, and on AMD's
+    /// Windows driver that memory is the PC's memory shared with the card:
+    /// ~1,100 lists that each once recorded a heavy frame filled it (9 GB of
+    /// a 15.5 GB budget) and the device was removed with "Kernel memory
+    /// failure" (RX 6900 XT). After `VICTORY_LIST_RESETS_MOST` resets
+    /// (default 256), or 8 while that memory is over 80 % of its budget, the
+    /// list goes and a new one takes its place. (From crossducking/RAZDA4A-XEN
+    /// 7e9c3b90, its `max_resets`.)
+    pub(crate) fn worn(&self) -> bool {
+        static MOST: OnceLock<u32> = OnceLock::new();
+        let most = *MOST.get_or_init(|| {
+            std::env::var("VICTORY_LIST_RESETS_MOST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256)
+        });
+        let most = if shared_memory_pressed() { most.min(8) } else { most };
+        most != 0 && self.resets.load(Ordering::Relaxed) >= most
     }
 
     /// Something changed in this list that bringing a draw's textures and
