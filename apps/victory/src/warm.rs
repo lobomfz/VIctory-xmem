@@ -104,6 +104,9 @@ pub fn run(
     );
     let progress = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    // Made, but with no host pipeline (a shader that does not translate yet):
+    // not missing, and tried again next time.
+    let no_host = Mutex::new(HashSet::new());
     let done_out = Mutex::new(
         std::fs::OpenOptions::new()
             .create(true)
@@ -134,6 +137,9 @@ pub fn run(
             let mut state = lock(&state);
             state.0.push(ms);
             state.1 += usize::from(!there);
+            if !there {
+                lock(&no_host).insert(n);
+            }
             let count = state.0.len();
             let elapsed = began.elapsed();
             let timed = native.is_some() && {
@@ -172,9 +178,9 @@ pub fn run(
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
-    if native.is_some() {
+    if let Some(native) = native {
         let durable = if all.is_empty() {
-            native.unwrap()
+            native
         } else {
             known::artifacts(&dir)
         };
@@ -183,19 +189,24 @@ pub fn run(
             .lines()
             .filter_map(|l| l.split(' ').next())
             .collect();
+        let no_host = no_host.into_inner().unwrap_or_else(|e| e.into_inner());
         let missing = keys
             .iter()
-            .filter(|k| !durable.contains(k.as_str()) && !bad_now.contains(k.as_str()))
+            .enumerate()
+            .filter(|&(n, k)| {
+                !durable.contains(k.as_str()) && !bad_now.contains(k.as_str()) && !no_host.contains(&n)
+            })
             .count();
         anyhow::ensure!(
             missing == 0 || limit.is_some(),
             "{missing} native pipelines still missing; rerun play to resume"
         );
         println!(
-            "{} of {} native pipelines on disk ({} skipped as bad/hung)",
-            keys.len() - missing - bad_now.len(),
+            "{} of {} native pipelines on disk ({} skipped as bad/hung, {} with no host pipeline)",
+            keys.len().saturating_sub(missing + bad_now.len() + no_host.len()),
             keys.len(),
-            bad_now.len()
+            bad_now.len(),
+            no_host.len()
         );
     }
     Ok(())
