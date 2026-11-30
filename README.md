@@ -42,6 +42,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_FSR_4K=performance` | FSR 4 to 4K, after `./setup.sh fsr4` |
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
 | `MUTE=1` | No sound |
+| `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile of its `conf.toml` (`LSFG_PROCESS=<entry>` for lsfg-vk 1.0). Off by default |
 
 ## Patches
 

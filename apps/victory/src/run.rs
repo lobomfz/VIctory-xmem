@@ -51,6 +51,21 @@ pub fn run(
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // lsfg-vk (frame generation layer, on when run.sh was given LSFGVK_PROFILE or LSFG_PROCESS) for this
+    // process alone. The Windows-side environment set here is what Wine hands our children (pipeline
+    // workers, probes): their Vulkan devices have no swapchain (lsfg-vk 1.0 refuses those) and the layer
+    // would change their native pipeline key (`native_id`). This process's own Unix environment, which the
+    // Vulkan loader and the layer read, is left as it was.
+    if ["LSFGVK_PROFILE", "LSFG_PROCESS"].iter().any(|k| std::env::var_os(k).is_some()) {
+        // SAFETY: the first thing `run` does, before any thread of ours is started.
+        unsafe {
+            std::env::set_var("DISABLE_LSFGVK", "1");
+            std::env::set_var("DISABLE_LSFG", "1");
+            std::env::remove_var("LSFGVK_PROFILE");
+            std::env::remove_var("LSFG_PROCESS");
+            std::env::set_var("VICTORY_LSFG", "1");
+        }
+    }
     if execute {
         check_cpu_features()?;
     }
