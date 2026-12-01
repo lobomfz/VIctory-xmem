@@ -3220,7 +3220,7 @@ pub(crate) mod image_fence;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 pub mod node_test;
-mod panel;
+pub(crate) mod panel;
 mod place;
 pub(crate) mod rec;
 #[cfg(test)]

@@ -151,7 +151,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let map_id = super::read_map::file_id(&kept);
+    super::read_map::start();
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, map_id });
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -275,6 +277,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// The file's number in the read map.
+    map_id: u16,
 }
 
 /// A file as the workers read it: the handle the title opened, and one for
@@ -1470,10 +1474,10 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let files = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .files;
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let files = &file.files;
     let started = std::time::Instant::now();
+    super::read_map::reading();
     let (mut done, mut tries) = (0, 0);
     let result = loop {
         if done == out.len() {
@@ -1507,6 +1511,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    super::read_map::read(file.map_id, request.offset, out.len(), result.is_ok(), started.elapsed());
     result
 }
 

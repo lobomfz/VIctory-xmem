@@ -125,6 +125,8 @@ pub mod um;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use host::panel::{read_map_hit, read_map_loaded, read_map_miss, read_map_prefetch};
 /// `victory node-probe` (see `host::node_test`).
 #[cfg(windows)]
 pub use host::node_test::standalone as node_probe;

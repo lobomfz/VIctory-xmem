@@ -17,7 +17,7 @@
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, RECT};
@@ -50,7 +50,7 @@ const MODE_COMPACT: u8 = 2;
 
 /// Layout size in units. One unit is a sixth of a regular-font character's
 /// width on both axes, so the panel always scales evenly.
-const FULL_SIZE: (u32, u32) = (660, 216);
+const FULL_SIZE: (u32, u32) = (660, 228);
 const COMPACT_SIZE: (u32, u32) = (420, 66);
 /// Gap to both screen edges of whichever corner the panel sits in.
 const MARGIN: i32 = 12;
@@ -662,7 +662,49 @@ struct Snapshot {
     sys_avail: u64,
     commit_left: u64,
     mem_load_pct: u32,
+    read_map_active: bool,
+    read_map_bytes: u64,
+    read_map_pieces: u64,
+    read_map_hits: u64,
+    read_map_misses: u64,
+    read_map_hit_us: u64,
+    read_map_miss_us: u64,
+    read_map_reading_ms: u64,
+    read_map_reading_now: bool,
     bars_ms: Vec<f32>,
+}
+
+static RM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RM_BYTES: AtomicU64 = AtomicU64::new(0);
+static RM_PIECES: AtomicU64 = AtomicU64::new(0);
+static RM_HITS: AtomicU64 = AtomicU64::new(0);
+static RM_MISSES: AtomicU64 = AtomicU64::new(0);
+static RM_HIT_US: AtomicU64 = AtomicU64::new(0);
+static RM_MISS_US: AtomicU64 = AtomicU64::new(0);
+static RM_READING_MS: AtomicU64 = AtomicU64::new(0);
+static RM_READING_NOW: AtomicBool = AtomicBool::new(false);
+
+pub fn read_map_loaded(pieces: u64) {
+    RM_PIECES.store(pieces, Ordering::Relaxed);
+    RM_ACTIVE.store(true, Ordering::Release);
+}
+
+pub fn read_map_hit(us: u64, pieces: u64) {
+    RM_HITS.fetch_add(1, Ordering::Relaxed);
+    RM_HIT_US.fetch_add(us, Ordering::Relaxed);
+    RM_PIECES.store(pieces, Ordering::Relaxed);
+}
+
+pub fn read_map_miss(us: u64, pieces: u64) {
+    RM_MISSES.fetch_add(1, Ordering::Relaxed);
+    RM_MISS_US.fetch_add(us, Ordering::Relaxed);
+    RM_PIECES.store(pieces, Ordering::Relaxed);
+}
+
+pub fn read_map_prefetch(read_ahead_bytes: u64, reading_ms: u64, reading_now: bool) {
+    RM_BYTES.store(read_ahead_bytes, Ordering::Relaxed);
+    RM_READING_MS.store(reading_ms, Ordering::Relaxed);
+    RM_READING_NOW.store(reading_now, Ordering::Relaxed);
 }
 
 struct GdiSurface {
@@ -1162,7 +1204,7 @@ impl GdiSurface {
         self.text(
             self.font_reg,
             c1 + 3,
-            r(12) + 1,
+            r(13) + 1,
             col_w,
             "F3 hide  Shift+F3 compact",
             COL_DIM,
@@ -1170,7 +1212,7 @@ impl GdiSurface {
         self.text(
             self.font_reg,
             c3 + 3,
-            r(12) + 1,
+            r(13) + 1,
             col_w,
             "F3+Arrows move  F3+ +/-/0 size",
             COL_DIM,
@@ -1312,11 +1354,57 @@ impl GdiSurface {
             &format!("{:.0} us/f", s.overlay_us),
             COL_DIM,
         );
+        let (rm_val, rm_col, rm_cost, rm_cost_col) = if !s.read_map_active {
+            ("off".to_owned(), COL_DIM, "-".to_owned(), COL_DIM)
+        } else {
+            let total = s.read_map_hits + s.read_map_misses;
+            let hit_pct = if total > 0 {
+                s.read_map_hits as f64 * 100.0 / total as f64
+            } else {
+                0.0
+            };
+            let star = if s.read_map_reading_now { "*" } else { "" };
+            let val = if total > 0 {
+                format!(
+                    "{:.1} GB{star} ({:.0}% hit)",
+                    gb(s.read_map_bytes),
+                    hit_pct
+                )
+            } else {
+                format!(
+                    "{:.1} GB{star} ({} pcs)",
+                    gb(s.read_map_bytes),
+                    count(s.read_map_pieces)
+                )
+            };
+            let col = if s.read_map_reading_now {
+                COL_CYAN
+            } else if total == 0 || hit_pct >= 75.0 {
+                COL_GREEN
+            } else {
+                COL_AMBER
+            };
+            let hit_ms = if s.read_map_hits > 0 {
+                s.read_map_hit_us as f64 / (s.read_map_hits as f64 * 1e3)
+            } else {
+                0.0
+            };
+            let miss_ms = if s.read_map_misses > 0 {
+                s.read_map_miss_us as f64 / (s.read_map_misses as f64 * 1e3)
+            } else {
+                0.0
+            };
+            let bg_s = s.read_map_reading_ms as f64 / 1e3;
+            let cost = format!("{hit_ms:.2}/{miss_ms:.0}ms  {bg_s:.0}s bg");
+            (val, col, cost, COL_DIM)
+        };
+        self.kv(c3, r(5), col_w, "Read map", &rm_val, rm_col);
+        self.kv(c3, r(6), col_w, "Map cost", &rm_cost, rm_cost_col);
 
-        self.section(c3, r(6), col_w, "Process & System");
+        self.section(c3, r(7), col_w, "Process & System");
         self.kv(
             c3,
-            r(7),
+            r(8),
             col_w,
             "Private",
             &format!("{:.2} GB", gb(s.private_bytes)),
@@ -1324,7 +1412,7 @@ impl GdiSurface {
         );
         self.kv(
             c3,
-            r(8),
+            r(9),
             col_w,
             "Working set",
             &format!("{:.2} GB", gb(s.working_bytes)),
@@ -1346,7 +1434,7 @@ impl GdiSurface {
         };
         self.kv(
             c3,
-            r(9),
+            r(10),
             col_w,
             "System RAM",
             &format!(
@@ -1359,7 +1447,7 @@ impl GdiSurface {
         );
         self.kv(
             c3,
-            r(10),
+            r(11),
             col_w,
             "Available",
             &format!("{:.2} GB ({pressure})", gb(s.sys_avail)),
@@ -1367,7 +1455,7 @@ impl GdiSurface {
         );
         self.kv(
             c3,
-            r(11),
+            r(12),
             col_w,
             "Commit left",
             &format!("{:.1} GB", gb(s.commit_left)),
@@ -1695,7 +1783,11 @@ impl Panel {
         let adapter = self.adapter.get_or_insert_with(|| gpu_name(host)).clone();
 
         let mode_tag = if crate::pipeline::builder_runs() {
-            "xmem RT".to_owned()
+            if victory_shader::emit::host_bvh() {
+                "xmem HW-RT".to_owned()
+            } else {
+                "xmem SW-RT".to_owned()
+            }
         } else {
             "xmem".to_owned()
         };
@@ -1753,6 +1845,15 @@ impl Panel {
             sys_avail,
             commit_left,
             mem_load_pct,
+            read_map_active: RM_ACTIVE.load(Ordering::Acquire),
+            read_map_bytes: RM_BYTES.load(Ordering::Relaxed),
+            read_map_pieces: RM_PIECES.load(Ordering::Relaxed),
+            read_map_hits: RM_HITS.load(Ordering::Relaxed),
+            read_map_misses: RM_MISSES.load(Ordering::Relaxed),
+            read_map_hit_us: RM_HIT_US.load(Ordering::Relaxed),
+            read_map_miss_us: RM_MISS_US.load(Ordering::Relaxed),
+            read_map_reading_ms: RM_READING_MS.load(Ordering::Relaxed),
+            read_map_reading_now: RM_READING_NOW.load(Ordering::Relaxed),
             bars_ms,
         });
         self.changed = true;

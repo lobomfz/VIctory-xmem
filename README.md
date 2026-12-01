@@ -57,6 +57,8 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
 | `VICTORY_PLACED_COPIED=1` | Share GPU-written mips with compatible placed views, including views made after a copy. Off by default |
 | `VICTORY_KEEP_GPU_WRITTEN=1` | Preserve individual GPU-written mips through deferred title uploads. Enabled by `VICTORY_PLACED_COPIED=1` unless explicitly set to `0` |
+| `VICTORY_READ_MAP=` | Empty disables the DirectStorage read-ahead map (default `~/.cache/victory/read-map.txt` in `run.sh`) |
+| `VICTORY_PREFETCH_MB=40960` | MiB cap per session for background read-ahead prefetching into the OS page cache |
 | `MUTE=1` | No sound |
 
 The residency log includes the duration of the last pass and the number of
