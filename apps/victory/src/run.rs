@@ -68,7 +68,8 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    if execute {
+    // VICTORY_WARM=0 starts at once and builds pipelines at first use instead.
+    if execute && std::env::var("VICTORY_WARM").map_or(true, |v| v != "0") {
         victory_hle::known_pipelines::prepare_start()?;
     }
     let image = if let Some(preset) = fsr {

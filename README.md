@@ -26,7 +26,9 @@ Saves, caches and logs stay in `local/`.
 
 The first `play` prepares every pipeline from your dump before the game opens:
 several minutes and about 6 GiB of cache. If you interrupt it, run `play` again
-and it resumes.
+and it resumes. With `VICTORY_WARM=0` the game opens at once
+instead and each pipeline is made the first time it is drawn: missing
+geometry and stutter at first, less each run as the cache fills.
 
 Settings go after the mode, or in `run.conf`:
 
@@ -41,6 +43,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
 | `VICTORY_FSR_4K=performance` | FSR 4 to 4K, after `./setup.sh fsr4` |
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
+| `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
 | `MUTE=1` | No sound |
 
 ## Patches
