@@ -1856,6 +1856,74 @@ mod host {
         }
     }
 
+    /// Parses `VICTORY_KEYS`/`VICTORY_KEYS_WORLD` syntax
+    /// (`seconds:key`, `from-to:key` held, `from-to/step:key` repeated).
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn parse_script(list: &str) -> Vec<(Duration, Duration, u8)> {
+        const HOLD: Duration = Duration::from_millis(200);
+        const MOST: usize = 4096;
+        let mut keys = Vec::new();
+        for entry in list.split(',').filter(|entry| !entry.trim().is_empty()) {
+            let Some((at, key)) = entry.split_once(':') else {
+                continue;
+            };
+            let vk = match key.trim() {
+                "Enter" => 0x0D,
+                "Esc" => 0x1B,
+                "Tab" => 0x09,
+                "Back" => 0x08,
+                "Space" => 0x20,
+                "Shift" => 0xA0,
+                "Up" => 0x26,
+                "Down" => 0x28,
+                "Left" => 0x25,
+                "Right" => 0x27,
+                k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+                    k.as_bytes()[0].to_ascii_uppercase()
+                }
+                _ => continue,
+            };
+            let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
+            // `from-to/step`: repeat, rather than hold, across the span.
+            let (span, every) = match at.split_once('/') {
+                Some((span, step)) => {
+                    let Some(step) = time(step) else {
+                        continue;
+                    };
+                    (span, Some(step))
+                }
+                None => (at, None),
+            };
+            let (from, to) = match span.split_once('-') {
+                Some((from, to)) => {
+                    let (Some(from), Some(to)) = (time(from), time(to)) else {
+                        continue;
+                    };
+                    (from, to)
+                }
+                None => {
+                    let Some(at) = time(at) else {
+                        continue;
+                    };
+                    (at, at + HOLD)
+                }
+            };
+            if let Some(every) = every {
+                // A zero or sub-hold step would pile presses on one another;
+                // one press per hold is the closest useful.
+                let every = every.max(HOLD);
+                let mut at = from;
+                while at <= to && keys.len() < MOST {
+                    keys.push((at, at + HOLD, vk));
+                    at += every;
+                }
+            } else {
+                keys.push((from, to, vk));
+            }
+        }
+        keys
+    }
+
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             #[allow(unused_mut)]
@@ -2062,8 +2130,12 @@ mod host {
 
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
-    /// time), with or without focus. A key is a
-    /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Space`, `Shift`, `Up`, `Down`,
+    /// time), with or without focus. `<from>-<to>/<step>:<key>` presses it
+    /// every `<step>` seconds in that span, for title screens and menus that
+    /// ask again after the first press. A key is a
+    /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Space`, `Shift`,
+    /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
+    /// buttons).
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
     #[cfg(feature = "diagnostics")]
     fn scripted() -> Vec<u8> {
@@ -2087,18 +2159,7 @@ mod host {
             })
         }
         fn parse(name: &str) -> Keys {
-            let list = std::env::var(name).unwrap_or_default();
-            let keys = list.split(',').filter_map(|entry| {
-                let (at, key) = entry.split_once(':')?;
-                let vk = vk(key)?;
-                let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
-                let (from, to) = match at.split_once('-') {
-                    Some((from, to)) => (time(from)?, time(to)?),
-                    None => (time(at)?, time(at)? + Duration::from_millis(200)),
-                };
-                Some((from, to, vk))
-            });
-            keys.collect()
+            parse_script(&std::env::var(name).unwrap_or_default())
         }
         static SCRIPT: LazyLock<(Instant, Keys, Keys)> = LazyLock::new(|| {
             (
@@ -2143,7 +2204,9 @@ mod host {
     }
 
     /// Whether pads are read only while our window has focus
-    /// (`VICTORY_PAD_FOCUS=1`; off by default, as the console reads pads).
+    /// (`VICTORY_PAD_FOCUS=0` turns that off; on by default). The scripted
+    /// keys go through the same path, so an unfocused automated run needs
+    /// `VICTORY_PAD_FOCUS=0`.
     fn pad_needs_focus() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_PAD_FOCUS").is_none_or(|v| v != "0"))
@@ -2824,5 +2887,25 @@ mod tests {
         assert!(parse_one_pad(None));
         assert!(parse_one_pad(Some(OsStr::new("1"))));
         assert!(!parse_one_pad(Some(OsStr::new("0"))));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn key_script_parses_presses_and_repeats() {
+        use super::host::parse_script;
+        let keys = parse_script("20:Enter,30-32:Down,2-8/2:x,broken,99-:Enter");
+        assert_eq!(
+            keys,
+            vec![
+                (Duration::from_secs(20), Duration::from_millis(20_200), 0x0D),
+                (Duration::from_secs(30), Duration::from_secs(32), 0x28),
+                (Duration::from_secs(2), Duration::from_millis(2_200), 0x58),
+                (Duration::from_secs(4), Duration::from_millis(4_200), 0x58),
+                (Duration::from_secs(6), Duration::from_millis(6_200), 0x58),
+                (Duration::from_secs(8), Duration::from_millis(8_200), 0x58),
+            ]
+        );
+        assert!(parse_script("").is_empty());
+        assert!(parse_script("not-a-press").is_empty());
     }
 }

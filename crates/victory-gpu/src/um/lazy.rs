@@ -282,6 +282,15 @@ pub(super) fn untouched_seen(at: usize) -> Option<bool> {
     (e & (BOUND | EAGER | REAL | KEPT | ZAPPED) == BOUND).then_some(e & SEEN != 0)
 }
 
+/// Whether the card has been pointed at this page by address (`want` / `SEEN`),
+/// including eager write-combined pools and ranges `residency::heat` skips.
+pub(super) fn seen_by_card(at: usize) -> bool {
+    if at >= SPACE.1 {
+        return false;
+    }
+    wanted(at >> 16) || entry(at) & SEEN != 0
+}
+
 pub(crate) fn touches(at: usize, len: usize) -> bool {
     if !ACTIVE.load(Ordering::Relaxed) || at >= SPACE.1 || len == 0 {
         return false;

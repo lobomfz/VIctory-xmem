@@ -1390,7 +1390,12 @@ impl GpuWritten {
     /// Of the `count` subresources from `first` on, those that copies and
     /// resolves of submitted lists wrote: a bit each, the first one's bit 0.
     fn submitted_of(&self, first: u32, count: usize) -> u64 {
-        let written = self.submitted.load(std::sync::atomic::Ordering::Relaxed);
+        self.before_upload(first, count, 0)
+    }
+
+    fn before_upload(&self, first: u32, count: usize, earlier_in_submission: u64) -> u64 {
+        let written = self.submitted.load(std::sync::atomic::Ordering::Relaxed)
+            | earlier_in_submission;
         written.checked_shr(first).unwrap_or(0) & low_bits(count)
     }
 }
@@ -1402,6 +1407,10 @@ fn low_bits(count: usize) -> u64 {
     } else {
         (1 << count) - 1
     }
+}
+
+fn all_parts_spared(mask: u64, count: usize) -> bool {
+    (1..=64).contains(&count) && mask == low_bits(count)
 }
 
 /// Whether an upload of the levels from `first` on of `resource`, a texture
@@ -1484,8 +1493,17 @@ impl PreludeUpload {
         self.staging.memory()
     }
 
-    /// Called on the submitting thread after `self.staging.refresh()` has
-    /// completed for this submission. Returns `Some(first_upload)` when the
+    /// A refresh has no consumer if every part would be left out of the
+    /// upload. Include only copies in lists strictly before this one.
+    pub(crate) fn needs_refresh(&self, earlier_in_submission: u64) -> bool {
+        let parts = self.staging.footprints.len();
+        let first = self.staging.first - self.staging.level0;
+        let mask = self.copy.gpu_written.before_upload(first, parts, earlier_in_submission);
+        !all_parts_spared(mask, parts)
+    }
+
+    /// Called on the submitting thread once any needed staging refresh has
+    /// completed. Returns `Some(first_upload)` when the
     /// list's prelude must record `CopyTextureRegion` into `self.copy.texture`.
     pub(crate) fn finish_refresh(&mut self) -> Option<(bool, u32)> {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1507,7 +1525,7 @@ impl PreludeUpload {
         let parts = self.staging.footprints.len();
         let first = self.staging.first - self.staging.level0;
         self.spared = self.copy.gpu_written.submitted_of(first, parts);
-        if self.spared != 0 && self.spared == low_bits(parts) {
+        if all_parts_spared(self.spared, parts) {
             // (Not claimed: the staging buffer stays as it is for a host
             // copy made anew.)
             spared_upload(self, parts, parts);
@@ -2771,7 +2789,7 @@ mod prelude_upload_tests {
 
 #[cfg(test)]
 mod gpu_written_tests {
-    use super::{GpuWritten, low_bits, part_sent};
+    use super::{GpuWritten, all_parts_spared, low_bits, part_sent};
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
 
@@ -2808,6 +2826,29 @@ mod gpu_written_tests {
         written.submit(of_the_list);
         assert_eq!(written.submitted_of(0, 9), low_bits(9));
         assert!((0..9).all(|i| !part_sent(i, u32::MAX, low_bits(9))));
+    }
+
+    #[test]
+    fn staging_can_be_skipped_only_after_earlier_lists_cover_every_part() {
+        let written = texture(5, 1);
+        let mip0 = written.record(Some(0));
+        let mip1 = written.record(Some(1));
+        let mip2 = written.record(Some(2));
+        let mip3 = written.record(Some(3));
+        let mip4 = written.record(Some(4));
+        written.submit(mip1 | mip2);
+        // A prelude covers levels 1–3. Recording levels 0, 3 and 4
+        // elsewhere is insufficient until the relevant list is earlier.
+        assert!(!all_parts_spared(written.before_upload(1, 3, 0), 3));
+        assert!(!all_parts_spared(written.before_upload(1, 3, mip0 | mip4), 3));
+        assert!(all_parts_spared(written.before_upload(1, 3, mip3), 3));
+        written.submit(mip3);
+        assert!(all_parts_spared(written.before_upload(1, 3, 0), 3));
+        assert!(!all_parts_spared(written.before_upload(0, 5, mip0), 5));
+        assert!(all_parts_spared(written.before_upload(0, 5, mip0 | mip4), 5));
+        assert!(!all_parts_spared(0, 0));
+        assert!(all_parts_spared(u64::MAX, 64));
+        assert!(!all_parts_spared(u64::MAX, 65));
     }
 
     /// A texture streamed bigger (twelve levels): the title reads the three

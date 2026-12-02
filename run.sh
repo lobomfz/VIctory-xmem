@@ -116,6 +116,18 @@ avail=$((avail+${kept:-0}))
 # immediate swapping or fails shaders/warm; default to 2 GiB unless set.
 keep_free=${KEEP_FREE:-$(( total <= 18432 ? 2048 : 8192 ))}
 cap=$((avail-keep_free))
+# Play in a world does not fit in whatever is left after KEEP_FREE alone: a
+# 16 GiB-available machine with KEEP_FREE=12288 gave the title 4 GiB, it
+# swapped 3.5 GiB, and the frame the kernel could not pin ended the run.
+# Never cap play below the title's working set while that much (less 2 GiB
+# for the rest) is actually available; a warning still names the pressure.
+if [ "$mode" = play ]; then
+  want=${WANT_RAM:-12288}
+  safe=$((avail-2048))
+  (( safe > want )) && safe=$want
+  (( safe < 2048 )) && safe=2048
+  (( cap < safe )) && cap=$safe
+fi
 if (( cap < 2048 )); then
   if [ "$mode" != play ]; then echo "not enough free memory: $avail MiB available"; exit 1; fi
   cap=2048
@@ -146,7 +158,11 @@ cd "$root"
 case "$mode" in
   shaders) args=(shaders "$(win "$GAME/shaders.rpf")");;
   warm) args=(warm --used);;
-  play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
+  play)
+    read -r -a title_args <<< "${VICTORY_TITLE_ARGS:-}"
+    args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}")
+    if ((${#title_args[@]})); then args+=(-- "${title_args[@]}"); fi
+    ;;
 esac
 rm -f "$root/local/restart"
 if [ -n "${PROTON_DIR:-}" ]; then

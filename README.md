@@ -50,14 +50,19 @@ shell line before `run.sh` are cleared; put them after the mode instead:
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |
 | `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
 | `VICTORY_AMBIENT_ALPHA=1` | Dust and particles indoors: their light volume is held to this multiple of the light around, so the walls' sky light does not turn them into white specks and haze (0: the title's own) |
-| `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
+| `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card; `wc`: pages move only in pools the title maps write-combined, every other pool stays whole in RAM |
 | `VICTORY_PAGE_PASS_MS`, `VICTORY_PAGE_MOVE_MB` | Paging interval and pass budget, default 400 ms and 32 MiB |
 | `VICTORY_PAGE_ADAPTIVE=1` | Adjust the discretionary page budget using migration time and render-thread present intervals |
+| `VICTORY_PAGE_YIELD_PCT=78` | Opt-in: above this share of the card, cold pages not seen by the card yield early, down to 3 points below, while GTT has headroom (off by default) |
 | `VICTORY_PAGE_SAMPLE=1`, `VICTORY_LOOP_PROBE=<shader hash prefix>` | Sample pages visited by a selected BVH traversal shader in a diagnostics build |
 | `VICTORY_POOL_MOVE=1` | Drain occupied texture blocks under VRAM pressure |
 | `VICTORY_CARD_PULL=0` | The CPU reads title memory on the card itself; `1`: always by the card's copies. Unset, copies only where the CPU reads it under 1000 MB/s (the log's `unified memory: the CPU reads` line says how fast) |
 | `VICTORY_PAGES_SEEN=1` | Also move to the card title pages it was only shown, never read hot (off: they filled VRAM at 8 MB/s) |
-| `KEEP_FREE=4096` | MiB of RAM left to the rest of the system (default 8192); the game gets what is available less this, and stutters under 12 GiB |
+| `KEEP_FREE=4096` | MiB of RAM left to the rest of the system (default 8192); the game gets what is available less this. A play session is never capped below its 12 GiB working set while that much (less 2 GiB) is available |
+| `VICTORY_CARD_KEPT_MB=6144` | MiB of the card kept free for the host (textures, swap chain, other programs); the title may page the rest. Unset: 12 GiB kept, but the title keeps at least 30 % of the card (3.7 GiB on a 12 GB card, 4.8 GiB on 16 GB, 12 GiB on 24 GB); 9216 leaves a 12 GB card's title about 3 GiB |
+| `VICTORY_UM_CARD_MB=4096` | MiB of the card the title may hold, named directly; wins over `VICTORY_CARD_KEPT_MB` when both are set |
+| `VICTORY_TEXTURE_ROOM_CAP_PERCENT=86`, `VICTORY_TEXTURE_ROOM_PERCENT=82` | Share of the VRAM budget above which no new host textures are made (defaults 92 and 86). Lower leaves room for the display framebuffer; 92 % on a 12 GB card with frame generation could not pin one. 86/82 left ~2 GB free and the fewest neutral-texture frames in the 4-minute runs |
+| `VICTORY_VRAM_BUDGET_MB=8192` | MiB the host's budget-led choices count on instead of the system's budget; unset uses the system's |
 | `VICTORY_FSR_4K=performance` | FSR 4 (quality, balanced or performance) to `VICTORY_OUTPUT`, 4K unless set, after `./setup.sh fsr4` |
 | `VICTORY_FIDELITYFX_FRAMEGEN=1` | AMD frame generation (FSR 3.1) on top of `VICTORY_FSR_4K`. An interface the title presents on a plane of its own stays sharp; otherwise it is interpolated with the scene |
 | `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1` | With `VICTORY_FIDELITYFX_FRAMEGEN=1`: frame generation without AMD's proxy swap chain. The frames are generated and presented on VIctory's own queue, the real one about half a frame after the generated one, so the proxy's second queue does not share the card's only graphics queue with the game (RADV). Off by default; the log's `stats: fg_direct` line counts the presents and where the real frames landed |
@@ -65,12 +70,14 @@ shell line before `run.sh` are cleared; put them after the mode instead:
 | `VICTORY_UI_PLANE=3840x2160` | Separate 4K HUD plane, including with host FSR |
 | `VICTORY_FSR_HOST=1` | FSR 4 for the title's own upscaling at its own sizes, any profile (Series S: 720p to 1080p), after `./setup.sh fsr4` |
 | `VICTORY_PRESENT_TIMING=1` | Log time spent in Present, successful render presents, SDK-generated frames and DXGI display timestamps where available |
-| `VICTORY_LATE_FENCE=1` | Submit behind in-flight cross-queue fences instead of draining on the CPU; helps some 1% lows |
+| `VICTORY_LATE_FENCE=1` | Opt-in: let a queue wait on a fence that the flights already sent will signal, instead of stalling the sender thread for the GPU to drain |
+| `VICTORY_LIST_RESETS_MOST=256` | A host command list reset this often is let go instead of reused: its allocator keeps the most memory it ever held (0: never; 8 while the PC's shared memory is over 80 % of its budget) |
 | `VICTORY_LOD_SCALE=0.35` | How far detailed models reach: 1.0 (the title's) is 1,000 m, 0.1 is 145 m. 0.05 to 1.0; fewer draws, more pop-in |
 | `VICTORY_SMALL_CULL=2.5` | Small objects go sooner the higher it is (the title's 1.0; 0.25 to 128) |
 | `VICTORY_VEHICLE_LOD_BIAS=0.5` | Simpler distant vehicles the higher it is (the title's 0.0; -2 to 4) |
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
 | `VICTORY_SKIP_INTRO=1` | Skip only the intro movie, straight to the menu (the other movies play) |
+| `VICTORY_TITLE_ARGS=-skipToIIS` | Arguments for the title itself, passed after `--` (space-separated). The title recognises `-skipToIIS` to skip its intro/menu sequence |
 | `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
 | `VICTORY_PLACED_COPIED=1` | Share GPU-written mips with compatible placed views, including views made after a copy. Off by default |
 | `VICTORY_KEEP_GPU_WRITTEN=1` | Preserve individual GPU-written mips through deferred title uploads. Enabled by `VICTORY_PLACED_COPIED=1` unless explicitly set to `0` |
@@ -146,6 +153,58 @@ To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=63`
 for the default passes and `VICTORY_SHADER_OPT=191` to add the experimental
 pass. The shader cache keys include this setting. Compare the same capture
 with warm pipelines and check both the resulting image and GPU frame time.
+
+### Automated start (diagnostics build)
+
+`VICTORY_KEYS` scripts the stand-in pad and keyboard for hands-free runs. It
+is compiled into diagnostics builds only (`PROFILE=diag ./build.sh`):
+
+```sh
+VICTORY_KEYS=20:Enter              # one 0.2 s press 20 s after input starts
+VICTORY_KEYS=20:Enter,40:Down      # two presses
+VICTORY_KEYS=20-22:Enter           # held from 20 s to 22 s
+VICTORY_KEYS=2-50/2:Enter          # one 0.2 s press every 2 s from 2 s to 50 s
+```
+
+A key is a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
+`Left`, `Right`; `Enter` is the stand-in pad's A. The timing starts at the
+first pad poll, not when the title window appears, so leave a few seconds of
+margin. `VICTORY_KEYS_WORLD` uses the frame clock instead. `VICTORY_PAD_FOCUS=0`
+reads pads (and so scripted keys) without window focus; the default reads
+them only while our window is focused, as a console does.
+
+The start screen waits for A, so one press is enough. Repeated presses at
+the wrong moment are menu input: they can select another row (including
+quit), which is why the sample is a single press. When the title asks again
+(an account or profile screen), a repeated press is what gets through:
+`VICTORY_KEYS=20:Enter,40-120/5:Enter` keeps confirming after the first one.
+`-skipToIIS` is the title's own argument for its intro sequence; pass it
+with `VICTORY_TITLE_ARGS=-skipToIIS`. Upstream's `VICTORY_SKIP_INTRO=1`
+skips only the intro movie and lets every other movie play. Keep
+`VICTORY_SKIP_BINK` unset with it: `VICTORY_SKIP_BINK=1` also skips
+one-time in-world movies, and a skipped safehouse TV leaves its surface
+green. `run.sh` prefers the release binary,
+which does not compile the key script: for an automated run name the
+diagnostic binary, e.g.
+`EXE=target/x86_64-pc-windows-msvc/diag/victory.exe ./run.sh play`.
+
+### Automated benchmarks
+
+`tools/bench-keys.sh` runs one configuration unattended with the diagnostic
+build, `VICTORY_KEYS` from `run.conf` and a 240 s timeout (the systemd scope
+is stopped afterwards):
+
+```sh
+PROFILE=diag ./build.sh build
+tools/bench-keys.sh BASE
+tools/bench-keys.sh POOL VICTORY_POOL_MOVE=1
+BENCH_SECONDS=300 tools/bench-keys.sh PAGE VICTORY_PAGE_PASS_MS=300 VICTORY_PAGE_MOVE_MB=64
+```
+
+Each run writes `local/bench-<label>.log`. Compare the last ten
+`stats: frame times` lines, not the first: the world-entry frame is a
+one-time load spike. The diagnostic build is somewhat slower than release;
+use it for A/B decisions, not as the final FPS figure.
 
 ### Compare an Xbox frame with a Victory recording
 

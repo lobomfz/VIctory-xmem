@@ -245,6 +245,24 @@ static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
 
 const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
+/// The least share of the card the title keeps when nothing else is asked.
+/// The 12 GiB host default above leaves a 12 GB card's title 1 GiB, which
+/// paged under pressure; 30 % gave the tested 12 GB card 3.7 GiB and left
+/// the host's textures, frame generation and display about 8.6 GiB.
+const CARD_FOR_TITLE_SHARE: u64 = 30;
+/// The least the title may hold on the card, whatever is kept for the host
+/// (`VICTORY_CARD_KEPT_MB` set near the card's size).
+const CARD_FOR_TITLE_MIN: u64 = 256 << 20;
+
+/// The default room: 12 GiB kept for the host, but never less than 30 % of
+/// the card (or [`CARD_FOR_TITLE_AT_LEAST`] on a small one).
+fn title_room_default(reached: u64) -> u64 {
+    let share = (reached / 100).saturating_mul(CARD_FOR_TITLE_SHARE);
+    reached
+        .saturating_sub(CARD_KEPT_FOR_HOST)
+        .max(share.max(CARD_FOR_TITLE_AT_LEAST))
+        .min(reached)
+}
 
 const PAGES: usize = 1 << 21;
 static COVER: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
@@ -494,6 +512,29 @@ fn symbol<T: Copy>(library: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
     Some(unsafe { std::mem::transmute_copy(&at) })
 }
 
+/// The card's room for title memory: the bytes of the card the title's
+/// paged and write-combined allocations may hold.
+///
+/// `VICTORY_UM_CARD_MB` names that room directly and wins when both are set.
+/// `VICTORY_CARD_KEPT_MB` names instead what stays free for the host (our
+/// textures, the swap chain, other programs); the room is the rest of the
+/// card. Unset, the room is the card less [`CARD_KEPT_FOR_HOST`], but never
+/// under [`CARD_FOR_TITLE_AT_LEAST`]. Both are clamped to the card and keep
+/// at least [`CARD_FOR_TITLE_MIN`] for the title.
+fn title_room(reached: u64, kept: Option<u64>, room: Option<u64>) -> (u64, &'static str) {
+    let clamp = |bytes: u64| bytes.clamp(CARD_FOR_TITLE_MIN.min(reached), reached);
+    if let Some(room) = room {
+        return (clamp(room), "VICTORY_UM_CARD_MB");
+    }
+    if let Some(kept) = kept {
+        return (clamp(reached.saturating_sub(kept)), "VICTORY_CARD_KEPT_MB");
+    }
+    (
+        title_room_default(reached),
+        "default",
+    )
+}
+
 fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
     let kinds = &memory.kinds[..memory.types as usize];
     let kind = kinds
@@ -507,12 +548,25 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
-    Some((
-        kind as u32,
-        reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
-            .max(CARD_FOR_TITLE_AT_LEAST),
-    ))
+    let asked = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
+    };
+    let (limit, how) = title_room(
+        reached,
+        asked("VICTORY_CARD_KEPT_MB"),
+        asked("VICTORY_UM_CARD_MB"),
+    );
+    tracing::info!(
+        card_mb = limit >> 20,
+        reached_mb = reached >> 20,
+        default_mb = title_room_default(reached) >> 20,
+        how,
+        "unified memory: the card's room for title memory"
+    );
+    Some((kind as u32, limit))
 }
 
 fn load() -> Option<Um> {
@@ -822,11 +876,25 @@ impl Um {
     fn paging(&self) -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            if std::env::var_os("VICTORY_PAGES").is_some_and(|v| v == "0") {
+            let mode = residency::mode();
+            if mode == residency::Moves::None {
                 tracing::info!("unified memory: VICTORY_PAGES=0, each pool stays where it starts");
                 return false;
             }
             let moves = self.pages_move();
+            if moves && mode == residency::Moves::Combined {
+                tracing::info!(
+                    "unified memory: VICTORY_PAGES=wc, pages move between the PC's memory and the card only in the pools the title maps write-combined; every other pool stays in the PC's memory"
+                );
+            }
+            if moves {
+                if let Some(pct) = residency::yield_pct() {
+                    tracing::info!(
+                        pct,
+                        "unified memory: VICTORY_PAGE_YIELD_PCT={pct}, cold pages not seen by the card yield above {pct}% VRAM when GTT has headroom"
+                    );
+                }
+            }
             if !moves {
                 tracing::warn!(
                     "unified memory: the driver does not move single pages of title memory between the PC's memory and the card (an older RADV than setup.sh builds now): each pool stays where it starts"
@@ -1837,6 +1905,38 @@ pub(crate) fn line() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_title_room_follows_the_card_and_the_switches() {
+        const CARD: u64 = 12 * (1 << 30) + (781 << 20);
+        const GIB: u64 = 1 << 30;
+        // Unset: 12 GiB kept for the host, but never under 30 % of the card.
+        assert_eq!(
+            title_room(CARD, None, None).0,
+            (CARD / 100) * CARD_FOR_TITLE_SHARE
+        );
+        // A small card also keeps its 30 % floor rather than the 12 GiB rule.
+        assert_eq!(
+            title_room(8 * GIB, None, None).0,
+            (8 * GIB / 100) * CARD_FOR_TITLE_SHARE
+        );
+        // 6 GiB kept for the host leaves the rest of a 12 GiB card.
+        assert_eq!(
+            title_room(CARD, Some(6 * GIB), None),
+            (CARD - 6 * GIB, "VICTORY_CARD_KEPT_MB")
+        );
+        // The direct room wins when both are set.
+        assert_eq!(
+            title_room(CARD, Some(6 * GIB), Some(4 * GIB)),
+            (4 * GIB, "VICTORY_UM_CARD_MB")
+        );
+        // Keeping nearly the whole card still leaves the title something.
+        assert_eq!(title_room(CARD, Some(100 * GIB), None).0, CARD_FOR_TITLE_MIN);
+        // More than the card is the card.
+        assert_eq!(title_room(CARD, Some(0), Some(100 * GIB)).0, CARD);
+        // A big card keeps the same 12 GiB for the host, as before.
+        assert_eq!(title_room(24 * GIB, None, None).0, 12 * GIB);
+    }
 
     /// How fast the processor reads the card's memory each way
     /// ([`crate::safecopy::calibrate`], on 4 MiB of it), and which way

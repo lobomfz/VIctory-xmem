@@ -63,7 +63,9 @@ VICTORY_BVH_HARDWARE=
 # choices: 0|0.5|1|2|4
 VICTORY_AMBIENT_ALPHA=1
 
-# Title memory paging (0: memory stays where it starts, RAM or card).
+# Title memory paging (0: memory stays where it starts, RAM or card; wc: only
+# write-combined pools move, the others stay whole in RAM).
+# choices: 1|0|wc
 VICTORY_PAGES=
 
 # Paging interval in ms.
@@ -77,6 +79,11 @@ VICTORY_PAGE_MOVE_MB=32
 # Adjust the paging budget using migration time and present intervals.
 VICTORY_PAGE_ADAPTIVE=
 
+# Above this share of the card, cold pages the card never saw yield early,
+# while the PC's memory shared with the card has headroom (off: 0).
+# choices: 0|78|85
+VICTORY_PAGE_YIELD_PCT=
+
 # Drain occupied texture blocks under VRAM pressure.
 VICTORY_POOL_MOVE=
 
@@ -88,8 +95,36 @@ VICTORY_CARD_PULL=
 VICTORY_PAGES_SEEN=
 
 # MiB of RAM left to the rest of the system; the game stutters under 12 GiB.
+# A play session is never capped below that working set while it (less 2 GiB)
+# is actually available, even if KEEP_FREE alone would leave less.
 # choices: 2048|4096|8192|12288
 KEEP_FREE=8192
+
+# MiB of the card kept free for the host (our textures, the swap chain, other
+# programs); the title may put the rest of the card's memory to its own pages,
+# write-combined buffers and mirrors. Unset: 12 GiB kept, but the title keeps
+# at least 30 % of the card (3.7 GiB on a 12 GB card; 6144 leaves it 6 GiB).
+# choices: 2048|4096|6144|8192
+VICTORY_CARD_KEPT_MB=
+
+# MiB of the card the title may hold, named directly. Wins over
+# VICTORY_CARD_KEPT_MB when both are set. Unset: as above.
+# choices: 1024|2048|4096|6144
+VICTORY_UM_CARD_MB=
+
+# Share of the card's VRAM budget in use above which no new host textures are
+# made, and the same with texture blocks' free space taken off (50 to 97;
+# defaults 92 and 86). On a 12 GB card with frame generation, 92 % left about
+# 1.1 GB free and the kernel could not pin a display framebuffer; 86 and 82
+# keep roughly 2 GB free, 82 and 78 about 2.5 GB.
+# choices: 78|80|82|86|92
+VICTORY_TEXTURE_ROOM_CAP_PERCENT=
+VICTORY_TEXTURE_ROOM_PERCENT=
+
+# MiB the card's budget-led choices (textures, staging, mip caps) count on,
+# in place of the budget the system reports. Unset: the system's.
+# choices: 6144|7168|8192|10240
+VICTORY_VRAM_BUDGET_MB=
 
 # FSR 4 to the output size (needs ./setup.sh fsr4).
 # choices: quality|balanced|performance
@@ -112,9 +147,14 @@ VICTORY_FSR_HOST=
 # Log time spent in Present and DXGI display timestamps.
 VICTORY_PRESENT_TIMING=
 
-# Submit behind in-flight cross-queue fences instead of draining on the CPU.
+# Let a queue wait on a fence the flights already sent will signal, instead of
+# stalling the sender thread until the GPU drains.
 VICTORY_LATE_FENCE=
 
+# A host command list reset this often is let go instead of reused: its
+# allocator keeps the most memory it ever held (0: never).
+# choices: 0|64|256|1024
+VICTORY_LIST_RESETS_MOST=
 # How far detailed models reach (0.05 to 1.0; lower: fewer draws, more pop-in).
 # choices: 0.05|0.1|0.15|0.25|0.35|0.5|0.75|1.0
 VICTORY_LOD_SCALE=1.0
@@ -183,6 +223,11 @@ VICTORY_WORLD_DIST_SCALE=
 # Skip the title's one-time movies; all: the looping menu backgrounds too.
 # choices: 1|all
 VICTORY_SKIP_BINK=
+
+# Arguments for the title itself, passed after `--` (space-separated). The
+# title recognises `-skipToIIS` (skip its intro/menu sequence); a run that
+# relaunches itself passes them on.
+VICTORY_TITLE_ARGS=
 
 # Skip only the intro movie, straight to the menu (the other movies play).
 VICTORY_SKIP_INTRO=

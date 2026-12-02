@@ -24,6 +24,7 @@ const ALLOWED_NAMES: &[&str] = &[
     ".editorconfig",
     ".victory-root",
     "pre-commit",
+    "run.conf.default",
     "LICENSE",
     "LICENSE-MIT",
     "LICENSE-APACHE",

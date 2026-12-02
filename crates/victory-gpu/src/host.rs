@@ -350,6 +350,33 @@ fn sweep() {
     crate::resource::let_go_idle();
 }
 
+/// Whether the PC's memory shared with the card is over 80 % of its budget
+/// (asked at most every 100 ms): see [`HostList::worn`].
+pub(crate) fn shared_memory_pressed() -> bool {
+    static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = now_ms();
+    let at = AT.load(Ordering::Relaxed);
+    if (at == 0 || now.saturating_sub(at) >= 100)
+        && AT
+            .compare_exchange(at, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        && let Some([_, _, budget, used]) = host().and_then(|h| h.video_memory())
+        && budget > 0
+    {
+        let pressed = used.saturating_mul(100) / budget >= 80;
+        if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
+            tracing::info!(
+                used_mb = used >> 20,
+                budget_mb = budget >> 20,
+                pressed,
+                "the PC's memory shared with the card"
+            );
+        }
+    }
+    PRESSED.load(Ordering::Relaxed)
+}
+
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
@@ -1230,6 +1257,8 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Resets since the list was made ([`HostList::worn`]).
+    resets: std::sync::atomic::AtomicU32,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -3592,6 +3621,7 @@ impl Host {
                 coming: Mutex::default(),
                 arena_uses: Default::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                resets: std::sync::atomic::AtomicU32::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -4681,6 +4711,7 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.arena_uses.store(false, Ordering::Release);
+        self.resets.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             self.gpuvm.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -4751,6 +4782,32 @@ impl HostList {
     /// refreshed.
     pub(crate) fn changed_something(&self) {
         self.epoch.store(next_epoch(), Ordering::Relaxed);
+    }
+
+    /// Whether this list has been reset often enough to be thrown away
+    /// rather than used again ([`crate::list`]'s pool). A command allocator
+    /// keeps the most memory it ever held until it is destroyed, and on AMD's
+    /// Windows driver that memory is the PC's memory shared with the card:
+    /// ~1,100 lists that each once recorded a heavy frame filled it (9 GB of
+    /// a 15.5 GB budget) and the device was removed with "Kernel memory
+    /// failure" (RX 6900 XT). After `VICTORY_LIST_RESETS_MOST` resets
+    /// (default 256), or 8 while that memory is over 80 % of its budget, the
+    /// list goes and a new one takes its place. (From crossducking/RAZDA4A-XEN
+    /// 7e9c3b90, its `max_resets`.)
+    pub(crate) fn worn(&self) -> bool {
+        static MOST: OnceLock<u32> = OnceLock::new();
+        let most = *MOST.get_or_init(|| {
+            std::env::var("VICTORY_LIST_RESETS_MOST")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(256)
+        });
+        let most = if shared_memory_pressed() {
+            most.min(8)
+        } else {
+            most
+        };
+        most != 0 && self.resets.load(Ordering::Relaxed) >= most
     }
 
     /// See [`HostList::changed_something`].
@@ -6106,7 +6163,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(upload) => {
-                    if batch.texture_due(&upload.staging) {
+                    if upload.needs_refresh(0) && batch.texture_due(&upload.staging) {
                         batch.due.push(upload.staging.clone());
                     }
                     textures.push(upload.clone());
@@ -6390,16 +6447,16 @@ struct ListFront {
     copies: Vec<(usize, usize, usize)>,
     /// A copy the list refreshes, by address.
     shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)>,
-    /// The textures to bring up to date, in order.
-    textures: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// The texture steps to consider, in order.
+    textures: Vec<usize>,
 }
 
 /// A list's part of [`front_spans`] ([`ListFront`]).
 fn list_front(steps: &[Step]) -> ListFront {
     let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
-    let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
+    let mut staged = Vec::new();
     let mut refreshed: ByCopy<()> = ByCopy::default();
-    let touches = steps.iter().filter_map(|step| match step {
+    let touches = steps.iter().enumerate().filter_map(|(i, step)| match step {
         Step::Refresh(shadow, from, len) => {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if refreshed.insert(key, ()).is_none() {
@@ -6407,8 +6464,8 @@ fn list_front(steps: &[Step]) -> ListFront {
             }
             Some((key, *from, *from + *len))
         }
-        Step::Texture(upload) => {
-            staged.push(upload.staging.clone());
+        Step::Texture(_) => {
+            staged.push(i);
             None
         }
         _ => None,
@@ -6491,6 +6548,19 @@ impl Batch {
             .insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
     }
 
+    fn plan_texture(
+        &mut self,
+        upload: &crate::texture::PreludeUpload,
+        earlier: &ByCopy<u64>,
+        due: &mut Vec<std::sync::Arc<crate::texture::Staging>>,
+    ) {
+        let copy = std::sync::Arc::as_ptr(&upload.copy) as usize;
+        let written = earlier.get(&copy).copied().unwrap_or(0);
+        if upload.needs_refresh(written) && self.texture_due(&upload.staging) {
+            due.push(upload.staging.clone());
+        }
+    }
+
     /// Before a step that writes title memory: pending refreshes are done
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
@@ -6504,6 +6574,13 @@ impl Batch {
     fn refresh_front(&mut self, runs: &[&HostList]) {
         let mut planning = crate::timeline::span("refreshes in front: the steps gathered");
         let mut due = Vec::new();
+        let mut earlier: ByCopy<u64> = ByCopy::default();
+        let remember = |deferred: &Deferred, earlier: &mut ByCopy<u64>| {
+            // These copies run in the body, after this list's uploads.
+            for (copy, written) in &deferred.copied_into {
+                *earlier.entry(std::sync::Arc::as_ptr(copy) as usize).or_default() |= written;
+            }
+        };
         // Renderer port #6: each list's part made on the threads beside, and
         // joined here in order (`list_front`, `join_fronts`): one submission
         // a frame has most of the frame's steps, 3-6 ms of this alone (run
@@ -6544,12 +6621,14 @@ impl Batch {
                         .unwrap_or_default()
                 })
                 .collect();
-            for front in &fronts {
-                for staging in &front.textures {
-                    if self.texture_due(staging) {
-                        due.push(staging.clone());
+            for (list, front) in runs.iter().zip(&fronts) {
+                let deferred = list.deferred();
+                for &i in &front.textures {
+                    if let Some(Step::Texture(upload)) = deferred.copies.get(i) {
+                        self.plan_texture(upload, &earlier, &mut due);
                     }
                 }
+                remember(&deferred, &mut earlier);
             }
             let spans = join_fronts(fronts.iter());
             self.refresh_spans(spans, due, planning);
@@ -6558,8 +6637,9 @@ impl Batch {
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
         for list in runs {
+            let deferred = list.deferred();
             let mut last = 0;
-            for step in &list.deferred().copies {
+            for step in &deferred.copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -6569,14 +6649,11 @@ impl Batch {
                         }
                         touches.push((key, *at, *at + *len));
                     }
-                    Step::Texture(upload) => {
-                        if self.texture_due(&upload.staging) {
-                            due.push(upload.staging.clone());
-                        }
-                    }
+                    Step::Texture(upload) => self.plan_texture(upload, &earlier, &mut due),
                     _ => {}
                 }
             }
+            remember(&deferred, &mut earlier);
         }
         planning.next("refreshes in front: the spans");
         let spans: Vec<_> = front_spans(touches.into_iter())
@@ -7257,12 +7334,36 @@ struct Meter {
     last_present: windows::core::HRESULT,
     since: crate::clock::Instant,
     frames: u32,
+    /// The last present, for the frame times' distribution (1% and 0.1%
+    /// lows are in the five-second line; the window is the last
+    /// [`FRAME_TIMES`] presents).
+    last_frame: Option<crate::clock::Instant>,
+    frame_times_ms: std::collections::VecDeque<f32>,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
     logged: crate::clock::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+}
+
+/// Presents kept for the frame-time distribution: 4,096, some 68 s at 60 Hz
+/// (and enough for a stable 0.1% low: the last four of them).
+const FRAME_TIMES: usize = 4096;
+
+/// The 1% and 0.1% lows (frame rates of the worst 1% and 0.1% of `times`,
+/// in ms), the worst frame time and the number of samples. Sorts `times`.
+fn frame_lows(times: &mut [f32]) -> (f64, f64, f64, usize) {
+    times.sort_unstable_by(f32::total_cmp);
+    let at = |quantile: f64| {
+        if times.is_empty() {
+            return 0.0;
+        }
+        let index = ((times.len() as f64 * quantile).floor() as usize).min(times.len() - 1);
+        1000.0 / f64::from(times[index]).max(0.001)
+    };
+    let worst = times.last().map_or(0.0, |&ms| f64::from(ms));
+    (at(0.99), at(0.999), worst, times.len())
 }
 
 impl Meter {
@@ -7272,6 +7373,8 @@ impl Meter {
             last_present: windows::Win32::Foundation::S_OK,
             since: now,
             frames: 0,
+            last_frame: None,
+            frame_times_ms: std::collections::VecDeque::with_capacity(FRAME_TIMES + 8),
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -7301,6 +7404,19 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        // The time since the last present, for the distribution of the
+        // five-second line. A gap over five seconds is a paused or hidden
+        // window, not a frame time.
+        let now = crate::clock::Instant::now();
+        if let Some(last) = self.last_frame.replace(now) {
+            let ms = now.saturating_duration_since(last).as_secs_f64() * 1e3;
+            if (0.05..=5000.0).contains(&ms) {
+                if self.frame_times_ms.len() >= FRAME_TIMES {
+                    self.frame_times_ms.pop_front();
+                }
+                self.frame_times_ms.push_back(ms as f32);
+            }
+        }
         crate::texture::action_memory::line();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
@@ -7331,6 +7447,13 @@ impl Meter {
         if five {
             self.logged = crate::clock::Instant::now();
         }
+        // The frame-time distribution of the last FRAME_TIMES presents: the
+        // 1% and 0.1% lows are the frame rates of its worst 1% and 0.1%,
+        // not another average that hides the spikes.
+        let distribution = five.then(|| {
+            let mut sorted: Vec<f32> = self.frame_times_ms.iter().copied().collect();
+            frame_lows(&mut sorted)
+        });
         #[cfg(feature = "diagnostics")]
         let copy_stats_frames = if five {
             std::mem::take(&mut self.copy_stats_frames) as f64
@@ -7571,6 +7694,25 @@ impl Meter {
                 heap_buffer_ms = crate::two(picked_ms),
                 "frame"
             );
+            if let Some((low_1pct, low_0_1pct, worst_ms, samples)) =
+                distribution.filter(|&(_, _, _, samples)| samples > 0)
+            {
+                let [vram_budget, vram_used, _, shared_used] = crate::host::host()
+                    .and_then(|h| h.video_memory())
+                    .unwrap_or_default();
+                tracing::info!(
+                    target: "stats",
+                    fps_1pct_low = crate::two(low_1pct),
+                    fps_0_1pct_low = crate::two(low_0_1pct),
+                    frame_ms_1pct_low = crate::two(1000.0 / low_1pct.max(0.001)),
+                    frame_ms_worst = crate::two(worst_ms),
+                    samples,
+                    vram_used_mb = vram_used >> 20,
+                    vram_budget_mb = vram_budget >> 20,
+                    shared_used_mb = shared_used >> 20,
+                    "frame times"
+                );
+            }
             let native =
                 [0, 1, 2].map(|i| crate::device::NATIVE_COMPUTE[i].load(Ordering::Relaxed));
             let graphics =
@@ -9727,5 +9869,29 @@ fn long_frame() {
                 "long frame"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_time_tests {
+    use super::frame_lows;
+
+    #[test]
+    fn the_lows_are_the_worst_frames_not_another_average() {
+        // 99 frames of 10 ms and one of 100 ms: the 1% low is the spike.
+        let mut times = vec![10.0f32; 99];
+        times.push(100.0);
+        let (low_1, low_0_1, worst, samples) = frame_lows(&mut times);
+        assert_eq!(samples, 100);
+        assert_eq!(low_1, 10.0);
+        assert_eq!(low_0_1, 10.0);
+        assert_eq!(worst, 100.0);
+        // A steady 60 Hz reads as 60 at both lows.
+        let mut steady = vec![1000.0 / 60.0; 600];
+        let (low_1, low_0_1, _, _) = frame_lows(&mut steady);
+        assert!((low_1 - 60.0).abs() < 0.01);
+        assert!((low_0_1 - 60.0).abs() < 0.01);
+        // Nothing sampled: no division, no invented rate.
+        assert_eq!(frame_lows(&mut []), (0.0, 0.0, 0.0, 0));
     }
 }
