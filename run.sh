@@ -108,6 +108,13 @@ if [ "$mode" = play ] && (( cap < ${WANT_RAM:-12288} )); then
   ps -eo rss=,comm= --sort=-rss | head -5 | awk '{printf "         %6d MiB  %s\n", $1/1024, $2}'
 fi
 cd "$root"
+# The title's audio threads at real-time priority while it plays: on a CPU the
+# title and we saturate, its mixer waited over 100 ms a second for a core and
+# the sound crackled with every frame dip (tools/audio-rt.py; VICTORY_AUDIO_RT=0
+# leaves them as they are).
+if [ "$mode" = play ] && [ "${VICTORY_AUDIO_RT:-1}" != 0 ] && command -v python3 >/dev/null; then
+  python3 -I "$root/tools/audio-rt.py" "$state/run" "um-$mode-$$.scope" </dev/null &
+fi
 case "$mode" in
   shaders) args=(shaders "$(win "$GAME/shaders.rpf")");;
   warm) args=(warm --used);;

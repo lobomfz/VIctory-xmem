@@ -67,6 +67,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_MENU=1` | In-game settings menu on `F1` (off by default): Up/Down select, Left/Right change, Del clear. It edits the settings in this table, saves them at once to `local/menu.conf` (read after `run.conf`), and they apply at the next start (the menu's "Save and restart game" row restarts for you, "Quit game" closes it). Every setting, with its description and default, is listed in `run.conf.default`: add a switch there and it appears in the menu |
 | `MUTE=1` | No sound |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile of its `conf.toml` (`LSFG_PROCESS=<entry>` for lsfg-vk 1.0). Off by default |
+| `VICTORY_AUDIO_RT=0` | The title's audio threads keep the priority Wine gives them. On by default: `tools/audio-rt.py` moves them to real-time priority while the title plays, so a CPU the title saturates does not make the sound crackle with every frame dip. It needs a real-time limit (`ulimit -r`) of 10 or more, as the `audio` or `realtime` group gives; without one it says so and changes nothing |
 
 The residency log includes the duration of the last pass and the number of
 pages demoted after a CPU access within two seconds of promotion. Use
