@@ -76,6 +76,26 @@ if [ -f "$root/local/menu.conf" ]; then
   done < "$root/local/menu.conf"
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# Wayland and HDR under Proton: winewayland instead of X11, and HDR10 asked of
+# DXVK and the title when the desktop runs HDR (PROTON_ENABLE_HDR / DXVK_HDR /
+# VICTORY_HDR; VICTORY_HDR=0 keeps SDR).
+if [ "${PROTON_ENABLE_WAYLAND:-0}" = 1 ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  wdo="${WINEDLLOVERRIDES:-}"
+  while [[ "$wdo" == \;* ]]; do wdo="${wdo#;}"; done
+  while [[ "$wdo" == *\; ]]; do wdo="${wdo%;}"; done
+  while [[ "$wdo" == *";;"* ]]; do wdo="${wdo//;;/;}"; done
+  case ";$wdo;" in *";winex11.drv=d;"*) ;; *) wdo="${wdo:+$wdo;}winex11.drv=d" ;; esac
+  case ";$wdo;" in *";winewayland.drv=b;"*) ;; *) wdo="${wdo:+$wdo;}winewayland.drv=b" ;; esac
+  export WINEDLLOVERRIDES="$wdo"
+  export WINE_USE_EGL=1
+  export WINE_DISABLE_FULLSCREEN_HACK=1
+  export WINE_MOVE_HACK="${WINE_MOVE_HACK:-1}"
+  export PROTON_NO_STEAMINPUT="${PROTON_NO_STEAMINPUT:-1}"
+fi
+if [ "${VICTORY_HDR:-}" != 0 ] && { [ "${PROTON_ENABLE_HDR:-0}" = 1 ] || [ "${DXVK_HDR:-0}" = 1 ] || [ -n "${VICTORY_HDR:-}" ]; }; then
+  export DXVK_HDR="${DXVK_HDR:-1}"
+  export VICTORY_HDR="${VICTORY_HDR:-1}"
+fi
 # lsfg-vk (Lossless Scaling frame generation, a Vulkan layer) only when asked for, by naming the profile
 # (lsfg-vk 2.x: LSFGVK_PROFILE=<profile name>) or the entry (lsfg-vk 1.0: LSFG_PROCESS=<exe name>) in the
 # environment, run.conf or as an argument. victory.exe keeps it off in its pipeline workers (run.rs).
@@ -113,8 +133,22 @@ case "$mode" in
   warm) args=(warm --used);;
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
 esac
+# While playing: hold the performance power profile and keep the desktop from
+# sleeping, dimming or locking (a pad is no desktop input). VICTORY_KEEP_AWAKE=0
+# turns both off.
+hold=()
+if [ "$mode" = play ] && [ "${VICTORY_KEEP_AWAKE:-1}" != 0 ]; then
+  if command -v powerprofilesctl >/dev/null && powerprofilesctl list 2>/dev/null | grep -q "performance:"; then
+    hold+=(powerprofilesctl launch -p performance -r "VIctory: playing" -i victory --)
+  fi
+  if command -v kde-inhibit >/dev/null && [ -n "${KDE_FULL_SESSION:-}" ]; then
+    hold+=(kde-inhibit --power --screenSaver)
+  elif command -v systemd-inhibit >/dev/null; then
+    hold+=(systemd-inhibit --what=idle:sleep --who=VIctory --why="playing")
+  fi
+fi
 rm -f "$root/local/restart"
-systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+"${hold[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
   unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 code=$?
 if [ -f "$root/local/restart" ]; then
