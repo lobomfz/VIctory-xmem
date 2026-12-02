@@ -24,6 +24,11 @@ tested: Ryzen 9 5950X, 32 GB, RX 9070 XT, Arch, Wine 11.22.
 the Windows SDK and VIctory itself. It names any tool it misses.
 Saves, caches and logs stay in `local/`.
 
+`run.sh` keeps itself up to date: before each run it downloads the latest
+version and rebuilds what changed, so there is no git to learn. It skips
+the update, and says why, when offline or when files were changed by hand.
+`AUTO_UPDATE=0` in `run.conf` turns it off.
+
 The first `play` prepares every pipeline from your dump before the game opens:
 several minutes and about 6 GiB of cache. If you interrupt it, run `play` again
 and it resumes. With `VICTORY_WARM=0` the game opens at once
@@ -66,6 +71,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_LOG=warn` | How much VIctory logs: `info` (default), `warn`, `error` or `off`; quieter runs format and write less text. Also takes a filter such as `victory_gpu=warn,info`. `VERBOSE=1` turns the Wine, vkd3d-proton and DXVK lines back on |
 | `VICTORY_MENU=1` | In-game settings menu on `F1` (off by default): Up/Down select, Left/Right change, Del clear. It edits the settings in this table, saves them at once to `local/menu.conf` (read after `run.conf`), and they apply at the next start (the menu's "Save and restart game" row restarts for you, "Quit game" closes it). Every setting, with its description and default, is listed in `run.conf.default`: add a switch there and it appears in the menu |
 | `MUTE=1` | No sound |
+| `AUTO_UPDATE=0` | Do not download and build a new version before each run |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile of its `conf.toml` (`LSFG_PROCESS=<entry>` for lsfg-vk 1.0). Off by default |
 
 The residency log includes the duration of the last pass and the number of

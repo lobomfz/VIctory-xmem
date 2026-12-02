@@ -5,6 +5,13 @@ case "$mode" in
   shaders|warm|play) ;;
   *) echo "usage: run.sh shaders|warm|play [VAR=value...]"; exit 1;;
 esac
+# Fetch and build a new version first, if there is one (tools/update.sh;
+# AUTO_UPDATE=0 to skip). After an update, start again with the new files.
+if [ -z "${UPDATE_CHECKED:-}" ]; then
+  export UPDATE_CHECKED=1
+  AUTO_UPDATE=${AUTO_UPDATE:-} "$root/tools/update.sh" "$@"
+  if [ $? = 3 ]; then exec "$root/run.sh" "$mode" "$@"; fi
+fi
 if [ ! -d "${GAME:-}" ] && [ ! -f "$root/run.conf" ] && [ -t 0 ]; then
   # First run: ask where the game dump is and keep the answer in run.conf.
   echo "No run.conf yet. Where is your game folder (the one with game_scarlett_master.exe)?"

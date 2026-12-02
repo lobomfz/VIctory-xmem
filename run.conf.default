@@ -106,3 +106,7 @@ VICTORY_KEEP_GPU_WRITTEN=
 
 # No sound.
 MUTE=
+
+# Check for a new version and update to it before every run (0: never).
+# Only a clean copy made with git clone is updated; your own changes are left alone.
+AUTO_UPDATE=1
