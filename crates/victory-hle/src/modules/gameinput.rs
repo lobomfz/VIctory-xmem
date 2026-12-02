@@ -760,6 +760,8 @@ impl Steer {
 
 struct State {
     slots: [Slot; DEVICES],
+    /// Optional periodic reports for the combined gamepad, in microseconds.
+    pad_report_us: u64,
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -823,6 +825,19 @@ impl Hub {
             one_pad,
             state: Mutex::new(State {
                 slots: Default::default(),
+                // VICTORY_PAD_REPORT_MS=8 gives a held, unchanged combined
+                // pad a fresh report each poll. Off by default; useful for
+                // titles that discard an old reading while a stick is held.
+                pad_report_us: if one_pad && !cfg!(test) {
+                    std::env::var("VICTORY_PAD_REPORT_MS")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0)
+                        .min(1_000)
+                        * 1_000
+                } else {
+                    0
+                },
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -1070,7 +1085,14 @@ impl State {
         let was = slot.connected;
         slot.connected = value.is_some();
         if let Some(value) = value
-            && (!was || slot.history.back().is_none_or(|r| r.value != value))
+            && (!was
+                || slot.history.back().is_none_or(|r| {
+                    r.value != value
+                        || (index == FALLBACK
+                            && self.pad_report_us != 0
+                            && matches!(value, Value::Pad(_))
+                            && now.saturating_sub(r.timestamp) >= self.pad_report_us)
+                }))
         {
             slot.sequence += 1;
             if slot.history.len() == HISTORY {
@@ -2454,6 +2476,58 @@ mod tests {
         let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(rest), PadState::default());
         release(rest);
+    }
+
+    #[test]
+    fn held_one_pad_gets_periodic_readings_without_changing_its_state() {
+        let (hub, _) = fake_with(true);
+        let initial = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let start = stamp(initial).0 + 1_000_000;
+        release(initial);
+        hub.state().pad_report_us = 8_000;
+        let report = |time, pad| {
+            hub.state().update(
+                &hub.devices,
+                FALLBACK,
+                Some(Value::Pad(pad)),
+                time,
+                &mut Vec::new(),
+            );
+        };
+        let held = PadState {
+            buttons: A,
+            left_y: 1.0,
+            right_x: 0.75,
+            ..Default::default()
+        };
+        report(start, held);
+        let first = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        report(start + 7_999, held);
+        let immediate = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(immediate, first);
+        release(immediate);
+
+        report(start + 8_000, held);
+        let next = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_ne!(next, first);
+        assert_eq!(pad(next), held);
+        assert_eq!(pad(first), held); // A reading already handed out is immutable.
+        let (t1, s1) = stamp(first);
+        let (t2, s2) = stamp(next);
+        assert_eq!(t2, t1 + 8_000);
+        assert_eq!(s2, s1 + 1);
+        let walked = walk(hub, 0x28, first).unwrap();
+        assert_eq!(walked, next);
+        release(walked);
+
+        // Releasing a held input must not wait for the periodic interval.
+        report(start + 8_001, PadState::default());
+        let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(rest), PadState::default());
+        assert_eq!(pad(next), held);
+        for r in [first, next, rest] {
+            release(r);
+        }
     }
 
     #[test]
