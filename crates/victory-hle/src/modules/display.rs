@@ -57,13 +57,36 @@ pub(crate) const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
+/// `XDisplayTryEnableHdrMode`: `2` (`Disabled`, SDR) by default, or `1` (`Enabled`, HDR10) when
+/// `VICTORY_HDR=1` (or `force`) finds an active HDR10 host display and `preference != 1`
+/// (`1` is `PreferSdr`).
+fn try_enable_hdr_with(
+    preference: u32,
+    info: *mut c_void,
+    luminance: Option<[f32; 3]>,
+) -> u32 {
+    if preference != 1
+        && let Some(luminance) = luminance
+    {
+        if !info.is_null() {
+            // SAFETY: `XDisplayHdrModeInfo` is three `f32`s (`min`, `max`, `maxFullFrame` nits).
+            unsafe { info.cast::<[f32; 3]>().write_unaligned(luminance) };
+        }
+        tracing::info!(
+            preference,
+            min_nits = luminance[0],
+            max_nits = luminance[1],
+            full_frame_nits = luminance[2],
+            "HDR mode: enabled (HDR10 presentation)"
+        );
+        return 1;
+    }
     tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
     2
+}
+
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    try_enable_hdr_with(preference, info, victory_gpu::hdr_luminance())
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app
@@ -176,10 +199,41 @@ mod tests {
     use crate::modules::xgameruntime::{S_OK, method};
 
     #[test]
+    fn hdr_mode_writes_luminance_unless_prefer_sdr_or_unavailable() {
+        let mut info = [0.0f32; 3];
+        assert_eq!(
+            try_enable_hdr_with(0, (&raw mut info).cast(), Some([0.0003, 500.0, 295.0])),
+            1
+        );
+        assert_eq!(info, [0.0003, 500.0, 295.0]);
+
+        let mut untouched = [1.0f32, 2.0, 3.0];
+        // preference == 1 (PreferSdr) keeps SDR even if host HDR luminance is available.
+        assert_eq!(
+            try_enable_hdr_with(1, (&raw mut untouched).cast(), Some([0.0, 1000.0, 400.0])),
+            2
+        );
+        assert_eq!(untouched, [1.0, 2.0, 3.0]);
+
+        // Missing host HDR luminance stays SDR.
+        assert_eq!(
+            try_enable_hdr_with(0, (&raw mut untouched).cast(), None),
+            2
+        );
+        assert_eq!(untouched, [1.0, 2.0, 3.0]);
+
+        // Null info pointer with HDR enabled does not crash.
+        assert_eq!(
+            try_enable_hdr_with(0, std::ptr::null_mut(), Some([0.0, 1000.0, 400.0])),
+            1
+        );
+    }
+
+    #[test]
     fn sdr_and_display_deferrals() {
         type Hdr = extern "system" fn(This, u32, *mut c_void) -> u32;
         assert_eq!(
-            method::<Hdr>(&HDR_OBJECT, 0x20)(&HDR_OBJECT, 0, std::ptr::null_mut()),
+            method::<Hdr>(&HDR_OBJECT, 0x20)(&HDR_OBJECT, 1, std::ptr::null_mut()),
             2
         );
         type Acquire = extern "system" fn(This, *mut *mut c_void) -> HRESULT;

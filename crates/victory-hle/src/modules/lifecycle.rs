@@ -200,26 +200,207 @@ pub(crate) extern "system" fn CreateWindowExA(
     hwnd
 }
 
-/// A console title sizes its window to its render target (
-/// the title: 3840x2160 on a Series X), which can exceed the host's screen.
-/// A top-level window larger than the work area is shrunk to fit, keeping
-/// its proportions, and centred; what it shows is scaled to it (the swap
-/// chain stretches). `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
-/// limit without changing the title's render targets.
-fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
-    let mut area = RECT::default();
-    // SAFETY: `area` receives the primary monitor's work area.
-    let known =
-        unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
-    let limit = window_limit();
-    let fitted = fit_with_limit(&area, width, height, limit);
-    if !parent.is_null() || known == 0 || fitted == (width, height) {
+/// Display bounds for an enumerated host monitor.
+#[derive(Clone, Copy)]
+struct MonitorBounds {
+    monitor: RECT,
+    work: RECT,
+    primary: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MonitorTarget {
+    Primary,
+    Index(usize),
+}
+
+/// Reads `VICTORY_FULLSCREEN_MONITOR` (or `VICTORY_MONITOR` as fallback).
+fn monitor_spec() -> Option<String> {
+    std::env::var("VICTORY_FULLSCREEN_MONITOR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("VICTORY_MONITOR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+}
+
+fn parse_monitor_target(spec: Option<&str>) -> MonitorTarget {
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return MonitorTarget::Primary;
+    };
+    if raw.eq_ignore_ascii_case("primary") {
+        return MonitorTarget::Primary;
+    }
+    if let Ok(index) = raw.parse::<usize>() {
+        return MonitorTarget::Index(index);
+    }
+    tracing::warn!(
+        spec = raw,
+        "ignoring invalid VICTORY_FULLSCREEN_MONITOR / VICTORY_MONITOR; expected 'primary' or 0-based index"
+    );
+    MonitorTarget::Primary
+}
+
+fn select_monitor(
+    monitors: &[MonitorBounds],
+    spec: Option<&str>,
+) -> Option<(usize, MonitorBounds)> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let primary = || {
+        monitors
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(_, m)| m.primary)
+            .unwrap_or((0, monitors[0]))
+    };
+    match parse_monitor_target(spec) {
+        MonitorTarget::Primary => Some(primary()),
+        MonitorTarget::Index(index) => {
+            if let Some(&mon) = monitors.get(index) {
+                Some((index, mon))
+            } else {
+                tracing::warn!(
+                    index,
+                    count = monitors.len(),
+                    "requested monitor index out of range; falling back to primary"
+                );
+                Some(primary())
+            }
+        }
+    }
+}
+
+fn enumerate_monitors() -> Vec<MonitorBounds> {
+    extern "system" fn collect(
+        hmon: gdi::HMONITOR,
+        _hdc: gdi::HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> windows_sys::core::BOOL {
+        // SAFETY: `lparam` points to `Vec<MonitorBounds>` for the duration of `EnumDisplayMonitors`.
+        let list = unsafe { &mut *(lparam as *mut Vec<MonitorBounds>) };
+        let mut info = gdi::MONITORINFO {
+            cbSize: std::mem::size_of::<gdi::MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: valid `hmon` from `EnumDisplayMonitors` and initialized `MONITORINFO`.
+        if unsafe { gdi::GetMonitorInfoW(hmon, &mut info) } != 0 {
+            list.push(MonitorBounds {
+                monitor: info.rcMonitor,
+                work: info.rcWork,
+                primary: (info.dwFlags & wm::MONITORINFOF_PRIMARY) != 0,
+            });
+        }
+        1
+    }
+
+    let mut monitors = Vec::new();
+    // SAFETY: `collect` only appends to `monitors`, which outlives the synchronous enumeration.
+    unsafe {
+        gdi::EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(collect),
+            (&raw mut monitors) as isize,
+        );
+    }
+    monitors
+}
+
+fn log_monitors_once(monitors: &[MonitorBounds]) {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        for (index, m) in monitors.iter().enumerate() {
+            tracing::info!(
+                index = %format_args!("{index} (0-based)"),
+                primary = m.primary,
+                x = m.monitor.left,
+                y = m.monitor.top,
+                width = m.monitor.right - m.monitor.left,
+                height = m.monitor.bottom - m.monitor.top,
+                work_x = m.work.left,
+                work_y = m.work.top,
+                work_width = m.work.right - m.work.left,
+                work_height = m.work.bottom - m.work.top,
+                "detected display monitor (0-based index; set VICTORY_FULLSCREEN_MONITOR=<index> or 'primary')"
+            );
+        }
+    });
+}
+
+fn fit_rect(
+    has_parent: bool,
+    area: Option<&RECT>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    limit: Option<(i32, i32)>,
+    has_monitor_spec: bool,
+) -> (i32, i32, i32, i32) {
+    let Some(area) = area else {
+        return (x, y, width, height);
+    };
+    if has_parent || width <= 0 || height <= 0 || area.right <= area.left || area.bottom <= area.top
+    {
         return (x, y, width, height);
     }
-    tracing::info!(width, height, to = ?fitted, ?limit, "title window fitted to the screen");
+    let fitted = fit_with_limit(area, width, height, limit);
     let (w, h) = fitted;
+    if w <= 0 || h <= 0 || (fitted == (width, height) && !has_monitor_spec) {
+        return (x, y, width, height);
+    }
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
+    (left, top, w, h)
+}
+
+/// A console title sizes its window to its render target (
+/// the title: 3840x2160 on a Series X), which can exceed the host's screen.
+/// A top-level window larger than the target monitor's work area is shrunk to
+/// fit, keeping its proportions, and centred on that monitor
+/// (`VICTORY_FULLSCREEN_MONITOR` / `VICTORY_MONITOR`, default primary); what
+/// it shows is scaled to it (the swap chain stretches).
+/// `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller limit without changing
+/// the title's render targets.
+fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    let spec = monitor_spec();
+    let monitors = enumerate_monitors();
+    let mut area = RECT::default();
+    let known = if let Some((_, mon)) = select_monitor(&monitors, spec.as_deref()) {
+        area = mon.work;
+        true
+    } else {
+        // SAFETY: `area` receives the primary monitor's work area.
+        unsafe {
+            wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) != 0
+        }
+    };
+    let limit = window_limit();
+    let (left, top, w, h) = fit_rect(
+        !parent.is_null(),
+        known.then_some(&area),
+        x,
+        y,
+        width,
+        height,
+        limit,
+        spec.is_some(),
+    );
+    if (w, h) != (width, height) {
+        tracing::info!(
+            width,
+            height,
+            to = ?(w, h),
+            ?limit,
+            "title window fitted to the screen"
+        );
+    }
     (left, top, w, h)
 }
 
@@ -294,27 +475,71 @@ fn hook(hwnd: HWND) {
     super::gameinput::mouse::install(hwnd);
 }
 
-/// `VICTORY_FULLSCREEN=1` makes the title's window borderless and the size
-/// of the primary screen (`VICTORY_FULLSCREEN_RES=WIDTHxHEIGHT` for another
-/// size). Wine hands a borderless window that covers the screen to the window
-/// manager as full screen. The frame is drawn into it at its own proportions,
-/// with black bars on a screen of another shape if `VICTORY_PILLARBOX=1`
-/// (victory-gpu's `pillarbox`).
+/// `VICTORY_FULLSCREEN=1` makes the title's window borderless and covers the
+/// target monitor (`VICTORY_FULLSCREEN_MONITOR` / `VICTORY_MONITOR`: "primary"
+/// by default, or 0-based index from monitor enumeration;
+/// `VICTORY_FULLSCREEN_RES=WIDTHxHEIGHT` for another size). Wine hands a
+/// borderless window that covers the monitor to the window manager as full screen.
+/// The frame is drawn into it at its own proportions, with black bars on a screen
+/// of another shape if `VICTORY_PILLARBOX=1` (victory-gpu's `pillarbox`).
 fn fullscreen(hwnd: HWND) {
     if std::env::var_os("VICTORY_FULLSCREEN").is_none_or(|v| v != "1") {
         return;
     }
+    let monitors = enumerate_monitors();
+    log_monitors_once(&monitors);
+    let spec = monitor_spec();
     // SAFETY: a top-level window this thread just created.
     unsafe {
+        let (monitor_index, primary, mon_x, mon_y, mon_w, mon_h) =
+            if let Some((index, mon)) = select_monitor(&monitors, spec.as_deref()) {
+                (
+                    Some(index),
+                    mon.primary,
+                    mon.monitor.left,
+                    mon.monitor.top,
+                    mon.monitor.right - mon.monitor.left,
+                    mon.monitor.bottom - mon.monitor.top,
+                )
+            } else {
+                let hmon = gdi::MonitorFromWindow(hwnd, gdi::MONITOR_DEFAULTTOPRIMARY);
+                let mut info = gdi::MONITORINFO {
+                    cbSize: std::mem::size_of::<gdi::MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if !hmon.is_null() && gdi::GetMonitorInfoW(hmon, &mut info) != 0 {
+                    (
+                        None,
+                        (info.dwFlags & wm::MONITORINFOF_PRIMARY) != 0,
+                        info.rcMonitor.left,
+                        info.rcMonitor.top,
+                        info.rcMonitor.right - info.rcMonitor.left,
+                        info.rcMonitor.bottom - info.rcMonitor.top,
+                    )
+                } else {
+                    (
+                        None,
+                        true,
+                        0,
+                        0,
+                        wm::GetSystemMetrics(wm::SM_CXSCREEN),
+                        wm::GetSystemMetrics(wm::SM_CYSCREEN),
+                    )
+                }
+            };
         let (width, height) = std::env::var("VICTORY_FULLSCREEN_RES")
             .ok()
             .as_deref()
             .and_then(parse_window_limit)
             .unwrap_or_else(|| {
-                (
-                    wm::GetSystemMetrics(wm::SM_CXSCREEN),
-                    wm::GetSystemMetrics(wm::SM_CYSCREEN),
-                )
+                if mon_w > 0 && mon_h > 0 {
+                    (mon_w, mon_h)
+                } else {
+                    (
+                        wm::GetSystemMetrics(wm::SM_CXSCREEN),
+                        wm::GetSystemMetrics(wm::SM_CYSCREEN),
+                    )
+                }
             });
         let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
         let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
@@ -331,13 +556,21 @@ fn fullscreen(hwnd: HWND) {
         wm::SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
-            0,
-            0,
+            mon_x,
+            mon_y,
             width,
             height,
             wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
         );
-        tracing::info!(width, height, "title window made borderless full screen");
+        tracing::info!(
+            monitor_index,
+            primary,
+            x = mon_x,
+            y = mon_y,
+            width,
+            height,
+            "title window made borderless full screen"
+        );
     }
 }
 
@@ -753,5 +986,165 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    #[test]
+    fn monitor_selection_picks_primary_or_requested_index() {
+        let monitors = [
+            // Secondary monitor at (0, 0), like DP-2 in a left-of-primary layout.
+            MonitorBounds {
+                monitor: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 2560,
+                    bottom: 1440,
+                },
+                work: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 2560,
+                    bottom: 1400,
+                },
+                primary: false,
+            },
+            // Primary HDR monitor at (2560, 0), like DP-1.
+            MonitorBounds {
+                monitor: RECT {
+                    left: 2560,
+                    top: 0,
+                    right: 5120,
+                    bottom: 1440,
+                },
+                work: RECT {
+                    left: 2560,
+                    top: 0,
+                    right: 5120,
+                    bottom: 1400,
+                },
+                primary: true,
+            },
+        ];
+
+        assert_eq!(parse_monitor_target(None), MonitorTarget::Primary);
+        assert_eq!(parse_monitor_target(Some("")), MonitorTarget::Primary);
+        assert_eq!(
+            parse_monitor_target(Some(" Primary ")),
+            MonitorTarget::Primary
+        );
+        assert_eq!(parse_monitor_target(Some("1")), MonitorTarget::Index(1));
+        assert_eq!(parse_monitor_target(Some(" 0 ")), MonitorTarget::Index(0));
+        assert_eq!(parse_monitor_target(Some("bogus")), MonitorTarget::Primary);
+
+        // Default / "primary" selects index 1 (DP-1 at x=2560).
+        let (idx, mon) = select_monitor(&monitors, None).unwrap();
+        assert_eq!((idx, mon.monitor.left, mon.monitor.top, mon.primary), (1, 2560, 0, true));
+
+        let (idx, mon) = select_monitor(&monitors, Some("primary")).unwrap();
+        assert_eq!((idx, mon.monitor.left, mon.monitor.top, mon.primary), (1, 2560, 0, true));
+
+        // Explicit index 0 picks the monitor at (0, 0).
+        let (idx, mon) = select_monitor(&monitors, Some("0")).unwrap();
+        assert_eq!((idx, mon.monitor.left, mon.monitor.top, mon.primary), (0, 0, 0, false));
+
+        // Out-of-range index falls back to primary.
+        let (idx, mon) = select_monitor(&monitors, Some("9")).unwrap();
+        assert_eq!((idx, mon.monitor.left, mon.monitor.top, mon.primary), (1, 2560, 0, true));
+
+        // If no monitor is marked primary, falls back to index 0.
+        let no_primary = [MonitorBounds {
+            primary: false,
+            ..monitors[0]
+        }];
+        let (idx, mon) = select_monitor(&no_primary, None).unwrap();
+        assert_eq!((idx, mon.monitor.left), (0, 0));
+
+        assert!(select_monitor(&[], None).is_none());
+    }
+
+    #[test]
+    fn fit_rect_ignores_non_positive_dimensions_even_with_monitor_spec() {
+        let monitors = [
+            MonitorBounds {
+                monitor: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 2560,
+                    bottom: 1440,
+                },
+                work: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 2560,
+                    bottom: 1400,
+                },
+                primary: false,
+            },
+            MonitorBounds {
+                monitor: RECT {
+                    left: 2560,
+                    top: 0,
+                    right: 5120,
+                    bottom: 1440,
+                },
+                work: RECT {
+                    left: 2560,
+                    top: 0,
+                    right: 5120,
+                    bottom: 1400,
+                },
+                primary: true,
+            },
+        ];
+
+        for spec in [Some("0"), Some("primary")] {
+            let (_, mon) = select_monitor(&monitors, spec).unwrap();
+            assert_eq!(
+                fit_rect(
+                    false,
+                    Some(&mon.work),
+                    wm::CW_USEDEFAULT,
+                    wm::CW_USEDEFAULT,
+                    wm::CW_USEDEFAULT,
+                    wm::CW_USEDEFAULT,
+                    None,
+                    true,
+                ),
+                (
+                    wm::CW_USEDEFAULT,
+                    wm::CW_USEDEFAULT,
+                    wm::CW_USEDEFAULT,
+                    wm::CW_USEDEFAULT,
+                )
+            );
+            assert_eq!(
+                fit_rect(false, Some(&mon.work), 12, 34, 0, 0, None, true),
+                (12, 34, 0, 0)
+            );
+            assert_eq!(
+                fit_rect(false, Some(&mon.work), 12, 34, -100, 720, None, true),
+                (12, 34, -100, 720)
+            );
+        }
+
+        // Positive fitting window is centered on the selected target monitor when spec is set.
+        let (_, primary) = select_monitor(&monitors, Some("primary")).unwrap();
+        assert_eq!(
+            fit_rect(false, Some(&primary.work), 0, 0, 1920, 1080, None, true),
+            (2880, 160, 1920, 1080)
+        );
+        // Without a monitor spec and without shrinking, position is left untouched.
+        assert_eq!(
+            fit_rect(false, Some(&primary.work), 50, 60, 1920, 1080, None, false),
+            (50, 60, 1920, 1080)
+        );
+        // Child windows and unknown work areas are never repositioned or resized.
+        assert_eq!(
+            fit_rect(true, Some(&primary.work), 50, 60, 3840, 2160, None, true),
+            (50, 60, 3840, 2160)
+        );
+        assert_eq!(
+            fit_rect(false, None, 50, 60, 3840, 2160, None, true),
+            (50, 60, 3840, 2160)
+        );
     }
 }

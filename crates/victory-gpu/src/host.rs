@@ -7136,6 +7136,158 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// Parses `VICTORY_HDR` / `KLBF_HDR`: `Some(false)` for `"1"`, `Some(true)` for
+/// `"force"`, and `None` otherwise (off by default).
+fn parse_hdr_mode(value: Option<&str>) -> Option<bool> {
+    let spec = value?.trim().to_ascii_lowercase();
+    match spec.as_str() {
+        "1" => Some(false),
+        "force" => Some(true),
+        _ => None,
+    }
+}
+
+fn luminance_from_output_desc(min_lum: f32, max_lum: f32, max_full_lum: f32) -> [f32; 3] {
+    let min = if min_lum.is_finite() {
+        min_lum.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let max = if max_lum.is_finite() && max_lum > 100.0 {
+        max_lum
+    } else {
+        1000.0
+    };
+    let full = if max_full_lum.is_finite() && max_full_lum > 100.0 {
+        max_full_lum.min(max)
+    } else {
+        (max * 0.4).max(250.0).min(max)
+    };
+    [min, max, full]
+}
+
+fn hdr10_metadata([min, max, full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
+    // BT.2020 display primaries + D65 white point scaled by 50_000 per DXGI/SMPTE ST.2086,
+    // mastering max and content light levels in nits, mastering min in 0.0001 nits.
+    DXGI_HDR_METADATA_HDR10 {
+        RedPrimary: [35_400, 14_600],
+        GreenPrimary: [8_500, 39_850],
+        BluePrimary: [6_550, 2_300],
+        WhitePoint: [15_635, 16_450],
+        MaxMasteringLuminance: max.round().clamp(1.0, u32::MAX as f32) as u32,
+        MinMasteringLuminance: (min.max(0.0) * 10_000.0).round().clamp(0.0, u32::MAX as f32) as u32,
+        MaxContentLightLevel: max.round().clamp(1.0, f32::from(u16::MAX)) as u16,
+        MaxFrameAverageLightLevel: full.round().clamp(1.0, f32::from(u16::MAX)) as u16,
+    }
+}
+
+/// (`VICTORY_HDR=1`, off by default) Reports HDR10 luminance (`[min, max, full_frame]`
+/// in nits) when asked: read from the host display's `IDXGIOutput6::GetDesc1` when
+/// HDR10 is active (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`), else `[0.0, 1000.0, 400.0]`
+/// when forced with `VICTORY_HDR=force`.
+pub(crate) fn hdr_luminance() -> Option<[f32; 3]> {
+    static HDR: OnceLock<Option<[f32; 3]>> = OnceLock::new();
+    *HDR.get_or_init(|| {
+        let env_val = std::env::var("VICTORY_HDR")
+            .or_else(|_| std::env::var("KLBF_HDR"))
+            .ok();
+        let force = parse_hdr_mode(env_val.as_deref())?;
+        // SAFETY: plain DXGI output enumeration and `IDXGIOutput6::GetDesc1` query.
+        let detected = unsafe {
+            let factory = CreateDXGIFactory2::<IDXGIFactory1>(DXGI_CREATE_FACTORY_FLAGS(0)).ok();
+            factory.and_then(|f| {
+                (0..)
+                    .map_while(|i| f.EnumAdapters1(i).ok())
+                    .flat_map(|a| (0..).map_while(move |j| a.EnumOutputs(j).ok()))
+                    .filter_map(|o| o.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok())
+                    .find(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+                    .map(|d| {
+                        luminance_from_output_desc(
+                            d.MinLuminance,
+                            d.MaxLuminance,
+                            d.MaxFullFrameLuminance,
+                        )
+                    })
+            })
+        };
+        match detected {
+            Some(l) => {
+                tracing::info!(
+                    min_nits = l[0],
+                    max_nits = l[1],
+                    full_frame_nits = l[2],
+                    "HDR10 active on host display"
+                );
+                Some(l)
+            }
+            None if force => {
+                let l = [0.0, 1000.0, 400.0];
+                tracing::info!(
+                    "VICTORY_HDR=force: reporting HDR10 (1000 nits) despite no active HDR10 output"
+                );
+                Some(l)
+            }
+            None => {
+                tracing::warn!(
+                    "VICTORY_HDR=1 asked, but HDR10 is not active on any display output; staying in SDR (enable HDR + Wayland/DXVK_HDR or set VICTORY_HDR=force)"
+                );
+                None
+            }
+        }
+    })
+}
+
+/// Sets the swap chain's color space to HDR10 PQ (`BT.2020` + `ST.2084`) for 10-bit HDR frames,
+/// linear scRGB for `R16G16B16A16_FLOAT`, or `RGB_FULL_G22_NONE_P709` for SDR, and applies
+/// HDR10 mastering metadata via `IDXGISwapChain4::SetHDRMetaData` when supported.
+unsafe fn set_swap_color_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
+    let hdr = hdr_luminance();
+    let space = match format {
+        DXGI_FORMAT_R10G10B10A2_UNORM if hdr.is_some() => DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+        DXGI_FORMAT_R16G16B16A16_FLOAT if hdr.is_some() => DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+        _ => DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+    };
+    // SAFETY: valid swap chain on the presentation thread.
+    if let Ok(support) = unsafe { swap_chain.CheckColorSpaceSupport(space) }
+        && (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32) != 0
+    {
+        // SAFETY: `space` was just reported as supported for presentation.
+        if let Err(e) = unsafe { swap_chain.SetColorSpace1(space) } {
+            tracing::warn!(error = %e, space = space.0, "swap chain color space not set");
+        } else if space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 {
+            if let Some(lum) = hdr
+                && let Ok(chain4) = swap_chain.cast::<IDXGISwapChain4>()
+            {
+                let meta = hdr10_metadata(lum);
+                // SAFETY: `meta` is a plain `#[repr(C)]` `DXGI_HDR_METADATA_HDR10` struct.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        (&raw const meta).cast::<u8>(),
+                        std::mem::size_of::<DXGI_HDR_METADATA_HDR10>(),
+                    )
+                };
+                // SAFETY: valid `IDXGISwapChain4` and `DXGI_HDR_METADATA_HDR10` byte slice.
+                if let Err(e) = unsafe {
+                    chain4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))
+                } {
+                    tracing::warn!(error = %e, "swap chain HDR10 metadata not set");
+                }
+            }
+            tracing::info!(
+                space = space.0,
+                format = format.0,
+                "swap chain color space set to HDR"
+            );
+        }
+    } else if space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 {
+        tracing::warn!(
+            space = space.0,
+            format = format.0,
+            "swap chain HDR color space unsupported by host"
+        );
+    }
+}
+
 const BUFFERS: u32 = 2;
 
 struct Presenter {
@@ -7738,6 +7890,8 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (back_width, back_height, format);
+// SAFETY: valid swap chain on the presentation thread.
+unsafe { set_swap_color_space(&p.swap_chain, format) };
                     tracing::info!(
                         width = back_width,
                         height = back_height,
@@ -8181,6 +8335,8 @@ impl Host {
                     None,
                 ),
             };
+            set_swap_color_space(&swap_chain, format);
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -9142,5 +9298,66 @@ mod batch {
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn hdr_mode_parses_1_and_force() {
+        assert_eq!(super::parse_hdr_mode(None), None);
+        assert_eq!(super::parse_hdr_mode(Some("")), None);
+        assert_eq!(super::parse_hdr_mode(Some("0")), None);
+        assert_eq!(super::parse_hdr_mode(Some("false")), None);
+        assert_eq!(super::parse_hdr_mode(Some("1")), Some(false));
+        assert_eq!(super::parse_hdr_mode(Some(" 1 ")), Some(false));
+        assert_eq!(super::parse_hdr_mode(Some("force")), Some(true));
+        assert_eq!(super::parse_hdr_mode(Some(" FORCE ")), Some(true));
+    }
+
+    #[test]
+    fn hdr_luminance_clamps_and_builds_hdr10_metadata() {
+        let lum = super::luminance_from_output_desc(0.0003, 500.0, 295.0);
+        assert_eq!(lum, [0.0003, 500.0, 295.0]);
+        assert_eq!(
+            super::luminance_from_output_desc(-0.5, 50.0, 0.0),
+            [0.0, 1000.0, 400.0]
+        );
+        let meta = super::hdr10_metadata(lum);
+        assert_eq!(meta.MaxMasteringLuminance, 500);
+        assert_eq!(meta.MinMasteringLuminance, 3);
+        assert_eq!(meta.MaxContentLightLevel, 500);
+        assert_eq!(meta.MaxFrameAverageLightLevel, 295);
+    }
+
+    #[test]
+    fn hdr_luminance_rejects_non_finite_and_caps_fallback_full_frame() {
+        let nan_lum = super::luminance_from_output_desc(f32::NAN, f32::NAN, f32::NAN);
+        assert_eq!(nan_lum, [0.0, 1000.0, 400.0]);
+        assert!(nan_lum.iter().all(|v| v.is_finite()));
+
+        let inf_lum = super::luminance_from_output_desc(
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::INFINITY,
+        );
+        assert_eq!(inf_lum, [0.0, 1000.0, 400.0]);
+        assert!(inf_lum.iter().all(|v| v.is_finite()));
+
+        let rev_inf = super::luminance_from_output_desc(
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        );
+        assert_eq!(rev_inf, [0.0, 1000.0, 400.0]);
+
+        let low_max = super::luminance_from_output_desc(0.05, 150.0, 0.0);
+        assert_eq!(low_max, [0.05, 150.0, 150.0]);
+        assert!(low_max[2] <= low_max[1]);
+        let meta = super::hdr10_metadata(low_max);
+        assert_eq!(meta.MaxMasteringLuminance, 150);
+        assert_eq!(meta.MaxContentLightLevel, 150);
+        assert_eq!(meta.MaxFrameAverageLightLevel, 150);
+        assert!(meta.MaxFrameAverageLightLevel <= meta.MaxContentLightLevel);
+
+        let mid_max = super::luminance_from_output_desc(0.01, 500.0, f32::INFINITY);
+        assert_eq!(mid_max, [0.01, 500.0, 250.0]);
     }
 }

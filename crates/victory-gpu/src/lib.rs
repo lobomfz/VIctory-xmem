@@ -133,6 +133,19 @@ pub use host::on_failure;
 #[cfg(windows)]
 pub use host::node_test::standalone as node_probe;
 
+/// (`VICTORY_HDR=1`) Host display HDR10 luminance (`[min, max, full_frame]` in nits)
+/// when HDR presentation is requested and supported, else `None` (SDR).
+pub fn hdr_luminance() -> Option<[f32; 3]> {
+    #[cfg(windows)]
+    {
+        host::hdr_luminance()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {
