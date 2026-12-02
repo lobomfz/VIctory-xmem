@@ -355,11 +355,11 @@ fn watch_menus(base: usize) {
         let map_acc = find_action(base, MAP_ACCEPT_ACTION, &mut map_acc_ptr);
         let map = menu && (action_active(map_move) || action_active(map_acc));
         let veh = !menu && action_active(find_action(base, VEH_ACCEL_ACTION, &mut veh_ptr));
-        let wheel = !menu
+        let wheel = (!menu
             && (action_active(find_action(base, RADIAL_SLOT_NEXT, &mut rad_next_ptr))
                 || action_active(find_action(base, RADIAL_SLOT_PREV, &mut rad_prev_ptr))
-                || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut rad_tab_ptr))
-                || wheel_hold_active(now));
+                || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut rad_tab_ptr))))
+            || (!map && wheel_hold_active(now));
 
         let menu_changed = IN_MENU.swap(menu, Ordering::Relaxed) != menu;
         let map_changed = IN_MAP.swap(map, Ordering::Relaxed) != map;
@@ -370,9 +370,11 @@ fn watch_menus(base: usize) {
         }
         if menu_changed {
             WALKING.store(false, Ordering::Relaxed);
-            *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).reset();
-            release_all_held();
+            if !wheel_hold_active(now) {
+                *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).reset();
+                release_all_held();
+            }
         } else if veh != was_veh {
             if veh {
                 WALKING.store(false, Ordering::Relaxed);
@@ -705,6 +707,29 @@ fn is_axis(source: u32) -> bool {
     matches!(source, 0x3009 | 0x300c | 0x3010..=0x3013)
 }
 
+/// Converts a binding record's direction flag into its initial pad-axis value.
+/// Stick axes are bipolar, while LT and RT are independent unipolar axes.
+fn bound_axis_value(source: u32, flags: u32) -> f32 {
+    if is_axis(source) && !is_trigger(source) && flags == 1 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+/// Native arrow keys are the four digital D-pad directions, not movement
+/// actions.  Sending these sources directly avoids resolving an active
+/// context-specific action that happens to be bound to a stick axis.
+fn arrow_dpad_source(key: u32) -> Option<u32> {
+    match key {
+        0x26 => Some(0x3000), // Up
+        0x28 => Some(0x3001), // Down
+        0x25 => Some(0x3002), // Left
+        0x27 => Some(0x3003), // Right
+        _ => None,
+    }
+}
+
 /// Chord/combo binding entry vtable (`0x1465B4E00`, e.g. `INPUT_SPECIAL_ABILITY` = `L3 + R3`,
 /// `INPUT_SELECT_ITEM_WHEEL` = `RB + DDown`): ALL pad sources in `desc` must be held together.
 const CHORD_ENTRY_VTABLE: usize = 0x65b_4e00;
@@ -754,7 +779,12 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
                 continue;
             }
             let axis = is_axis(source);
-            let value = if axis && flags == 1 { -1.0 } else { 1.0 };
+            // The binding flag reverses bipolar stick axes, but triggers are
+            // separate unipolar sources.  LT's binding carries flag 1 in the
+            // title data; applying the generic reversal makes it -1.0, which
+            // `axis_value` correctly clamps to zero for a trigger.  Keep both
+            // LT (0x3009) and RT (0x300c) in their native 0.0..=1.0 range.
+            let value = bound_axis_value(source, flags);
             out.push((source, axis, value));
             if !is_chord {
                 break;
@@ -780,10 +810,15 @@ unsafe fn translate(me: &Relay, e: &Event) {
         if e.kind == 7 {
             map.refresh();
         }
-        let Some((_, play, menu)) = map.entries.iter().find(|(k, _, _)| *k == key) else {
+        if let Some((_, play, menu)) = map.entries.iter().find(|(k, _, _)| *k == key) {
+            (play.clone(), menu.clone())
+        } else if arrow_dpad_source(key).is_some() {
+            // Arrow keys are a fixed controller D-pad mapping; unlike normal
+            // keys they do not need an action-list entry to resolve.
+            (Vec::new(), Vec::new())
+        } else {
             return;
-        };
-        (play.clone(), menu.clone())
+        }
     };
     let base = IMAGE.load(Ordering::Relaxed);
     // SAFETY (both): the title's action array and its objects, read only.
@@ -833,6 +868,14 @@ unsafe fn translate(me: &Relay, e: &Event) {
         unsafe { (me.handler)(me.object, &ev) };
     };
     let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(source) = arrow_dpad_source(key) {
+        match e.kind {
+            7 => apply_press_many(&mut held, key, &[(source, false, 1.0)], send),
+            11 => apply_release(&mut held, key, send),
+            _ => {}
+        }
+        return;
+    }
     // Handle Vertex Walk meta-actions (on-foot speed scaling for LX/LY).
     if !in_menu && !in_veh {
         if actions.first().copied() == Some(WALK_TOGGLE) {
@@ -866,19 +909,53 @@ unsafe fn translate(me: &Relay, e: &Event) {
             if held.iter().any(|h| h.key == key) {
                 return;
             }
-            if let Some((id, sources)) = resolve_active_sources(base, &actions) {
-                if !in_menu {
-                    if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
-                        *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some((key, std::time::Instant::now(), std::time::Duration::ZERO));
-                        IN_WHEEL.store(true, Ordering::Relaxed);
-                    } else if id == VEH_RADIO_ACTION && in_veh {
-                        *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = Some((
-                            key,
-                            std::time::Instant::now(),
-                            std::time::Duration::from_millis(160),
-                        ));
-                    }
+            let in_wheel = IN_WHEEL.load(Ordering::Relaxed);
+            let wheel_override = if in_wheel {
+                match key {
+                    // F -> console X (RLEFT = 0x3007), R -> console Y (RUP = 0x3004).
+                    0x46 => Some((
+                        vec![
+                            joaat("INPUT_FRONTEND_X"),
+                            joaat("INPUT_FRONTEND_RLEFT"),
+                            joaat("INPUT_SCRIPT_RLEFT"),
+                            joaat("INPUT_CONTEXT_X"),
+                            joaat("INPUT_GAME_MENU_OPTION"),
+                            joaat("INPUT_MAP_MENU_OPTION"),
+                        ],
+                        0x3007u32,
+                    )),
+                    0x52 => Some((
+                        vec![
+                            joaat("INPUT_FRONTEND_Y"),
+                            joaat("INPUT_FRONTEND_RUP"),
+                            joaat("INPUT_SCRIPT_RUP"),
+                            joaat("INPUT_CONTEXT_Y"),
+                        ],
+                        0x3004u32,
+                    )),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let resolved = wheel_override
+                .as_ref()
+                .and_then(|(ids, fallback)| {
+                    resolve_active_sources(base, ids)
+                        .or_else(|| Some((0, vec![(*fallback, false, 1.0)])))
+                })
+                .or_else(|| resolve_active_sources(base, &actions));
+            if let Some((id, sources)) = resolved {
+                if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
+                    *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some((key, std::time::Instant::now(), std::time::Duration::ZERO));
+                    IN_WHEEL.store(true, Ordering::Relaxed);
+                } else if !in_menu && id == VEH_RADIO_ACTION && in_veh {
+                    *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = Some((
+                        key,
+                        std::time::Instant::now(),
+                        std::time::Duration::from_millis(160),
+                    ));
                 }
                 let (source, value) = (sources[0].0, sources[0].2);
                 let chord = sources.len();
@@ -1279,6 +1356,29 @@ mod tests {
     }
 
     #[test]
+    fn arrows_always_use_the_dpad_sources() {
+        assert_eq!(arrow_dpad_source(0x26), Some(0x3000));
+        assert_eq!(arrow_dpad_source(0x28), Some(0x3001));
+        assert_eq!(arrow_dpad_source(0x25), Some(0x3002));
+        assert_eq!(arrow_dpad_source(0x27), Some(0x3003));
+        assert_eq!(arrow_dpad_source(b'W' as u32), None);
+
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        let mut emit = |s, k, v| events.push((s, k, v));
+        apply_press(
+            &mut held,
+            0x26,
+            arrow_dpad_source(0x26).unwrap(),
+            false,
+            1.0,
+            &mut emit,
+        );
+        apply_release(&mut held, 0x26, &mut emit);
+        assert_eq!(events, vec![(0x3000, 7, 1.0), (0x3000, 11, 0.0)]);
+    }
+
+    #[test]
     fn opposing_axis_keys_combine_and_restore_on_release() {
         let mut held = Vec::new();
         let mut events = Vec::new();
@@ -1298,6 +1398,47 @@ mod tests {
                 (0x3011, 3, 0.0),
                 (0x3011, 3, -1.0),
                 (0x3011, 3, 0.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn trigger_binding_direction_never_suppresses_left_trigger() {
+        // The title's LT record is marked inverse, but LT/RT each have their
+        // own unipolar source.  An inverse LT must still emit a full press.
+        assert_eq!(bound_axis_value(0x3009, 1), 1.0);
+        assert_eq!(bound_axis_value(0x300c, 1), 1.0);
+        // Direction flags still reverse a bipolar stick axis.
+        assert_eq!(bound_axis_value(0x3010, 1), -1.0);
+
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        let mut emit = |s, k, v| events.push((s, k, v));
+        apply_press(
+            &mut held,
+            0x21,
+            0x3009,
+            true,
+            bound_axis_value(0x3009, 1),
+            &mut emit,
+        );
+        apply_press(
+            &mut held,
+            0x22,
+            0x300c,
+            true,
+            bound_axis_value(0x300c, 0),
+            &mut emit,
+        );
+        apply_release(&mut held, 0x21, &mut emit);
+        apply_release(&mut held, 0x22, &mut emit);
+        assert_eq!(
+            events,
+            vec![
+                (0x3009, 3, 1.0),
+                (0x300c, 3, 1.0),
+                (0x3009, 3, 0.0),
+                (0x300c, 3, 0.0),
             ]
         );
     }

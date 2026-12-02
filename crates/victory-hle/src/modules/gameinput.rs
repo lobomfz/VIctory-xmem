@@ -971,22 +971,21 @@ impl State {
             }
 
             let mut pad = PadState::default();
-            if in_menu {
+            if in_menu && in_map {
                 self.wheel_stick.clear();
-                if in_map {
-                    self.menu_stepper.clear();
-                    pad.left_x = nm.stick[0];
-                    pad.left_y = nm.stick[1];
-                    pad.left_trigger = zoom.0;
-                    pad.right_trigger = zoom.1;
-                } else {
-                    pad.buttons |= self.menu_stepper.step(now, nm.raw);
-                }
+                self.menu_stepper.clear();
+                pad.left_x = nm.stick[0];
+                pad.left_y = nm.stick[1];
+                pad.left_trigger = zoom.0;
+                pad.right_trigger = zoom.1;
             } else if in_wheel {
                 self.menu_stepper.clear();
                 let (wx, wy) = self.wheel_stick.step(nm.raw, mouse::sensitivity());
                 pad.right_x = wx;
                 pad.right_y = wy;
+            } else if in_menu {
+                self.wheel_stick.clear();
+                pad.buttons |= self.menu_stepper.step(now, nm.raw);
             } else {
                 self.menu_stepper.clear();
                 self.wheel_stick.clear();
