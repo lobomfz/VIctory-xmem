@@ -38,6 +38,32 @@ jobs:
           name: benchmark-smoke-artifacts
           path: local/benchmarks/ci-smoke/
 
+  windows-cpu-smoke:
+    name: Windows Native Benchmark Smoke
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Check native Windows benchmark targets
+        run: cargo check --locked -p victory-benchmark-suite --all-targets
+      - name: Lint native Windows benchmark targets
+        run: cargo clippy --locked -p victory-benchmark-suite --all-targets --no-deps -- -D clippy::needless_return
+      - name: Run benchmark suite unit and smoke tests
+        run: cargo test --locked -p victory-benchmark-suite --lib --test correctness --test smoke
+      - name: Build native Windows runner
+        run: cargo build --locked --release -p victory-benchmark-suite
+      - name: Run quick CPU-only benchmark suite
+        run: .\target\release\victory-bench.exe --repo-root . --quick --cpu-only --out local/benchmarks/ci-windows-smoke
+      - name: Upload Windows benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-windows-smoke-artifacts
+          path: local/benchmarks/ci-windows-smoke/
+
   gpu-bench:
     name: Self-Hosted GPU Benchmarks
     runs-on: [self-hosted, linux, gpu]
