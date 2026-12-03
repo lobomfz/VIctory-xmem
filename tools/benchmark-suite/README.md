@@ -73,6 +73,35 @@ By default, runs write all five artifacts to `local/benchmarks/<timestamp>-<mode
 - `analysis.md` — stability checks, bottlenecks, regressions/improvements, and explicit unsupported reasons
 - `report.html` — lightweight standalone HTML comparison view
 
+## Native Windows
+
+From the repository root in PowerShell or Command Prompt with Rust and MSVC
+installed, run the CPU suite directly through Cargo:
+
+```powershell
+cargo run --locked --release -p victory-benchmark-suite -- --repo-root . --quick --cpu-only --out local/benchmarks/windows-cpu
+cargo run --locked --release -p victory-benchmark-suite -- --repo-root . compare main HEAD --cpu-only --time-limit 120
+```
+
+For GPU runs, build the revision-bound test executable from a clean production
+checkout using PowerShell. Use `hardware` for the preferred native adapter or
+`software` for WARP. The runner probes the requested device before running GPU
+workloads. Set `BENCH_DXC` if DXC is installed outside the paths the suite checks.
+
+```powershell
+.\tools\benchmark-suite\build-gpu.ps1
+$env:BENCH_GPU_MODE = 'hardware'
+cargo run --locked --release -p victory-benchmark-suite -- --repo-root . env
+cargo run --locked --release -p victory-benchmark-suite -- --repo-root . --suite memory --quick --require-gpu
+```
+
+The Windows binary links `victory-gpu`, whose global allocator attempts to
+reserve an 8 GiB virtual address arena on the first allocation, including when
+running `--list`. This reservation consumes address space. Resident memory grows
+as pages are committed and touched. Compare timing and resident-memory results
+within the same OS, allocator, toolchain and workload configuration. Treat
+Windows and macOS results as separate environments.
+
 ## Linux and Bazzite GPU runs
 
 Use the project's Linux build environment with a provisioned Wine/Proton prefix, DXC, MSVC SDK, and working Vulkan/D3D12 drivers. The existing `./setup.sh sdk dlls mesa vkd3d prefix` steps prepare the project stack when those components are missing. Run from a native development shell or a Bazzite container with access to Vulkan devices and the configured Wine prefix.
@@ -86,7 +115,7 @@ export BENCH_WINE_PREFIX="$PWD/local/prefix"
 
 The probe builds once per revision, independently of timing runs. Use `BENCH_RTBENCH_EXE` to point to a revision-bound executable elsewhere and `BENCH_DXC` for the host path to an alternate DXC. A Wine runner accepts a Windows executable path followed by its arguments. The bundled runner honors `run.conf` and supports a caller-selected Vulkan ICD through `VK_DRIVER_FILES`. For GPU comparisons, provide each side's exact executable with `--base-env BENCH_RTBENCH_EXE=...` and `--cand-env BENCH_RTBENCH_EXE=...`. Use the same backend, adapter and runtime settings on both sides.
 
-For Lavapipe, set `BENCH_GPU_MODE=software` and `BENCH_LAVAPIPE_ICD` to the Mesa software ICD JSON when using the bundled Wine runner. Native Windows can select WARP with `BENCH_GPU_MODE=software`, after building the probe via Git Bash or setting `BENCH_GPU_REVISION` to the full commit SHA before building the ignored `victory-gpu` test executable. The active DXGI device is checked in both modes. Software mode uses a smaller workload and comparisons require matching backend and workload identity.
+For Lavapipe, set `BENCH_GPU_MODE=software` and `BENCH_LAVAPIPE_ICD` to the Mesa software ICD JSON when using the bundled Wine runner. Software mode uses a smaller workload and comparisons require matching backend and workload identity.
 
 The eight memory cases report D3D12 queue timestamp intervals around dispatch and verify eight shader output lanes against a CPU reference. The RDNA node probe in the ray tracing suite is a separate correctness check. Its process wall time is diagnostic metadata. Live RADV memory migration/aliasing, general translated-shader execution, texture upload and GPU barrier timing remain unsupported by this harness.
 

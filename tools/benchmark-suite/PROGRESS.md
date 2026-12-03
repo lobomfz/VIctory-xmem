@@ -189,3 +189,14 @@ git push fork tools/benchmark-suite
 - [#217](https://github.com/lobomfz/VIctory-xmem/pull/217), `45591b0` → `8754a4b`. The two Standard mapping model runs selected `orig` and `cursor_match_reuse`; 22,080 → 11,520 tree lookups, with identical alias-state and rejection digests. The standalone C model and the earlier sanitizer harness are separately attributed in the PR. Git diff and patch parsing checks passed. Production Mesa build and real RADV execution remain unavailable. Reports: `local/benchmarks/pass2b-217-model-{base,candidate}/results.json`.
 
 - [#222](https://github.com/lobomfz/VIctory-xmem/pull/222), `45591b0` → `d20f287`. The two Standard mapping model runs selected `orig_qsort` and `dirty_unsorted_skip`; 60 → 15 sorts, with identical merged intervals and rejection digests. The separate 10,000-round standalone C model is linked in the PR. A simulated merge with #217 found six nested hunk-header conflicts. Recalculated the combined offsets in a temporary patch, parsed it and verified both mapping models matched their independent digests. Either PR can land independently. Refresh the other's patch offsets after one lands. Real RADV remained unsupported. Reports: `local/benchmarks/pass2b-217-model-base/results.json`, `local/benchmarks/pass2b-222-model-candidate/results.json`, and `local/benchmarks/pass2b-217-222-combined-model/` (includes the local combined patch).
+
+## 6. Native Windows review follow-up
+
+[Kal0s-design’s Windows 11 / MSVC review](https://github.com/lobomfz/VIctory-xmem/pull/322#issuecomment-7392607705) found a private Windows adapter import, a Windows-only Clippy warning, missing native CI, assumed GPU capability, incomplete timeout cleanup and shell dependencies in the native build path.
+
+- `eebe810`: local D3D12.X COM pointer alias. `03201e9`: Windows Clippy return cleanup. `ccd03bf`: native MSVC check, Clippy, tests and release CPU smoke in Actions.
+- `d588cdb`: real native hardware/WARP device checks. CPU-only runs bypass the probe.
+- `af7f67c`: suspended spawn into a Windows Job Object, with a native grandchild timeout test.
+- `0d992f3`: PowerShell GPU builder and native capability report artifacts. README documents Cargo invocation, WARP and the allocator's 8 GiB virtual reservation.
+- Local Cargo checks and the Unix deadline test passed. Native Windows validation is tracked in [Actions](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47207208333).
+- Phase 7 is paused before publication. Implementation commit `19f71f9` is on local `codex/watch-clean-bitmap`. Its independent benchmark changes remain in the Benchmark Suite worktree. Check `local/benchmarks/phase7-watch-clean-bitmap/results.json` before restarting any benchmark.
