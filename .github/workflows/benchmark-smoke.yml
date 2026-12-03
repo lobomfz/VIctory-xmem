@@ -48,8 +48,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Check native Windows benchmark targets
-        run: cargo check --locked -p victory-benchmark-suite --all-targets
       - name: Lint native Windows benchmark targets
         run: cargo clippy --locked -p victory-benchmark-suite --all-targets --no-deps -- -D clippy::needless_return
       - name: Run benchmark suite unit and smoke tests

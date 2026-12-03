@@ -505,6 +505,13 @@ fn run_bounded(cmd: &mut Command, deadline: Option<Instant>) -> Result<std::proc
             cmd.get_program().to_string_lossy()
         );
     }
+    run_bounded_until(cmd, || Instant::now() >= deadline)
+}
+
+fn run_bounded_until(
+    cmd: &mut Command,
+    mut should_stop: impl FnMut() -> bool,
+) -> Result<std::process::ExitStatus> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(cmd, 0);
     #[cfg(windows)]
@@ -515,8 +522,7 @@ fn run_bounded(cmd: &mut Command, deadline: Option<Instant>) -> Result<std::proc
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if should_stop() {
             #[cfg(unix)]
             {
                 let _ = Command::new("/bin/kill")
@@ -535,7 +541,7 @@ fn run_bounded(cmd: &mut Command, deadline: Option<Instant>) -> Result<std::proc
                 cmd.get_program().to_string_lossy()
             );
         }
-        std::thread::sleep(left.min(Duration::from_millis(20)));
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1349,13 +1355,45 @@ mod execution_tests {
 
     #[test]
     fn time_budget_terminates_an_active_subprocess() {
-        let start = Instant::now();
-        let result = run_bounded(
-            Command::new("/bin/sleep").arg("3"),
-            Some(start + Duration::from_millis(40)),
-        );
+        let scratch = tempfile::tempdir().unwrap();
+        let ready_path = scratch.path().join("ready.pid");
+        let tmp_path = scratch.path().join("ready.pid.tmp");
+        let failsafe = Instant::now() + Duration::from_secs(15);
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '%s' \"$$\" > \"$BENCH_TEST_TMP_PID\" && mv \"$BENCH_TEST_TMP_PID\" \"$BENCH_TEST_READY_PID\" && exec /bin/sleep 30",
+        ])
+        .env("BENCH_TEST_TMP_PID", &tmp_path)
+        .env("BENCH_TEST_READY_PID", &ready_path);
+
+        let mut observed_pid: Option<u32> = None;
+        let result = run_bounded_until(&mut cmd, || {
+            if let Ok(text) = std::fs::read_to_string(&ready_path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                observed_pid = Some(pid);
+                return true;
+            }
+            Instant::now() >= failsafe
+        });
         assert!(result.unwrap_err().to_string().contains("time limit"));
-        assert!(start.elapsed() < Duration::from_secs(2));
+        let pid = observed_pid.expect("child process did not write readiness PID within failsafe");
+        let alive = Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        assert!(!alive, "timed-out child process {pid} survived termination");
+
+        let pre_expired = run_bounded(Command::new("/bin/sleep").arg("1"), Some(Instant::now()));
+        assert!(pre_expired
+            .unwrap_err()
+            .to_string()
+            .contains("before starting"));
     }
 
     #[test]

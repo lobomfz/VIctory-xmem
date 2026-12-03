@@ -93,17 +93,24 @@ fn timeout_terminates_the_native_process_tree() {
 
     let scratch = tempfile::tempdir().unwrap();
     let pid_path = scratch.path().join("child-pid");
-    let script = "$child = Start-Process -FilePath $env:ComSpec -ArgumentList '/d /c ping -n 30 127.0.0.1 >nul' -PassThru -WindowStyle Hidden; Set-Content -LiteralPath $env:BENCH_TEST_PID_PATH -Value $child.Id; Wait-Process -InputObject $child";
+    let script = "$child = Start-Process -FilePath $env:ComSpec -ArgumentList '/d /c ping -n 60 127.0.0.1 >nul' -PassThru -WindowStyle Hidden; $tmp = \"$($env:BENCH_TEST_PID_PATH).tmp\"; Set-Content -LiteralPath $tmp -Value $child.Id; Move-Item -LiteralPath $tmp -Destination $env:BENCH_TEST_PID_PATH -Force; Wait-Process -InputObject $child";
     let mut cmd = Command::new("powershell.exe");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("BENCH_TEST_PID_PATH", &pid_path);
-    let result = super::run_bounded(&mut cmd, Some(Instant::now() + Duration::from_secs(5)));
+
+    let mut observed_pid: Option<u32> = None;
+    let failsafe = Instant::now() + Duration::from_secs(30);
+    let result = super::run_bounded_until(&mut cmd, || {
+        if let Ok(text) = std::fs::read_to_string(&pid_path)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            observed_pid = Some(pid);
+            return true;
+        }
+        Instant::now() >= failsafe
+    });
     assert!(result.unwrap_err().to_string().contains("time limit"));
-    let pid: u32 = std::fs::read_to_string(pid_path)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let pid = observed_pid.expect("PowerShell test child did not signal readiness PID before failsafe");
     // SAFETY: OpenProcess yields a waitable handle if the grandchild still exists.
     let exited = unsafe {
         match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
