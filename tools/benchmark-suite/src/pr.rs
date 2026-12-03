@@ -1032,7 +1032,7 @@ fn classify_file_coverage(file: &str, passed: &BTreeSet<&str>) -> (Vec<String>, 
         return (ex, gap);
     }
 
-    if file == "crates/victory-gpu/src/host/rtbench.rs" {
+    if file == "crates/victory-gpu/src/host/benchmark_rtbench.rs" {
         let mut ex = Vec::new();
         if has("memory/gpu_guest_access_rtbench") {
             ex.push("memory/gpu_guest_access_rtbench".to_owned());

@@ -236,6 +236,11 @@ pub fn texture_queue(out: &Path) -> bool {
     ) else {
         return false;
     };
+    // The pinned historical fixture supplies the ordinary slot map.
+    // Revisions with the newer due index need an adapter for that state.
+    if scan.contains("self.by_due") || scan.contains("self.kinds") {
+        return false;
+    }
     let generated = if let (Some(next), Some(budget), Some(spent)) = (
         indented_item(
             &source,

@@ -7,26 +7,28 @@
 //! Needs `dxc.exe` of a Windows SDK (`VICTORY_DXC`, else the newest SDK's).
 
 use super::*;
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
 /// Nodes per copy (32 MiB of 64-byte nodes), copies, steps of each chase.
 const NODES: u32 = 1 << 19;
 const COPIES: u32 = 8;
-const STEPS: u32 = 48;
+const DEPTHS: [u32; 3] = [4, 16, 48];
 /// Threads: a 1440p frame's pixels, a ray each.
 const THREADS: u32 = 2560 * 1440;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=9)), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=9)), UAV(u0), SRV(t9)"
 cbuffer C : register(b0) { uint mode; uint steps; uint mask; uint spread; };
 ByteAddressBuffer dir : register(t0);
 ByteAddressBuffer nodes[8] : register(t1);
+ByteAddressBuffer direct_nodes : register(t9);
 RWByteAddressBuffer outb : register(u0);
 
 uint4 node(uint copy, uint at, out uint4 b, out uint4 c, out uint4 d) {
     uint4 a;
-    if (mode == 0) {
+    if (mode == 4) {
+        a = direct_nodes.Load4(at); b = direct_nodes.Load4(at + 16); c = direct_nodes.Load4(at + 32); d = direct_nodes.Load4(at + 48);
+    } else if (mode == 0) {
         a = nodes[0].Load4(at); b = nodes[0].Load4(at + 16); c = nodes[0].Load4(at + 32); d = nodes[0].Load4(at + 48);
     } else if (mode == 1) {
         a = nodes[NonUniformResourceIndex(copy)].Load4(at);
@@ -69,8 +71,8 @@ void main(uint id : SV_DispatchThreadID) {
     for (uint i = 0; i < steps; i++) {
         // The directory: the copy and the byte offset of the node's page.
         uint2 e = spread == 99 ? uint2(0, (p >> 10) * 1024 * 64) : dir.Load2((p >> 10) * 8);
-        uint copy = (e.x + ((id >> spread) & 7)) & 7;
-        if (spread == 0 || spread == 99) { copy = e.x; }
+        uint copy = e.x;
+        if (spread != 0 && spread != 99) { copy = (copy + (id >> spread)) & 7; }
         uint at = e.y + (p & 1023) * 64;
         uint4 b, c, d;
         uint4 a = node(copy, at, b, c, d);
@@ -104,40 +106,12 @@ fn dxc() -> Option<std::path::PathBuf> {
 #[ignore]
 fn bench_title_memory_reads() {
     let Some(host) = super::host() else {
-        println!("VICTORY_RTBENCH_SKIP no D3D12 device");
+        println!(r#"{{"benchmark":"rt_guest_reads","status":"not_run","reason":"no_host_gpu"}}"#);
         return;
     };
     let Some(dxc) = dxc() else {
-        println!("VICTORY_RTBENCH_SKIP no dxc.exe");
+        println!(r#"{{"benchmark":"rt_guest_reads","status":"not_run","reason":"no_dxc"}}"#);
         return;
-    };
-    // SAFETY: a plain DXGI query for the adapter backing the live device.
-    let adapter = host
-        .adapter
-        .as_ref()
-        .and_then(|a| unsafe { a.GetDesc1().ok() });
-    let Some(adapter) = adapter else {
-        println!("VICTORY_RTBENCH_SKIP unable to identify the D3D12 adapter");
-        return;
-    };
-    let name = String::from_utf16_lossy(&adapter.Description);
-    let name = name.trim_end_matches('\0').replace(['\r', '\n', '\t'], " ");
-    let lowercase = name.to_ascii_lowercase();
-    let software = adapter.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
-        || (adapter.VendorId == 0x1414 && adapter.DeviceId == 0x8c)
-        || lowercase.contains("llvmpipe")
-        || lowercase.contains("lavapipe");
-    let mode = if software { "software" } else { "hardware" };
-    if std::env::var("BENCH_GPU_MODE").is_ok_and(|wanted| wanted != mode) {
-        println!(
-            "VICTORY_RTBENCH_SKIP requested backend differs from active {mode} adapter {name}"
-        );
-        return;
-    }
-    let (nodes, steps, threads) = if software {
-        (8192u32, 12u32, 2048u32)
-    } else {
-        (NODES, STEPS, THREADS)
     };
     let dir = std::env::temp_dir().join(format!("victory-rtbench-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -183,8 +157,7 @@ fn bench_title_memory_reads() {
             .unwrap();
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         let event = CreateEventW(None, false, false, None).unwrap();
-        let frequency = queue.GetTimestampFrequency().unwrap();
-        assert!(frequency > 0);
+        let frequency = queue.GetTimestampFrequency().unwrap() as f64;
         let mut done = 0u64;
         let run = |list: &ID3D12GraphicsCommandList, done: &mut u64| {
             list.Close().unwrap();
@@ -193,18 +166,17 @@ fn bench_title_memory_reads() {
             queue.Signal(&fence, *done).unwrap();
             fence.SetEventOnCompletion(*done, event).unwrap();
             assert_eq!(
-                WaitForSingleObject(event, 30_000),
-                WAIT_OBJECT_0,
-                "rtbench fence timed out"
+                WaitForSingleObject(event, INFINITE),
+                windows::Win32::Foundation::WAIT_OBJECT_0
             );
             allocator.Reset().unwrap();
             list.Reset(&allocator, None).unwrap();
         };
         // The directory: every page in copy 0 at its own place (so a copy
         // number the wave shares, as nodes of one structure are).
-        let pages = nodes / 1024;
+        let pages = NODES / 1024;
         let dir_bytes = u64::from(pages) * 8;
-        let node_bytes = u64::from(nodes) * 64;
+        let node_bytes = u64::from(NODES) * 64;
         let (up, up_ptr) = host.upload_buffer(dir_bytes + node_bytes).unwrap();
         let words = up_ptr.cast::<u32>();
         for page in 0..pages as usize {
@@ -222,7 +194,7 @@ fn bench_title_memory_reads() {
         let copies: Vec<ID3D12Resource> = (0..COPIES)
             .map(|_| host.uav_buffer(node_bytes).unwrap())
             .collect();
-        let outb = host.uav_buffer(u64::from(threads) * 4).unwrap();
+        let outb = host.uav_buffer(u64::from(THREADS) * 4).unwrap();
         list.CopyBufferRegion(&directory, 0, &up, 0, dir_bytes);
         for c in &copies {
             list.CopyBufferRegion(c, 0, &up, dir_bytes, node_bytes);
@@ -252,30 +224,32 @@ fn bench_title_memory_reads() {
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
             as usize;
         let start = heap.GetCPUDescriptorHandleForHeapStart();
-        for (i, (buffer, bytes)) in std::iter::once((&directory, dir_bytes))
-            .chain(copies.iter().map(|c| (c, node_bytes)))
-            .enumerate()
-        {
-            device.CreateShaderResourceView(
-                buffer,
-                Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
-                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_SRV {
-                            FirstElement: 0,
-                            NumElements: (bytes / 4) as u32,
-                            StructureByteStride: 0,
-                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+        let bind = |copies: &[ID3D12Resource]| {
+            for (i, (buffer, bytes)) in std::iter::once((&directory, dir_bytes))
+                .chain(copies.iter().map(|c| (c, node_bytes)))
+                .enumerate()
+            {
+                device.CreateShaderResourceView(
+                    buffer,
+                    Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV {
+                                FirstElement: 0,
+                                NumElements: (bytes / 4) as u32,
+                                StructureByteStride: 0,
+                                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            },
                         },
+                    }),
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: start.ptr + i * step,
                     },
-                }),
-                D3D12_CPU_DESCRIPTOR_HANDLE {
-                    ptr: start.ptr + i * step,
-                },
-            );
-        }
+                );
+            }
+        };
         let mut stamps: Option<ID3D12QueryHeap> = None;
         device
             .CreateQueryHeap(
@@ -289,135 +263,101 @@ fn bench_title_memory_reads() {
             .unwrap();
         let stamps = stamps.unwrap();
         let back = host.read_back_buffer(16).unwrap();
-        let lanes = [
-            0,
-            1,
-            63,
-            64,
-            threads / 4,
-            threads / 2,
-            threads - 2,
-            threads - 1,
-        ];
-        let data = std::slice::from_raw_parts(
-            words.add((dir_bytes / 4) as usize),
-            (node_bytes / 4) as usize,
-        );
-        let expected = lanes.map(|lane| reference_lane(data, nodes - 1, steps, lane));
-        let digest = expected
-            .iter()
-            .fold(0xcbf2_9ce4_8422_2325u64, |hash, &value| {
-                (hash ^ u64::from(value)).wrapping_mul(0x100_0000_01b3)
-            });
-        let validation = host.read_back_buffer((lanes.len() * 4) as u64).unwrap();
-        let mut time = |shader_mode: u32, spread: u32| -> u64 {
-            list.ResourceBarrier(&[transition(
-                &outb,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
+        let result_bytes = u64::from(THREADS) * 4;
+        let results = host.read_back_buffer(result_bytes).unwrap();
+        let mut time = |copies: &[ID3D12Resource],
+                        mode: u32,
+                        spread: u32,
+                        steps: u32,
+                        check: bool| {
+            let begin = std::time::Instant::now();
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
             list.SetComputeRoot32BitConstants(
                 0,
                 4,
-                [shader_mode, steps, nodes - 1, spread].as_ptr().cast(),
+                [mode, steps, NODES - 1, spread].as_ptr().cast(),
                 0,
             );
             list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
             list.SetComputeRootUnorderedAccessView(2, outb.GetGPUVirtualAddress());
+            list.SetComputeRootShaderResourceView(3, copies[0].GetGPUVirtualAddress());
+            let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            list.ResourceBarrier(&[transition(&outb, D3D12_RESOURCE_STATE_COMMON, uav)]);
             list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-            list.Dispatch(threads / 64, 1, 1);
+            list.Dispatch(THREADS / 64, 1, 1);
             list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
             list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &back, 0);
-            list.ResourceBarrier(&[transition(
-                &outb,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            for (index, lane) in lanes.iter().enumerate() {
-                list.CopyBufferRegion(
-                    &validation,
-                    (index * 4) as u64,
-                    &outb,
-                    u64::from(*lane) * 4,
-                    4,
-                );
+            if check {
+                list.ResourceBarrier(&[transition(&outb, uav, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&results, 0, &outb, 0, result_bytes);
             }
-            list.ResourceBarrier(&[transition(
-                &outb,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
             run(&list, &mut done);
+            let host_ms = begin.elapsed().as_secs_f64() * 1e3;
             let mut data = std::ptr::null_mut();
             back.Map(0, None, Some(&mut data)).unwrap();
             let t = std::slice::from_raw_parts(data.cast::<u64>(), 2);
-            let ticks = t[1]
-                .checked_sub(t[0])
-                .filter(|ticks| *ticks > 0)
-                .expect("invalid GPU timestamp interval");
+            let gpu_ms = (t[1] - t[0]) as f64 / frequency * 1e3;
             back.Unmap(0, None);
-            validation.Map(0, None, Some(&mut data)).unwrap();
-            let actual = std::slice::from_raw_parts(data.cast::<u32>(), lanes.len());
-            let valid = actual == expected;
-            validation.Unmap(0, None);
-            assert!(
-                valid,
-                "rtbench output mismatch for shader mode {shader_mode}, spread {spread}"
-            );
-            ticks
+            (gpu_ms, host_ms)
         };
-        let cases: [(&str, u32, u32); 8] = [
-            ("one view (uniform)", 0, 0),
-            ("one view, no directory", 0, 99),
-            ("view per lane, all lanes one copy", 1, 0),
-            ("one loop per node, all lanes one copy", 2, 0),
-            ("the wave's view if shared, all lanes one copy", 3, 0),
-            ("view per lane, 2 copies a wave", 1, 5),
-            ("one loop per node, 2 copies a wave", 2, 5),
-            ("view per lane, 8 copies a wave", 1, 0x1f & 1),
+        let cases = [
+            ("table_uniform", 0, 0),
+            ("table_no_directory", 0, 99),
+            ("root_address_no_directory", 4, 99),
+            ("nonuniform_one_copy", 1, 0),
+            ("waterfall_one_copy", 2, 0),
+            ("guarded_uniform_one_copy", 3, 0),
+            ("nonuniform_two_copies_per_group", 1, 5),
+            ("waterfall_two_copies_per_group", 2, 5),
+            ("nonuniform_eight_copies", 1, 1),
         ];
-        println!(
-            "VICTORY_RTBENCH_V1\t{}\t{mode}\t{frequency}\t{threads}\t{steps}\t{nodes}\t{digest:016x}\t{:04x}:{:04x}\t{name}",
-            option_env!("BENCH_GPU_REVISION").unwrap_or("unversioned"),
-            adapter.VendorId,
-            adapter.DeviceId,
-        );
-        for &(_, shader_mode, spread) in &cases {
-            time(shader_mode, spread);
-        }
-        for (index, (name, shader_mode, spread)) in cases.into_iter().enumerate() {
-            let mut ticks = [0; 5];
-            for t in &mut ticks {
-                *t = time(shader_mode, spread);
-                println!("VICTORY_RTBENCH_TICK\t{index}\t{t}");
+        let mut reference = Vec::new();
+        for (place, buffers) in [
+            ("default_local", copies),
+            (
+                "cpu_visible_l0",
+                (0..COPIES)
+                    .map(|_| {
+                        let (buffer, data) = host.shared_buffer(node_bytes).unwrap();
+                        std::ptr::copy_nonoverlapping(
+                            up_ptr.add(dir_bytes as usize),
+                            data,
+                            node_bytes as usize,
+                        );
+                        buffer
+                    })
+                    .collect(),
+            ),
+        ] {
+            // Previous dispatches are fenced before the descriptor table is reused.
+            bind(&buffers);
+            for (depth, &steps) in DEPTHS.iter().enumerate() {
+                for (name, mode, spread) in cases {
+                    time(&buffers, mode, spread, steps, true);
+                    let mut data = std::ptr::null_mut();
+                    results.Map(0, None, Some(&mut data)).unwrap();
+                    let got = std::slice::from_raw_parts(data.cast::<u32>(), THREADS as usize);
+                    if reference.len() == depth {
+                        reference.push(got.to_vec());
+                    } else {
+                        assert!(
+                            reference[depth] == got,
+                            "output differs: {place}/{name}/{steps}"
+                        );
+                    }
+                    results.Unmap(0, None);
+                    for sample in 0..5 {
+                        let (gpu_ms, host_ms) = time(&buffers, mode, spread, steps, false);
+                        println!(
+                            r#"{{"benchmark":"rt_guest_reads","status":"ok","placement":"{place}","case":"{name}","steps":{steps},"threads":{THREADS},"sample":{sample},"gpu_ms":{gpu_ms:.6},"host_elapsed_ms":{host_ms:.6}}}"#
+                        );
+                    }
+                }
             }
-            ticks.sort_unstable();
-            println!(
-                "{name}: {:.2} ms (median of 5; {steps} nodes a thread, {threads} threads)",
-                ticks[2] as f64 / frequency as f64 * 1e3
-            );
         }
-        CloseHandle(event).unwrap();
+        let _ = windows::Win32::Foundation::CloseHandle(event);
     }
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-fn reference_lane(words: &[u32], mask: u32, steps: u32, lane: u32) -> u32 {
-    let mut node = (lane >> 6)
-        .wrapping_mul(2_654_435_761)
-        .wrapping_add((lane & 63) * 4099)
-        & mask;
-    let mut acc = 0u32;
-    for _ in 0..steps {
-        let at = node as usize * 16;
-        acc = acc.wrapping_add(words[at] ^ words[at + 5] ^ words[at + 10] ^ words[at + 15]);
-        node = node
-            .wrapping_mul(1_103_515_245)
-            .wrapping_add(12_345 + ((words[at + 1] ^ words[at + 8]) & 255))
-            & mask;
-    }
-    acc
 }

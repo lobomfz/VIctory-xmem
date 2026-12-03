@@ -260,14 +260,16 @@ const WINDOW_MOST: u64 = 64;
 
 /// Since the last line: indirect executions with arguments in place, those
 /// clamped alone for it, and the 1 MiB ranges they came from (diagnostics).
-static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// An indirect execution of `kind` with its arguments at `arguments` in place.
 fn in_place_indirect(arguments: u64, kind: u32) {
-    IN_PLACE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
-    IN_PLACE_INDIRECT[1].fetch_add(u64::from(true), Ordering::Relaxed);
+    // The range histogram only feeds this module's INFO report. In normal
+    // play several recording threads can hit this lock thousands of times per frame.
+    if !tracing::event_enabled!(tracing::Level::INFO) {
+        return;
+    }
     let slot = match kind {
         2 => 1,
         10 => 2,
@@ -284,11 +286,11 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
     crate::indirect::batch::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::waits::line(frames);
-    let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
-    if all == 0 {
+    let ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
+    if ranges.is_empty() {
         return;
     }
-    let ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
+    let all: u64 = ranges.values().flatten().sum();
     let mut by: Vec<(u64, [u64; 3])> = ranges.into_iter().collect();
     by.sort_by_key(|(_, n)| std::cmp::Reverse(n.iter().sum::<u64>()));
     let top: Vec<String> = by
@@ -307,7 +309,7 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
     tracing::info!(
         "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them; from {} ranges of 1 MiB, the busiest: {}",
         all as f64 / frames,
-        alone as f64 / frames,
+        all as f64 / frames,
         by.len(),
         top.join("; ")
     );

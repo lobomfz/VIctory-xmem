@@ -96,7 +96,7 @@ pub fn run_rtbench(repo: &Path, gpu: &GpuCapability) -> AdapterOutcome<Result<Rt
         );
         let mut cmd = launch(repo, &exe)?;
         cmd.args([
-            "host::rtbench::bench_title_memory_reads",
+            "host::benchmark_rtbench::bench_title_memory_reads",
             "--exact",
             "--ignored",
             "--nocapture",
