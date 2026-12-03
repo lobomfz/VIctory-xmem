@@ -1,6 +1,7 @@
 pub mod adapter;
 pub mod adapters;
 pub mod compare;
+pub mod dxil_inspect;
 pub mod env;
 pub mod fixtures;
 pub mod gpu_bridge;

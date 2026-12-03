@@ -177,7 +177,8 @@ pub fn print_comparison_summary(comp: &ComparisonReport) {
         for fc in &cov.files {
             if fc.covered {
                 println!(
-                    "  [covered]   {} -> {}{}",
+                    "  [{:<8}] {} -> {}{}",
+                    fc.verification,
                     fc.file,
                     fc.exercised_by.join(", "),
                     fc.gap_reason
@@ -191,6 +192,19 @@ pub fn print_comparison_summary(comp: &ComparisonReport) {
                     fc.file,
                     fc.gap_reason.as_deref().unwrap_or("no benchmark coverage")
                 );
+            }
+        }
+        if let Some(act) = &cov.activation {
+            println!(
+                "  Activation: verified={} | eligible_cases={} | rejected_cases={} (rejected_unchanged={})",
+                act.verified,
+                act.eligible_cases,
+                act.rejected_cases,
+                act.rejected_unchanged
+                    .map_or("n/a", |b| if b { "true" } else { "FALSE" })
+            );
+            for d in &act.metric_deltas {
+                println!("    * {d}");
             }
         }
     }
@@ -352,8 +366,56 @@ fn comparison_to_json(comp: &ComparisonReport) -> JsonValue {
                 JsonValue::Number(cov.code_files_covered as f64),
             ),
             (
+                "code_files_verified",
+                JsonValue::Number(cov.code_files_verified as f64),
+            ),
+            (
                 "doc_files_ignored",
                 JsonValue::Number(cov.doc_files_ignored as f64),
+            ),
+            (
+                "activation",
+                match &cov.activation {
+                    None => JsonValue::Null,
+                    Some(a) => JsonValue::obj([
+                        ("verified", JsonValue::Bool(a.verified)),
+                        (
+                            "eligible_cases",
+                            JsonValue::Number(a.eligible_cases as f64),
+                        ),
+                        (
+                            "rejected_cases",
+                            JsonValue::Number(a.rejected_cases as f64),
+                        ),
+                        (
+                            "rejected_unchanged",
+                            match a.rejected_unchanged {
+                                Some(b) => JsonValue::Bool(b),
+                                None => JsonValue::Null,
+                            },
+                        ),
+                        (
+                            "activated_benchmarks",
+                            JsonValue::Array(
+                                a.activated_benchmarks
+                                    .iter()
+                                    .cloned()
+                                    .map(JsonValue::String)
+                                    .collect(),
+                            ),
+                        ),
+                        (
+                            "metric_deltas",
+                            JsonValue::Array(
+                                a.metric_deltas
+                                    .iter()
+                                    .cloned()
+                                    .map(JsonValue::String)
+                                    .collect(),
+                            ),
+                        ),
+                    ]),
+                },
             ),
             ("summary", JsonValue::String(cov.summary.clone())),
             (
@@ -365,6 +427,7 @@ fn comparison_to_json(comp: &ComparisonReport) -> JsonValue {
                             JsonValue::obj([
                                 ("file", JsonValue::String(f.file.clone())),
                                 ("covered", JsonValue::Bool(f.covered)),
+                                ("verification", JsonValue::String(f.verification.clone())),
                                 (
                                     "exercised_by",
                                     JsonValue::Array(
@@ -561,12 +624,28 @@ fn render_comp_summary_md(c: &ComparisonReport) -> String {
                 };
                 let _ = writeln!(
                     s,
-                    "| `{}` | {} | {} | {} |",
+                    "| `{}` | {} ({}) | {} | {} |",
                     fc.file,
                     if fc.covered { "yes" } else { "NO" },
+                    fc.verification,
                     ex,
                     fc.gap_reason.as_deref().unwrap_or("-")
                 );
+            }
+            s.push('\n');
+        }
+        if let Some(act) = &cov.activation {
+            let _ = writeln!(
+                s,
+                "- **Activation check:** verified=`{}`, eligible_cases=`{}`, rejected_cases=`{}`, rejected_unchanged=`{}`",
+                act.verified,
+                act.eligible_cases,
+                act.rejected_cases,
+                act.rejected_unchanged
+                    .map_or("n/a".to_owned(), |b| b.to_string())
+            );
+            for d in &act.metric_deltas {
+                let _ = writeln!(s, "  - `{d}`");
             }
             s.push('\n');
         }

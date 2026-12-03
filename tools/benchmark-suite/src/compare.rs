@@ -122,7 +122,7 @@ pub fn compare_pr(
         }
     }
     let mut comp = compare_revisions(repo_root, &pr_info.base_sha, &pr_info.head_sha, &opts)?;
-    let coverage = analyze_coverage(&pr_info.changed_files, &comp.candidate);
+    let coverage = analyze_coverage(&pr_info.changed_files, Some(&comp.baseline), &comp.candidate);
     comp.pr_info = Some(pr_info);
     comp.coverage = Some(coverage);
     Ok(comp)
@@ -549,6 +549,7 @@ fn check_equivalence(b: &BenchmarkResult, c: &BenchmarkResult) -> (OutputEquival
         b.name.as_str(),
         "shaders/translate_corpus"
             | "shaders/guest_load_clusters"
+            | "shaders/uniform_guest_loads"
             | "shaders/node_probe_emit"
             | "frame/synthetic_workload"
     ) {

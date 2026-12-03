@@ -333,7 +333,8 @@ impl OutputEquivalence {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverageStatus {
-    Full,
+    Verified,
+    Inferred,
     Partial,
     Missing,
 }
@@ -341,7 +342,8 @@ pub enum CoverageStatus {
 impl CoverageStatus {
     pub fn as_str(self) -> &'static str {
         match self {
-            CoverageStatus::Full => "Full",
+            CoverageStatus::Verified => "Verified",
+            CoverageStatus::Inferred => "Inferred",
             CoverageStatus::Partial => "Partial",
             CoverageStatus::Missing => "Missing coverage",
         }
@@ -371,9 +373,21 @@ pub struct PrSummary {
 }
 
 #[derive(Debug, Clone)]
+pub struct ActivationSummary {
+    pub verified: bool,
+    pub eligible_cases: u64,
+    pub activated_benchmarks: Vec<String>,
+    pub rejected_cases: u64,
+    pub rejected_unchanged: Option<bool>,
+    pub metric_deltas: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct FileCoverage {
     pub file: String,
     pub covered: bool,
+    /// `"verified"`, `"inferred"`, or `"uncovered"`.
+    pub verification: String,
     pub exercised_by: Vec<String>,
     pub gap_reason: Option<String>,
 }
@@ -383,7 +397,9 @@ pub struct CoverageReport {
     pub status: CoverageStatus,
     pub code_files_total: usize,
     pub code_files_covered: usize,
+    pub code_files_verified: usize,
     pub doc_files_ignored: usize,
+    pub activation: Option<ActivationSummary>,
     pub files: Vec<FileCoverage>,
     pub summary: String,
 }

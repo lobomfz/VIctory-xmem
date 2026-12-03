@@ -48,6 +48,29 @@ pub fn build_fspx_compute_container(
     uav_table_offset_dwords: Option<u32>,
     sampler_sgpr: Option<u8>,
 ) -> Vec<u8> {
+    build_fspx_compute_container_full(
+        words,
+        user_sgprs,
+        wave64,
+        table_sgpr,
+        srv_table_offset_dwords,
+        uav_table_offset_dwords,
+        sampler_sgpr,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_fspx_compute_container_full(
+    words: &[u32],
+    user_sgprs: u8,
+    wave64: bool,
+    table_sgpr: Option<u8>,
+    srv_table_offset_dwords: Option<u32>,
+    uav_table_offset_dwords: Option<u32>,
+    sampler_sgpr: Option<u8>,
+    root_constants: Option<(u8, u8)>,
+) -> Vec<u8> {
     const FSPX_VERSION: u32 = 1;
     const FSPX_HEADER: usize = 0x10;
     const FSPX_PACKET: u32 = 0;
@@ -82,6 +105,7 @@ pub fn build_fspx_compute_container(
                     table_off: u32,
                     reg: u32,
                     dim: u32,
+                    dwords: u8,
                     sgpr: u8,
                     slot: u8| {
         let mut r = [0u8; FSPX_RECORD];
@@ -91,7 +115,7 @@ pub fn build_fspx_compute_container(
         r[8..12].copy_from_slice(&table_off.to_le_bytes());
         r[12..16].copy_from_slice(&reg.to_le_bytes());
         r[16..20].copy_from_slice(&dim.to_le_bytes());
-        r[20] = 4;
+        r[20] = dwords;
         r[21] = sgpr;
         r[22] = slot;
         r[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -99,14 +123,17 @@ pub fn build_fspx_compute_container(
     };
     if let Some(sgpr) = table_sgpr {
         if let Some(off) = srv_table_offset_dwords {
-            push_rec(&mut records, 0, 3, off, 0, 1, sgpr, 0);
+            push_rec(&mut records, 0, 3, off, 0, 1, 4, sgpr, 0);
         }
         if let Some(off) = uav_table_offset_dwords {
-            push_rec(&mut records, 3, 3, off, 0, 1, sgpr, 0);
+            push_rec(&mut records, 3, 3, off, 0, 1, 4, sgpr, 0);
         }
     }
     if let Some(sgpr) = sampler_sgpr {
-        push_rec(&mut records, 1, 3, 0, 0, 0, sgpr, 1);
+        push_rec(&mut records, 1, 3, 0, 0, 0, 4, sgpr, 1);
+    }
+    if let Some((sgpr, dwords)) = root_constants {
+        push_rec(&mut records, 2, 0, 0, 0, 0, dwords, sgpr, 2);
     }
 
     let mut metadata = vec![0u8; FSPX_RECORDS];
@@ -275,37 +302,163 @@ pub fn synthetic_shader_corpus() -> SyntheticShaderCorpus {
     }
 }
 
-/// Builds a real FSPX compute shader containing 8 consecutive same-page
-/// 40-bit guest-memory `global_load_dword`s at 64-byte-aligned addresses
-/// accumulated into a root UAV store, exercising guest-address lowering and
-/// PR #305's `VICTORY_CLUSTER_GUEST_LOADS` coalescing pass.
-pub fn guest_load_cluster_container() -> Vec<u8> {
+fn build_guest_load_cluster_program(
+    align_mask: u32,
+    low_or: u32,
+    loads: &[(u32, u32)],
+    store_reg: u32,
+) -> Vec<u8> {
     let mut words = vec![
         0xBE84_0300, // s_mov_b32 s4, s0
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202,
         0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (UAV)
-        0x3404_0086, // v_lshlrev_b32 v2, 6, v0 (64B-aligned low guest addr)
+        0x7E02_02FF,
+        align_mask,  // v_mov_b32 v1, literal(align_mask) -> proven trailing_zeros in bitcode::low_bits_of
+        0x3604_0300, // v_and_b32 v2, v0, v1 (dynamic term keeps resource::track on MEMORY path)
         0x7E06_0284, // v_mov_b32 v3, 4 (high bits inside [4G, 128G))
     ];
-    for i in 0..8u32 {
-        let offset = i * 4;
-        let dst = 4 + i;
+    if low_or != 0 {
+        words.extend([
+            0x7E02_02FF,
+            low_or,      // v_mov_b32 v1, literal(low_or)
+            0x3804_0302, // v_or_b32 v2, v2, v1
+        ]);
+    }
+    for &(dst, offset) in loads {
         // global_load_dword v[dst], v[2:3], off offset:offset
         words.extend([0xDC30_8000 | offset, (dst << 24) | 0x007D_0002]);
     }
     words.push(0xBF8C_0070); // s_waitcnt vmcnt(0) lgkmcnt(0)
-    for i in 5..12u32 {
-        // v_add_nc_u32 v4, v[i], v4
-        words.push(0x4A08_0900 | i);
+    let first_dst = loads.first().map(|l| l.0).unwrap_or(store_reg);
+    if first_dst != store_reg {
+        words.push(0x7E00_0300 | (store_reg << 17) | first_dst); // v_mov_b32 v[store_reg], v[first_dst]
+    }
+    for &(dst, _) in loads.iter().skip(1) {
+        if dst != store_reg {
+            // v_add_nc_u32 v[store_reg], v[dst], v[store_reg]
+            words.push(0x4A00_0100 | (store_reg << 17) | (store_reg << 9) | dst);
+        }
     }
     words.extend([
         0x3428_0082, // v_lshlrev_b32 v20, 2, v0
         0xE070_1000,
-        0x8002_0414, // buffer_store_dword v4, v20, s[8:11], 0 offen
+        0x8002_0014 | (store_reg << 8), // buffer_store_dword v[store_reg], v20, s[8:11], 0 offen
         0xBF81_0000, // s_endpgm
     ]);
     build_fspx_compute_container(&words, 2, false, Some(0), None, Some(0), None)
+}
+
+/// Qualifying synthetic FSPX compute containers matching PR #305's actual
+/// same-page clustering preconditions (`low_bits_of`, contiguous/sparse runs <= 8).
+pub fn guest_load_cluster_qualifying_containers() -> Vec<(&'static str, Vec<u8>)> {
+    let contig_8: Vec<(u32, u32)> = (0..8u32).map(|i| (4 + i, 4 * i)).collect();
+    let contig_4: Vec<(u32, u32)> = (0..4u32).map(|i| (4 + i, 4 * i)).collect();
+    let sparse_3 = vec![(4, 0), (5, 8), (6, 24)];
+    vec![
+        (
+            "cluster_8_contiguous",
+            build_guest_load_cluster_program(0xFFFF_FF80, 0, &contig_8, 4),
+        ),
+        (
+            "cluster_4_contiguous",
+            build_guest_load_cluster_program(0xFFFF_FF80, 0, &contig_4, 4),
+        ),
+        (
+            "cluster_3_sparse_gaps",
+            build_guest_load_cluster_program(0xFFFF_FF80, 0, &sparse_3, 4),
+        ),
+    ]
+}
+
+/// Rejected PR #305 boundary cases (page crossing, overlapping destinations,
+/// out-of-order offsets, >256B span) that must remain byte-identical.
+pub fn guest_load_cluster_rejected_containers() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        (
+            "rejected_page_cross",
+            build_guest_load_cluster_program(0xFFFF_FF80, 124, &[(4, 0), (5, 4)], 4),
+        ),
+        (
+            "rejected_overlap_dst",
+            build_guest_load_cluster_program(0xFFFF_FF80, 0, &[(4, 0), (4, 4)], 4),
+        ),
+        (
+            "rejected_out_of_order",
+            build_guest_load_cluster_program(0xFFFF_FF80, 0, &[(4, 4), (5, 0)], 4),
+        ),
+        (
+            "rejected_span_gt_256",
+            build_guest_load_cluster_program(0xFFFF_FF80, 0, &[(4, 0), (5, 256)], 4),
+        ),
+    ]
+}
+
+/// Builds a primary qualifying FSPX compute container for PR #305 guest-load clustering.
+pub fn guest_load_cluster_container() -> Vec<u8> {
+    guest_load_cluster_qualifying_containers()
+        .into_iter()
+        .next()
+        .map(|(_, b)| b)
+        .unwrap_or_default()
+}
+
+/// Qualifying synthetic FSPX compute containers for PR #302 (`s_load_dwordx4`
+/// with dispatch-uniform user-data SGPR guest addresses `s[2:3]`).
+pub fn uniform_guest_load_qualifying_containers() -> Vec<(&'static str, Vec<u8>)> {
+    // user_sgprs = 4: s0 = root UAV table, s[2:3] = user-data guest 64-bit address (no root param -> MEMORY).
+    let user_data_words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (root UAV)
+        0xF408_0301,
+        0xFA00_0000, // s_load_dwordx4 s[12:15], s[2:3], 0x0 (uniform user-data guest load 1)
+        0xF408_0401,
+        0xFA00_0040, // s_load_dwordx4 s[16:19], s[2:3], 0x40 (uniform user-data guest load 2)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E04_020C, // v_mov_b32 v2, s12
+        0x4A04_0410, // v_add_nc_u32 v2, s16, v2
+        0x3428_0082, // v_lshlrev_b32 v20, 2, v0
+        0xE070_1000,
+        0x8002_0214, // buffer_store_dword v2, v20, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let uniform_user = build_fspx_compute_container_full(
+        &user_data_words,
+        4,
+        false,
+        Some(0),
+        None,
+        Some(0),
+        None,
+        Some((2, 2)),
+    );
+    vec![("uniform_user_data_smem_guest", uniform_user)]
+}
+
+/// Rejected PR #302 scalar guest load where the address depends on `v_readfirstlane_b32`
+/// (non-user-data / dynamic address), forcing fallback to nonuniform handle selection.
+pub fn uniform_guest_load_rejected_containers() -> Vec<(&'static str, Vec<u8>)> {
+    let dynamic_words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (root UAV)
+        0x7E04_0500, // v_readfirstlane_b32 s2, v0 (not proven user-data / literal)
+        0xBE83_0384, // s_mov_b32 s3, 4
+        0xF408_0301,
+        0xFA00_0000, // s_load_dwordx4 s[12:15], s[2:3], 0x0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E04_020C, // v_mov_b32 v2, s12
+        0x3428_0082, // v_lshlrev_b32 v20, 2, v0
+        0xE070_1000,
+        0x8002_0214, // buffer_store_dword v2, v20, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let dynamic =
+        build_fspx_compute_container(&dynamic_words, 4, false, Some(0), None, Some(0), None);
+    vec![("rejected_dynamic_smem_guest", dynamic)]
 }
 
 /// Generates synthetic GFX10 ISA bytes matching `guard_runs.rs` for structurisation microbenchmarks.

@@ -438,6 +438,11 @@ impl BenchmarkAdapter for XmemAdapter {
         })
     }
 
+    fn translate_shader_dxil(&self, container: &[u8]) -> Result<Vec<u8>> {
+        let host = emit::translate(container).context("victory_shader::emit::translate")?;
+        Ok(host.dxil)
+    }
+
     fn structurise_program(&self, isa_bytes: &[u8], wave64: bool, vgprs: u16) -> Result<u64> {
         let prog = native::NativeProgram {
             stage: native::HwStage::Cs,

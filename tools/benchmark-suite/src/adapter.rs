@@ -63,6 +63,13 @@ pub trait BenchmarkAdapter: Send + Sync {
 
     fn translate_shader(&self, container: &[u8]) -> anyhow::Result<ShaderTranslationOutput>;
 
+    /// Un-timed inspection helper returning raw translated DXIL bytes for
+    /// structural/instruction verification outside benchmark timing loops.
+    fn translate_shader_dxil(&self, container: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let _ = self.translate_shader(container)?;
+        anyhow::bail!("adapter does not expose raw DXIL bytes for inspection")
+    }
+
     fn structurise_program(&self, isa_bytes: &[u8], wave64: bool, vgprs: u16) -> anyhow::Result<u64>;
 
     fn track_shader_descriptors(&self, container: &[u8]) -> anyhow::Result<u64>;

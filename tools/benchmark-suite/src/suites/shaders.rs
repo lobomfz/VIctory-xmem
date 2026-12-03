@@ -2,8 +2,13 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use crate::adapter::AdapterOutcome;
+use crate::dxil_inspect::{DxilMetrics, inspect_dxil};
 use crate::env::current_rss_bytes;
-use crate::fixtures::{guest_load_cluster_container, guard_run_isa, synthetic_shader_corpus};
+use crate::fixtures::{
+    guard_run_isa, guest_load_cluster_qualifying_containers,
+    guest_load_cluster_rejected_containers, synthetic_shader_corpus,
+    uniform_guest_load_qualifying_containers, uniform_guest_load_rejected_containers,
+};
 use crate::protocol::{BenchmarkResult, SuiteId};
 use crate::suites::{RunCtx, make_error_result, make_micro_result, make_unsupported_result};
 
@@ -11,6 +16,7 @@ pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
     vec![
         bench_translate_corpus(ctx),
         bench_guest_load_clusters(ctx),
+        bench_uniform_guest_loads(ctx),
         bench_structurise_guard_runs(ctx),
         bench_node_probe_emit(ctx),
         bench_gpu_execute(ctx),
@@ -123,66 +129,182 @@ fn bench_translate_corpus(ctx: &RunCtx<'_>) -> BenchmarkResult {
     res
 }
 
+fn inspect_shader_batch(
+    ctx: &RunCtx<'_>,
+    qualifying: &[(&'static str, Vec<u8>)],
+    rejected: &[(&'static str, Vec<u8>)],
+) -> Result<(DxilMetrics, String, String, bool), String> {
+    let mut qual_agg = DxilMetrics {
+        structural_valid: true,
+        ..DxilMetrics::default()
+    };
+    let mut qual_hash = blake3::Hasher::new();
+    for (label, bytes) in qualifying {
+        let dxil = ctx
+            .adapter
+            .translate_shader_dxil(bytes)
+            .map_err(|e| format!("inspect `{label}` failed: {e:#}"))?;
+        qual_hash.update(&dxil);
+        let m = inspect_dxil(&dxil).map_err(|e| format!("bitcode `{label}` invalid: {e:#}"))?;
+        qual_agg.accumulate(&m);
+    }
+
+    let mut rej_agg = DxilMetrics {
+        structural_valid: true,
+        ..DxilMetrics::default()
+    };
+    let mut rej_hash = blake3::Hasher::new();
+    for (label, bytes) in rejected {
+        let dxil = ctx
+            .adapter
+            .translate_shader_dxil(bytes)
+            .map_err(|e| format!("inspect `{label}` failed: {e:#}"))?;
+        rej_hash.update(&dxil);
+        let m = inspect_dxil(&dxil).map_err(|e| format!("bitcode `{label}` invalid: {e:#}"))?;
+        rej_agg.accumulate(&m);
+    }
+
+    let valid = qual_agg.structural_valid && rej_agg.structural_valid;
+    let qd = qual_hash.finalize().to_hex()[..16].to_owned();
+    let rd = rej_hash.finalize().to_hex()[..16].to_owned();
+    Ok((qual_agg, qd, rd, valid))
+}
+
+fn record_dxil_extra(
+    res: &mut BenchmarkResult,
+    eligible_cases: usize,
+    rejected_cases: usize,
+    m: &DxilMetrics,
+    qual_digest: &str,
+    rejected_digest: &str,
+    structural_valid: bool,
+) {
+    res.extra
+        .insert("eligible_cases".to_owned(), eligible_cases.to_string());
+    res.extra
+        .insert("rejected_cases".to_owned(), rejected_cases.to_string());
+    res.extra
+        .insert("dxil_bytes".to_owned(), m.dxil_bytes.to_string());
+    res.extra
+        .insert("dxil_instructions".to_owned(), m.total_instructions.to_string());
+    res.extra
+        .insert("basic_blocks".to_owned(), m.basic_blocks.to_string());
+    res.extra.insert(
+        "handle_from_heap_total".to_owned(),
+        m.handle_from_heap_total.to_string(),
+    );
+    res.extra.insert(
+        "handle_from_heap_uniform".to_owned(),
+        m.handle_from_heap_uniform.to_string(),
+    );
+    res.extra.insert(
+        "handle_from_heap_nonuniform".to_owned(),
+        m.handle_from_heap_nonuniform.to_string(),
+    );
+    res.extra
+        .insert("directory_loads".to_owned(), m.directory_loads.to_string());
+    res.extra.insert(
+        "guest_raw_buffer_loads".to_owned(),
+        m.guest_raw_buffer_loads.to_string(),
+    );
+    res.extra
+        .insert("qualifying_digest".to_owned(), qual_digest.to_owned());
+    res.extra
+        .insert("rejected_digest".to_owned(), rejected_digest.to_owned());
+    res.extra
+        .insert("structural_valid".to_owned(), structural_valid.to_string());
+}
+
 fn bench_guest_load_clusters(ctx: &RunCtx<'_>) -> BenchmarkResult {
     let init_t = Instant::now();
-    let container = guest_load_cluster_container();
-    let (warmup, measured, repeats) = ctx.micro_counts(4, 16, 40);
+    let qualifying = guest_load_cluster_qualifying_containers();
+    let rejected = guest_load_cluster_rejected_containers();
+    let all_cases: Vec<&(&'static str, Vec<u8>)> =
+        qualifying.iter().chain(rejected.iter()).collect();
+    let (warmup, measured, repeats) = ctx.micro_counts(3, 12, 10);
     let init_ms = init_t.elapsed().as_secs_f64() * 1000.0;
 
     for _ in 0..warmup {
-        if let Err(e) = ctx.adapter.translate_shader(&container) {
+        for (label, bytes) in &all_cases {
+            if let Err(e) = ctx.adapter.translate_shader(bytes) {
+                return make_error_result(
+                    SuiteId::Shaders,
+                    "shaders/guest_load_clusters",
+                    ctx.seed,
+                    false,
+                    format!("guest_load_clusters warmup `{label}` failed: {e:#}"),
+                );
+            }
+        }
+    }
+
+    let mut samples_ms = Vec::with_capacity(measured);
+    let mut expected_hashes: Option<Vec<[u8; 32]>> = None;
+    let mut correctness_ok = true;
+    let mut last_hashes = Vec::new();
+    let mut iter_dxil_bytes = 0usize;
+
+    for _ in 0..measured {
+        let mut iter_hashes = Vec::with_capacity(all_cases.len());
+        let mut bytes_sum = 0usize;
+        let t = Instant::now();
+        for _ in 0..repeats {
+            iter_hashes.clear();
+            for (label, bytes) in &all_cases {
+                match ctx.adapter.translate_shader(black_box(bytes)) {
+                    Ok(out) => {
+                        bytes_sum += out.dxil_len;
+                        iter_hashes.push(out.digest);
+                        if out.dxil_len < 64 {
+                            correctness_ok = false;
+                        }
+                    }
+                    Err(e) => {
+                        return make_error_result(
+                            SuiteId::Shaders,
+                            "shaders/guest_load_clusters",
+                            ctx.seed,
+                            false,
+                            format!("guest_load_clusters `{label}` failed: {e:#}"),
+                        );
+                    }
+                }
+            }
+        }
+        samples_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        iter_dxil_bytes = bytes_sum;
+        if let Some(ref exp) = expected_hashes {
+            if exp != &iter_hashes {
+                correctness_ok = false;
+            }
+        } else {
+            expected_hashes = Some(iter_hashes.clone());
+        }
+        last_hashes = iter_hashes;
+    }
+
+    // Separate un-timed verification & instruction/handle inspection pass.
+    let inspect = inspect_shader_batch(ctx, &qualifying, &rejected);
+    let (metrics, qual_digest, rejected_digest, structural_valid) = match inspect {
+        Ok(v) => v,
+        Err(msg) => {
             return make_error_result(
                 SuiteId::Shaders,
                 "shaders/guest_load_clusters",
                 ctx.seed,
                 false,
-                format!("guest_load_clusters warmup failed: {e:#}"),
+                msg,
             );
         }
+    };
+    correctness_ok &= structural_valid && metrics.total_instructions > 0;
+
+    let mut hasher = blake3::Hasher::new();
+    for d in &last_hashes {
+        hasher.update(d);
     }
-
-    let mut samples_ms = Vec::with_capacity(measured);
-    let mut expected_hash = None;
-    let mut correctness_ok = true;
-    let mut single_dxil_bytes = 0usize;
-
-    for _ in 0..measured {
-        let mut iter_hash = [0u8; 32];
-        let t = Instant::now();
-        for _ in 0..repeats {
-            match ctx.adapter.translate_shader(black_box(&container)) {
-                Ok(out) => {
-                    single_dxil_bytes = out.dxil_len;
-                    iter_hash = out.digest;
-                    if out.dxil_len < 64 {
-                        correctness_ok = false;
-                    }
-                }
-                Err(e) => {
-                    return make_error_result(
-                        SuiteId::Shaders,
-                        "shaders/guest_load_clusters",
-                        ctx.seed,
-                        false,
-                        format!("guest_load_clusters failed: {e:#}"),
-                    );
-                }
-            }
-        }
-        samples_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-        if let Some(exp) = expected_hash {
-            if exp != iter_hash {
-                correctness_ok = false;
-            }
-        } else {
-            expected_hash = Some(iter_hash);
-        }
-    }
-
     let avg_compile = samples_ms.iter().sum::<f64>() / samples_ms.len().max(1) as f64;
-    let digest = expected_hash
-        .map(|h| blake3::Hash::from(h).to_hex()[..16].to_owned())
-        .unwrap_or_default();
+    let digest = hasher.finalize().to_hex()[..16].to_owned();
     let mut res = make_micro_result(
         SuiteId::Shaders,
         "shaders/guest_load_clusters",
@@ -192,8 +314,8 @@ fn bench_guest_load_clusters(ctx: &RunCtx<'_>) -> BenchmarkResult {
         avg_compile,
         warmup,
         samples_ms,
-        repeats as u64,
-        Some((single_dxil_bytes * repeats) as u64),
+        (repeats * all_cases.len()) as u64,
+        Some(iter_dxil_bytes as u64),
         correctness_ok,
         digest,
         (!correctness_ok).then(|| "guest_load_clusters DXIL validation failed".to_owned()),
@@ -204,8 +326,137 @@ fn bench_guest_load_clusters(ctx: &RunCtx<'_>) -> BenchmarkResult {
         current_rss_bytes(),
         None,
     );
-    res.extra
-        .insert("dxil_bytes".to_owned(), single_dxil_bytes.to_string());
+    record_dxil_extra(
+        &mut res,
+        qualifying.len(),
+        rejected.len(),
+        &metrics,
+        &qual_digest,
+        &rejected_digest,
+        structural_valid,
+    );
+    res
+}
+
+fn bench_uniform_guest_loads(ctx: &RunCtx<'_>) -> BenchmarkResult {
+    let init_t = Instant::now();
+    let qualifying = uniform_guest_load_qualifying_containers();
+    let rejected = uniform_guest_load_rejected_containers();
+    let all_cases: Vec<&(&'static str, Vec<u8>)> =
+        qualifying.iter().chain(rejected.iter()).collect();
+    let (warmup, measured, repeats) = ctx.micro_counts(3, 12, 24);
+    let init_ms = init_t.elapsed().as_secs_f64() * 1000.0;
+
+    for _ in 0..warmup {
+        for (label, bytes) in &all_cases {
+            if let Err(e) = ctx.adapter.translate_shader(bytes) {
+                return make_error_result(
+                    SuiteId::Shaders,
+                    "shaders/uniform_guest_loads",
+                    ctx.seed,
+                    false,
+                    format!("uniform_guest_loads warmup `{label}` failed: {e:#}"),
+                );
+            }
+        }
+    }
+
+    let mut samples_ms = Vec::with_capacity(measured);
+    let mut expected_hashes: Option<Vec<[u8; 32]>> = None;
+    let mut correctness_ok = true;
+    let mut last_hashes = Vec::new();
+    let mut iter_dxil_bytes = 0usize;
+
+    for _ in 0..measured {
+        let mut iter_hashes = Vec::with_capacity(all_cases.len());
+        let mut bytes_sum = 0usize;
+        let t = Instant::now();
+        for _ in 0..repeats {
+            iter_hashes.clear();
+            for (label, bytes) in &all_cases {
+                match ctx.adapter.translate_shader(black_box(bytes)) {
+                    Ok(out) => {
+                        bytes_sum += out.dxil_len;
+                        iter_hashes.push(out.digest);
+                        if out.dxil_len < 64 {
+                            correctness_ok = false;
+                        }
+                    }
+                    Err(e) => {
+                        return make_error_result(
+                            SuiteId::Shaders,
+                            "shaders/uniform_guest_loads",
+                            ctx.seed,
+                            false,
+                            format!("uniform_guest_loads `{label}` failed: {e:#}"),
+                        );
+                    }
+                }
+            }
+        }
+        samples_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        iter_dxil_bytes = bytes_sum;
+        if let Some(ref exp) = expected_hashes {
+            if exp != &iter_hashes {
+                correctness_ok = false;
+            }
+        } else {
+            expected_hashes = Some(iter_hashes.clone());
+        }
+        last_hashes = iter_hashes;
+    }
+
+    let inspect = inspect_shader_batch(ctx, &qualifying, &rejected);
+    let (metrics, qual_digest, rejected_digest, structural_valid) = match inspect {
+        Ok(v) => v,
+        Err(msg) => {
+            return make_error_result(
+                SuiteId::Shaders,
+                "shaders/uniform_guest_loads",
+                ctx.seed,
+                false,
+                msg,
+            );
+        }
+    };
+    correctness_ok &= structural_valid && metrics.total_instructions > 0;
+
+    let mut hasher = blake3::Hasher::new();
+    for d in &last_hashes {
+        hasher.update(d);
+    }
+    let avg_compile = samples_ms.iter().sum::<f64>() / samples_ms.len().max(1) as f64;
+    let digest = hasher.finalize().to_hex()[..16].to_owned();
+    let mut res = make_micro_result(
+        SuiteId::Shaders,
+        "shaders/uniform_guest_loads",
+        ctx.seed,
+        false,
+        init_ms,
+        avg_compile,
+        warmup,
+        samples_ms,
+        (repeats * all_cases.len()) as u64,
+        Some(iter_dxil_bytes as u64),
+        correctness_ok,
+        digest,
+        (!correctness_ok).then(|| "uniform_guest_loads DXIL validation failed".to_owned()),
+        None,
+        None,
+        None,
+        None,
+        current_rss_bytes(),
+        None,
+    );
+    record_dxil_extra(
+        &mut res,
+        qualifying.len(),
+        rejected.len(),
+        &metrics,
+        &qual_digest,
+        &rejected_digest,
+        structural_valid,
+    );
     res
 }
 

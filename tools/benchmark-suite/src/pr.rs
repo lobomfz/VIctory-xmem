@@ -6,7 +6,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::json::{self, JsonValue};
 use crate::protocol::{
-    BenchStatus, CoverageReport, CoverageStatus, DetectedFlag, FileCoverage, PrSummary, RunReport,
+    ActivationSummary, BenchStatus, CoverageReport, CoverageStatus, DetectedFlag, FileCoverage,
+    PrSummary, RunReport,
 };
 
 pub fn resolve_pr(repo_root: &Path, pr_number: u64, pr_repo: &str) -> Result<PrSummary> {
@@ -286,18 +287,109 @@ fn extract_victory_names(text: &str) -> Vec<String> {
     names
 }
 
-pub fn analyze_coverage(changed_files: &[String], candidate: &RunReport) -> CoverageReport {
+fn parse_u64_extra(extra: &std::collections::BTreeMap<String, String>, key: &str) -> Option<u64> {
+    extra.get(key).and_then(|s| s.parse::<u64>().ok())
+}
+
+fn measure_activation(baseline: Option<&RunReport>, candidate: &RunReport) -> Option<ActivationSummary> {
+    let base_map: std::collections::BTreeMap<&str, &crate::protocol::BenchmarkResult> = baseline
+        .map(|b| b.benchmarks.iter().map(|r| (r.name.as_str(), r)).collect())
+        .unwrap_or_default();
+
+    let mut eligible_total = 0u64;
+    let mut rejected_total = 0u64;
+    let mut rejected_unchanged: Option<bool> = None;
+    let mut activated_benchmarks = Vec::new();
+    let mut metric_deltas = Vec::new();
+
+    for cand_r in &candidate.benchmarks {
+        if cand_r.status != BenchStatus::Passed {
+            continue;
+        }
+        let el = parse_u64_extra(&cand_r.extra, "eligible_cases").unwrap_or(0);
+        let rej = parse_u64_extra(&cand_r.extra, "rejected_cases").unwrap_or(0);
+        if el == 0 && rej == 0 {
+            continue;
+        }
+        eligible_total += el;
+        rejected_total += rej;
+
+        let Some(base_r) = base_map.get(cand_r.name.as_str()) else {
+            continue;
+        };
+        if let (Some(br), Some(cr)) = (
+            base_r.extra.get("rejected_digest"),
+            cand_r.extra.get("rejected_digest"),
+        ) {
+            let ok = br == cr;
+            rejected_unchanged = Some(rejected_unchanged.map_or(ok, |prev| prev && ok));
+            if !ok {
+                metric_deltas.push(format!("{}: rejected_digest CHANGED ({br} -> {cr})", cand_r.name));
+            }
+        }
+
+        let mut changed = false;
+        for (key, label) in [
+            ("handle_from_heap_total", "heap_handles"),
+            ("handle_from_heap_uniform", "uniform_handles"),
+            ("handle_from_heap_nonuniform", "nonuniform_handles"),
+            ("directory_loads", "dir_loads"),
+            ("guest_raw_buffer_loads", "guest_raw_loads"),
+            ("dxil_instructions", "dxil_insts"),
+            ("dxil_bytes", "dxil_bytes"),
+        ] {
+            if let (Some(bv), Some(cv)) = (
+                parse_u64_extra(&base_r.extra, key),
+                parse_u64_extra(&cand_r.extra, key),
+            ) && bv != cv
+            {
+                changed = true;
+                let diff = cv as i64 - bv as i64;
+                metric_deltas.push(format!("{}: {label} {bv} -> {cv} ({diff:+})", cand_r.name));
+            }
+        }
+        if changed {
+            activated_benchmarks.push(cand_r.name.clone());
+        }
+    }
+
+    if eligible_total == 0 && rejected_total == 0 && metric_deltas.is_empty() {
+        return None;
+    }
+
+    let verified = !activated_benchmarks.is_empty() && rejected_unchanged != Some(false);
+    Some(ActivationSummary {
+        verified,
+        eligible_cases: eligible_total,
+        activated_benchmarks,
+        rejected_cases: rejected_total,
+        rejected_unchanged,
+        metric_deltas,
+    })
+}
+
+pub fn analyze_coverage(
+    changed_files: &[String],
+    baseline: Option<&RunReport>,
+    candidate: &RunReport,
+) -> CoverageReport {
     let passed: BTreeSet<&str> = candidate
         .benchmarks
         .iter()
         .filter(|b| b.status == BenchStatus::Passed)
         .map(|b| b.name.as_str())
         .collect();
+    let activation = measure_activation(baseline, candidate);
+    let activated_set: BTreeSet<&str> = activation
+        .as_ref()
+        .map(|a| a.activated_benchmarks.iter().map(String::as_str).collect())
+        .unwrap_or_default();
 
     let mut files = Vec::new();
     let mut doc_files_ignored = 0usize;
     let mut code_files_total = 0usize;
     let mut code_files_covered = 0usize;
+    let mut code_files_verified = 0usize;
     let mut any_partial_gpu_gap = false;
 
     for file in changed_files {
@@ -308,6 +400,17 @@ pub fn analyze_coverage(changed_files: &[String], candidate: &RunReport) -> Cove
         code_files_total += 1;
         let (exercised_by, gap) = classify_file_coverage(file, &passed);
         let covered = !exercised_by.is_empty();
+        let has_verified_activation = exercised_by
+            .iter()
+            .any(|b| activated_set.contains(b.as_str()));
+        let verification = if !covered {
+            "uncovered".to_owned()
+        } else if has_verified_activation {
+            code_files_verified += 1;
+            "verified".to_owned()
+        } else {
+            "inferred".to_owned()
+        };
         if covered {
             code_files_covered += 1;
         }
@@ -317,27 +420,48 @@ pub fn analyze_coverage(changed_files: &[String], candidate: &RunReport) -> Cove
         files.push(FileCoverage {
             file: file.clone(),
             covered,
+            verification,
             exercised_by,
             gap_reason: gap,
         });
     }
 
     let status = if code_files_total == 0 {
-        CoverageStatus::Full
+        CoverageStatus::Inferred
     } else if code_files_covered == 0 {
         CoverageStatus::Missing
     } else if code_files_covered < code_files_total || any_partial_gpu_gap {
         CoverageStatus::Partial
+    } else if code_files_verified == code_files_total && activation.as_ref().is_some_and(|a| a.verified) {
+        CoverageStatus::Verified
     } else {
-        CoverageStatus::Full
+        CoverageStatus::Inferred
+    };
+
+    let act_note = match &activation {
+        Some(a) if a.verified => format!(
+            " Verified activation on {} ({}; rejected fallback unchanged: {}).",
+            a.activated_benchmarks.join(", "),
+            a.metric_deltas.join(", "),
+            a.rejected_unchanged
+                .map_or("n/a", |ok| if ok { "yes" } else { "NO" })
+        ),
+        Some(a) if a.rejected_unchanged == Some(false) => {
+            " WARNING: rejected fallback DXIL changed unexpectedly.".to_owned()
+        }
+        Some(_) => " No activation delta observed between baseline and candidate.".to_owned(),
+        None => String::new(),
     };
 
     let summary = match status {
-        CoverageStatus::Full => format!(
-            "All {code_files_total} changed code file(s) exercised by passing benchmarks ({doc_files_ignored} doc/tooling file(s) ignored)."
+        CoverageStatus::Verified => format!(
+            "All {code_files_total} changed code file(s) executed with verified activation ({doc_files_ignored} doc/tooling file(s) ignored).{act_note}"
+        ),
+        CoverageStatus::Inferred => format!(
+            "{code_files_covered}/{code_files_total} changed code file(s) mapped to passing CPU benchmarks (inferred; {doc_files_ignored} doc/tooling file(s) ignored).{act_note}"
         ),
         CoverageStatus::Partial => format!(
-            "{code_files_covered}/{code_files_total} changed code file(s) exercised on CPU; remaining file(s) or GPU execution paths are uncovered on this run."
+            "{code_files_covered}/{code_files_total} changed code file(s) exercised on CPU ({code_files_verified} with verified codegen activation); remaining file(s) or GPU execution paths are uncovered.{act_note}"
         ),
         CoverageStatus::Missing => format!(
             "MISSING COVERAGE: 0/{code_files_total} changed code file(s) are exercised by passing benchmarks on this host/profile. Do not interpret unrelated passing CPU suites as neutral PR performance."
@@ -348,7 +472,9 @@ pub fn analyze_coverage(changed_files: &[String], candidate: &RunReport) -> Cove
         status,
         code_files_total,
         code_files_covered,
+        code_files_verified,
         doc_files_ignored,
+        activation,
         files,
         summary,
     }
@@ -383,6 +509,7 @@ fn classify_file_coverage(file: &str, passed: &BTreeSet<&str>) -> (Vec<String>, 
         for name in [
             "shaders/translate_corpus",
             "shaders/guest_load_clusters",
+            "shaders/uniform_guest_loads",
             "shaders/structurise_guard_runs",
             "shaders/node_probe_emit",
             "descriptors/shader_resource_tracking",
@@ -570,6 +697,7 @@ mod tests {
                 "crates/victory-gpu/src/shader_cache.rs".into(),
                 "docs/SETTINGS.md".into(),
             ],
+            None,
             &rep,
         );
         assert_eq!(partial.status, CoverageStatus::Partial);
@@ -578,6 +706,7 @@ mod tests {
 
         let missing = analyze_coverage(
             &["crates/victory-gpu/src/um/residency.rs".into()],
+            None,
             &rep,
         );
         assert_eq!(missing.status, CoverageStatus::Missing);
