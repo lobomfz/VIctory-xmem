@@ -242,6 +242,15 @@ fn resolve_profile(cli: &Cli) -> Result<Profile> {
 
 fn resolve_repo_root(arg: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(p) = arg {
+        #[cfg(windows)]
+        {
+            // Canonicalization adds a verbatim prefix even for ordinary paths.
+            // Keep the native path form for Cargo and the MSVC linker.
+            let root = std::path::absolute(p)?;
+            std::fs::metadata(&root)?;
+            return Ok(root);
+        }
+        #[cfg(not(windows))]
         return Ok(std::fs::canonicalize(p)?);
     }
     let cwd = std::env::current_dir()?;

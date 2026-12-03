@@ -79,7 +79,7 @@ pub fn run_rtbench(repo: &Path, gpu: &GpuCapability) -> AdapterOutcome<Result<Rt
         &["local/benchmarks/gpu/rtbench.exe"],
     ) else {
         return AdapterOutcome::Unsupported(
-            "no rtbench executable; run tools/benchmark-suite/build-gpu.sh or set BENCH_RTBENCH_EXE"
+            "no rtbench executable; run tools/benchmark-suite/build-gpu.ps1 on Windows or tools/benchmark-suite/build-gpu.sh on Linux, or set BENCH_RTBENCH_EXE"
                 .to_owned(),
         );
     };

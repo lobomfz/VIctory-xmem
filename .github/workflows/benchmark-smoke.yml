@@ -57,6 +57,8 @@ jobs:
         run: cargo build --locked --release -p victory-benchmark-suite
       - name: Run quick CPU-only benchmark suite
         run: .\target\release\victory-bench.exe --repo-root . --quick --cpu-only --out local/benchmarks/ci-windows-smoke
+      - name: Compare HEAD against itself with an explicit repository root
+        run: .\target\release\victory-bench.exe --repo-root . compare HEAD HEAD --cpu-only --quick --suite mapping --blocks 1 --offline --time-limit 600 --out local/benchmarks/ci-windows-smoke/compare
       - name: Record native hardware and software capability probes
         run: |
           $env:BENCH_GPU_MODE = 'hardware'
