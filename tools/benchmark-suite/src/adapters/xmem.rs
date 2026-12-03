@@ -200,8 +200,9 @@ mod win_runtime {
                 let cbv = [addr as u32, (addr >> 32) as u32, 256, 0];
                 create_cbv(dev, &cbv, handle);
             } else {
-                let fake_res = (0x7777_0000usize + (i & 0x3f) * 0x100) as This;
-                create_srv(dev, fake_res, std::ptr::null(), handle);
+                // The Windows recorder inspects non-null resource objects.
+                // Use the same null SRV path as the descriptor copy tests.
+                create_srv(dev, std::ptr::null(), std::ptr::null(), handle);
             }
             slots_written += 1;
         }
@@ -246,6 +247,14 @@ mod win_runtime {
             slots_copied: copy_n,
             checksum,
         })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn windows_descriptor_fixture_uses_valid_console_descriptors() {
+        let result = descriptor_heap_exercise(16, 8, 8).unwrap();
+        assert_eq!(result.slots_written, 24);
+        assert_eq!(result.slots_copied, 8);
     }
 
     pub fn sync_fence_and_queue(tasks: usize) -> Result<SyncRunOutput> {
