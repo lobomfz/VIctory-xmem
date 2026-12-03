@@ -111,6 +111,9 @@ pub fn print_comparison_summary(comp: &ComparisonReport) {
             &pr.head_sha[..12.min(pr.head_sha.len())],
             pr.head_ref
         );
+        if pr.offline_cached {
+            println!("PR revision source: verified offline cache");
+        }
         if !pr.auto_flags.is_empty() {
             let names: Vec<String> = pr
                 .auto_flags

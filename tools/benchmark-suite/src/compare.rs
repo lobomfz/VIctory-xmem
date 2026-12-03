@@ -65,15 +65,15 @@ pub fn compare_revisions(
 ) -> Result<ComparisonReport> {
     let base_sha = resolve_commit(repo_root, baseline_ref)?;
     let cand_sha = resolve_commit(repo_root, candidate_ref)?;
-    let base_short = &base_sha[..12.min(base_sha.len())];
-    let cand_short = &cand_sha[..12.min(cand_sha.len())];
+    let harness = tempfile::tempdir()?;
+    copy_dir_filtered(&repo_root.join("tools/benchmark-suite"), harness.path())?;
 
     let base_target = prepare_revision_target(
         repo_root,
         "base",
         baseline_ref,
         &base_sha,
-        base_short,
+        harness.path(),
         &opts.base_features,
         opts.offline,
     )?;
@@ -82,7 +82,7 @@ pub fn compare_revisions(
         "cand",
         candidate_ref,
         &cand_sha,
-        cand_short,
+        harness.path(),
         &opts.cand_features,
         opts.offline,
     ) {
@@ -224,10 +224,11 @@ fn prepare_revision_target(
     tag: &str,
     rev_label: &str,
     sha: &str,
-    short_sha: &str,
+    harness: &Path,
     features: &[String],
     offline: bool,
 ) -> Result<PreparedTarget> {
+    let short_sha = &sha[..12.min(sha.len())];
     let wt_dir = repo_root
         .join("target/bench-worktrees")
         .join(format!("{tag}-{short_sha}-{}", std::process::id()));
@@ -277,12 +278,11 @@ fn prepare_revision_target(
     }
 
     {
-        let src_suite = repo_root.join("tools/benchmark-suite");
         let dst_suite = wt_dir.join("tools/benchmark-suite");
         if dst_suite.exists() {
             let _ = std::fs::remove_dir_all(&dst_suite);
         }
-        copy_dir_filtered(&src_suite, &dst_suite)?;
+        copy_dir_filtered(harness, &dst_suite)?;
         let root_toml_path = wt_dir.join("Cargo.toml");
         let root_toml = std::fs::read_to_string(&root_toml_path)
             .context("reading worktree Cargo.toml for overlay")?;
@@ -442,6 +442,7 @@ fn exec_round(
     out_json: &Path,
 ) -> Result<RunReport> {
     let mut cmd = Command::new(bin);
+    cmd.current_dir(repo_dir);
     isolate_switches(&mut cmd);
     for (key, value) in extra_env {
         cmd.env(key, value);

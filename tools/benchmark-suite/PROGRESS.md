@@ -2,7 +2,7 @@
 
 - **PR:** https://github.com/lobomfz/VIctory-xmem/pull/322 (`tommiehansen:tools/benchmark-suite` -> `lobomfz:main`)
 - **Worktree:** `/Users/tommiehansen/dev/VIctory-xmem/target/perf-worktrees/benchmark-suite` (branch `tools/benchmark-suite`)
-- **Main working tree:** `/Users/tommiehansen/dev/VIctory-xmem` (DO NOT TOUCH — preserves user's 22 uncommitted local edits)
+- **Main working tree:** `/Users/tommiehansen/dev/VIctory-xmem` holds unrelated local work. Benchmark development uses the linked worktree above.
 - **Last updated:** 2026-12-03
 
 ---
@@ -69,11 +69,11 @@
 
 ---
 
-## 3. Outstanding Issues & Exact Remaining Implementation Steps
+## 3. Handoff Implementation and Validation
 
 ### Milestone 3 — Revision Resolution and Isolation
 
-- Online PR mode checks GitHub metadata against the matching repository’s fetched base and head. Offline mode uses the exact verified object IDs cached by a previous online run. Reports retain the merge base used for timing and identify cached metadata.
+- Online PR mode checks GitHub metadata against the matching repository’s fetched base and head. Historical PRs can pin commits that differ from current branch tips, so the suite can fetch the exact reported object IDs from the same remote. Offline mode uses the verified object IDs cached by a previous online run. Reports retain the actual merge base and identify cached metadata.
 - Comparison children inherit no Victory feature overrides. They receive only the explicit baseline/candidate overrides and recognized opt-ins, with explicit candidate values taking precedence. Revision comparisons overlay one harness onto both snapshots and compare the build-time fingerprint, profile, and exact 64-bit seed.
 - Strict comparison exit codes distinguish correctness failure (2), incompatibility (3), a regression beyond the requested threshold (4), and incomplete coverage (5).
 - Validation on macOS ARM64: eight library tests passed, including remote mapping and changed opt-in defaults. Live GitHub PR comparison is tracked in the validation matrix below.
@@ -84,12 +84,25 @@
 - Each complete A/B/B/A block contributes one paired log duration ratio. Comparison artifacts include the estimate, two-sided 95% confidence interval, approximate 80% minimum detectable effect, and drift/outlier diagnostics. Quick's single block and standalone JSON comparisons give descriptive results.
 - Sensitivity runs A/A, 2%, 5%, 10%, and 20% changes in production tile/detile work, plus strong controls in both directions. Small effects can be inconclusive on a noisy host. The release sensitivity test passed on macOS ARM64.
 
-### Milestone 5 — Large-Scale CPU Workloads, 8-PR CPU-Only Validation, Docs & Final PR #322 Delivery
+### Milestone 5 — Production CPU Workloads and PR Validation
 1. **Portable production CPU coverage:** The layout workload now processes 4,096 / 16,384 / 50,000 real descriptors by profile. Decoration range and source selection and staging admission use the same Rust module as the Windows renderer. The bake test checks randomized inputs, range boundaries, deduplication, order, and the candidate cap. These microbenchmarks cover the policies in isolation from descriptor reads, synchronization, and uploads. Revision snapshots without the portable implementation report those workloads unsupported.
    The production unified-memory worker also shares its weighted migration planner and adaptive page-count controller with a portable benchmark. It verifies the complete selected page set, run ordering, coalescing, and budget boundaries without moving any GPU memory.
-2. **Update docs:** `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `README.md`, `tools/benchmark-suite/README.md` (document strict mode, exit codes, `--offline`, verified coverage vs inferred/missing, MDE).
-3. **Run CPU-only PR matrix (`#305`, `#302` Standard profile; `#303`, `#313`, `#310`, `#248`, `#304`, `#308` `--quick --cpu-only --offline` if offline) and record all 8 required fields (Baseline, Candidate, Activation, Coverage, Performance, Correctness, Confidence, Limitations) in `PROGRESS.md` and PR #322.**
-4. **Update PR #322 (`gh pr edit 322 --repo lobomfz/VIctory-xmem --body-file ...`) — do NOT create a duplicate PR.**
+2. **Documentation and publication:** The suite README and project guidance document comparison confidence, coverage, offline mode, exit codes and GPU setup. Incremental commits and evidence are published on the existing PR #322.
+
+#### CPU-only PR matrix
+
+These are synthetic macOS ARM64 measurements. The two shader comparisons use Standard with four A/B/B/A blocks. The other comparisons use Quick, with one descriptive block. Artifacts remain under the local `local/benchmarks/handoff-pr-305` and `local/benchmarks/handoff-matrix` directories.
+
+| PR | Baseline | Candidate | Activation | Coverage | Performance in affected path | Correctness evidence | Confidence and limits |
+|---|---|---|---|---|---|---|---|
+| #305 | `842767a8e4a5` | `44f5b82d2dff` | Verified, 4 eligible and 5 rejected | Partial, 3/4 code files | Guest-load fixture used 19.31% less CPU translation time. Directory loads 15 → 3 and guest raw loads 15 → 6. | Rejected fallback bytes unchanged. Changed DXIL structurally valid. | 95% CI −20.01% to −18.60%, approximate 80% MDE 1.10%. Shader-cache and GPU execution uncovered. |
+| #302 | `842767a8e4a5` | `1fc613876a77` | Verified, 4 eligible and 5 rejected | Partial, 3/4 code files | −1.39% CPU translation time estimate. Uniform handles 1 → 3 and nonuniform handles 2 → 0. | Rejected fallback bytes unchanged. Changed DXIL structurally valid. | Inconclusive, 95% CI −3.06% to +0.31%, approximate 80% MDE 2.18%. Shader-cache and GPU execution uncovered. |
+| #303 | `842767a8e4a5` | `21ab7edda315` | Flags supplied, activation unverified | Missing | Unmeasured | Changed path unexercised | Ranking and pull logic require coverage in those revisions. |
+| #313 | `842767a8e4a5` | `542090ff99a2` | Flag supplied, activation unverified | Missing | Unmeasured | Unrelated texture fixtures matched | Layout and tile/detile do not drive the streaming queue or real present. |
+| #310 | `842767a8e4a5` | `83cfa8a30916` | Flag supplied, activation unverified | Missing | Unmeasured | Unrelated texture fixtures matched | Neither historical snapshot exposes the portable bake policy. |
+| #248 | `8585cd42a6f1` | `a7a2884ff54f` | Unverified | Missing | Unmeasured | Unrelated texture fixtures matched | Historical exact fetch and offline replay passed. GPU-written texture readiness and host paths were unexercised. |
+| #304 | `842767a8e4a5` | `3c3c20ed485e` | Flag supplied, activation unverified | Missing | Unmeasured | Unrelated CPU memory fixtures matched | The draw span index was unexercised. |
+| #308 | `842767a8e4a5` | `2e0d1d76657b` | Flag supplied, activation unverified | Missing | Unmeasured | Unrelated CPU sync fixture matched | Closed-list refresh behavior requires a host submission fixture. |
 
 ### Linux, Bazzite and software GPU integration
 

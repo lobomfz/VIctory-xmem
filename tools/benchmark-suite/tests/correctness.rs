@@ -78,6 +78,42 @@ fn dummy_report(bench: BenchmarkResult) -> RunReport {
 }
 
 #[test]
+fn cli_writes_results_and_distinguishes_incompatible_failed_and_missing_gpu_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base_path = tmp.path().join("base.json");
+    let cand_path = tmp.path().join("candidate.json");
+    let artifacts = tmp.path().join("artifacts");
+    let report = dummy_report(dummy_result("memory/smoke", "memory", "digest", true));
+    std::fs::write(&base_path, report.to_json().to_pretty_string()).unwrap();
+
+    let run = |candidate: &RunReport, flags: &[&str]| {
+        std::fs::write(&cand_path, candidate.to_json().to_pretty_string()).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_victory-bench"))
+            .arg("--out")
+            .arg(&artifacts)
+            .args(flags)
+            .arg("compare-json")
+            .arg(&base_path)
+            .arg(&cand_path)
+            .output()
+            .unwrap();
+        assert!(artifacts.join("results.json").is_file(), "{output:?}");
+        output.status.code()
+    };
+
+    let mut different_profile = report.clone();
+    different_profile.profile = "standard".to_owned();
+    assert_eq!(run(&different_profile, &[]), Some(3));
+
+    let mut failed = report.clone();
+    failed.benchmarks[0].status = BenchStatus::FailedCorrectness;
+    assert_eq!(run(&failed, &[]), Some(2));
+
+    assert_eq!(run(&report, &["--require-gpu"]), Some(5));
+    assert_eq!(run(&report, &[]), Some(0));
+}
+
+#[test]
 fn differing_dxil_digest_is_never_marked_semantically_verified() {
     let mut b = dummy_result("shaders/guest_load_clusters", "shaders", "aaa", true);
     b.extra.insert("structural_valid".into(), "true".into());

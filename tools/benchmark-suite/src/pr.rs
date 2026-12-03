@@ -34,6 +34,9 @@ pub fn resolve_pr(
     let obj = value
         .as_obj()
         .context("invalid GitHub pull request metadata")?;
+    if obj.get("number").and_then(JsonValue::as_u64) != Some(pr_number) {
+        bail!("GitHub metadata did not identify PR #{pr_number}");
+    }
     let base = obj
         .get("base")
         .and_then(JsonValue::as_obj)
@@ -54,6 +57,10 @@ pub fn resolve_pr(
         .get("ref")
         .and_then(JsonValue::as_str)
         .context("missing GitHub base branch")?;
+    let head_branch = head
+        .get("ref")
+        .and_then(JsonValue::as_str)
+        .context("missing GitHub head branch")?;
     let oid = |r: &std::collections::BTreeMap<String, JsonValue>| {
         r.get("sha")
             .and_then(JsonValue::as_str)
@@ -70,22 +77,34 @@ pub fn resolve_pr(
         let remotes = git_output(repo_root, &["remote", "-v"])?;
         let url = format!("https://github.com/{pr_repo}.git");
         let remote = matching_remote(&remotes, &repo).unwrap_or(&url);
-        git_output(
-            repo_root,
-            &[
-                "fetch",
-                "--atomic",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--",
-                remote,
-                &format!("+refs/heads/{base_branch}:{base_ref}"),
-                &format!("+refs/pull/{pr_number}/head:{head_ref}"),
-            ],
-        )?;
-        if rev_sha(repo_root, &head_ref)? != head_sha || rev_sha(repo_root, &base_ref)? != base_oid
-        {
-            bail!("PR revisions changed between GitHub metadata and fetch; resolve again");
+        let fetch = [
+            "fetch",
+            "--atomic",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--",
+            remote,
+        ];
+        let fetch_refs = |base: &str, head: &str| {
+            git_output(repo_root, &[fetch.as_slice(), &[base, head]].concat())
+        };
+        let fetched = fetch_refs(
+            &format!("+refs/heads/{base_branch}:{base_ref}"),
+            &format!("+refs/pull/{pr_number}/head:{head_ref}"),
+        );
+        let matches =
+            |reference, sha: &str| rev_sha(repo_root, reference).is_ok_and(|oid| oid == sha);
+        if fetched.is_err() || !matches(&head_ref, &head_sha) || !matches(&base_ref, &base_oid) {
+            // Closed PR metadata can identify the historical target tip.
+            // Fetch its exact objects from the same remote in that case.
+            fetch_refs(
+                &format!("+{base_oid}:{base_ref}"),
+                &format!("+{head_sha}:{head_ref}"),
+            )
+            .context("could not fetch the exact commits identified by GitHub")?;
+        }
+        if !matches(&head_ref, &head_sha) || !matches(&base_ref, &base_oid) {
+            bail!("fetched revisions do not match exact GitHub metadata");
         }
     }
     for sha in [&base_oid, &head_sha] {
@@ -116,7 +135,7 @@ pub fn resolve_pr(
         url: format!("https://github.com/{pr_repo}/pull/{pr_number}"),
         base_ref: base_branch.to_owned(),
         base_sha,
-        head_ref,
+        head_ref: head_branch.to_owned(),
         head_sha,
         changed_files,
         auto_flags,
