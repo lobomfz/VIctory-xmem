@@ -86,6 +86,7 @@
 
 ### Milestone 5 — Large-Scale CPU Workloads, 8-PR CPU-Only Validation, Docs & Final PR #322 Delivery
 1. **Portable production CPU coverage:** The layout workload now processes 4,096 / 16,384 / 50,000 real descriptors by profile. Decoration range and source selection and staging admission use the same Rust module as the Windows renderer. The bake test checks randomized inputs, range boundaries, deduplication, order, and the candidate cap. These microbenchmarks cover the policies in isolation from descriptor reads, synchronization, and uploads. Revision snapshots without the portable implementation report those workloads unsupported.
+   The production unified-memory worker also shares its weighted migration planner and adaptive page-count controller with a portable benchmark. It verifies the complete selected page set, run ordering, coalescing, and budget boundaries without moving any GPU memory.
 2. **Update docs:** `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `README.md`, `tools/benchmark-suite/README.md` (document strict mode, exit codes, `--offline`, verified coverage vs inferred/missing, MDE).
 3. **Run CPU-only PR matrix (`#305`, `#302` Standard profile; `#303`, `#313`, `#310`, `#248`, `#304`, `#308` `--quick --cpu-only --offline` if offline) and record all 8 required fields (Baseline, Candidate, Activation, Coverage, Performance, Correctness, Confidence, Limitations) in `PROGRESS.md` and PR #322.**
 4. **Update PR #322 (`gh pr edit 322 --repo lobomfz/VIctory-xmem --body-file ...`) — do NOT create a duplicate PR.**

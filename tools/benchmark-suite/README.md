@@ -32,7 +32,7 @@ Additional commands:
 |---|---|---|
 | `shaders` | `translate_corpus`, `guest_load_clusters`, `uniform_guest_loads`, `structurise_guard_runs`, `node_probe_emit` | Production FSPX/DXBC-to-DXIL translation and instruction inspection. Whole-shader GPU execution and output parity are pending. |
 | `memory` | `bandwidth_and_pointer_chase`, `pipeline_cache_blake3`, `gpu_guest_access_*` | Copy and pointer chasing, real pipeline cache lookups, and eight timestamped D3D12 memory access cases through the project's `host::rtbench`. |
-| `residency` | `prefetch_admission_policy`, `um_page_migration` | The production texture prefetch cap with synthetic staging pressure. Live page migration remains unsupported. |
+| `residency` | `prefetch_admission_policy`, `migration_planning`, `um_page_migration` | Production staging admission, weighted page selection, coalescing and adaptive budget planning. Live page migration remains unsupported. |
 | `textures` | `layout_thousands`, `tile_detile_streaming`, `bake_candidate_policy` | Production layout for 4,096 to 50,000 descriptors, bit-exact tile/detile round trips, and draw-time bake slot discovery. |
 | `raytracing` | `bvh_build_and_traverse`, `gpu_hw_node_probe` | Multi-level RDNA2 BVH construction + `victory_shader::bvh::intersect` traversal with brute-force triangle hit/distance parity checks, plus optional hardware `victory node-probe` |
 | `sync` | `worker_pool_and_fences`, `xasync_and_d3d12x_fence`, `gpu_barrier_and_fence` | Multi-threaded work queue + atomic fence contention, plus `victory_hle` `XTaskQueue` & `victory_gpu` `CreateFence` on Windows/Wine builds |

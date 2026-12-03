@@ -16,6 +16,13 @@ fn main() {
         println!("cargo::rustc-cfg=has_texture_policy");
     }
 
+    println!("cargo::rustc-check-cfg=cfg(has_residency_policy)");
+    let residency_policy = Path::new("../../crates/victory-gpu/src/um/residency_policy.rs");
+    println!("cargo:rerun-if-changed={}", residency_policy.display());
+    if residency_policy.is_file() {
+        println!("cargo::rustc-cfg=has_residency_policy");
+    }
+
     let shader_lib = Path::new("../../crates/victory-shader/src/lib.rs");
     println!("cargo:rerun-if-changed={}", shader_lib.display());
     if let Ok(text) = std::fs::read_to_string(shader_lib)
