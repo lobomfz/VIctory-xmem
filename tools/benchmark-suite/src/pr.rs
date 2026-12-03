@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -114,6 +114,8 @@ pub fn resolve_pr(
     }
     let base_sha = merge_base(repo_root, &base_oid, &head_sha)?;
     let changed_files = diff_files(repo_root, &base_sha, &head_sha)?;
+    let changed_functions =
+        changed_rust_functions(repo_root, &base_sha, &head_sha, &changed_files)?;
     let auto_flags = detect_pr_flags(repo_root, &base_sha, &head_sha)?;
     if !offline {
         use std::io::Write;
@@ -138,9 +140,130 @@ pub fn resolve_pr(
         head_ref: head_branch.to_owned(),
         head_sha,
         changed_files,
+        changed_functions,
         auto_flags,
         offline_cached: offline,
     })
+}
+
+const OUTSIDE_FUNCTION: &str = "<outside a uniquely identifiable function>";
+
+fn changed_rust_functions(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    files: &[String],
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut result = BTreeMap::new();
+    for file in files
+        .iter()
+        .filter(|file| file.ends_with(".rs") && !is_non_runtime_file(file))
+    {
+        let diff = git_output(
+            repo,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-renames",
+                "-U0",
+                base,
+                head,
+                "--",
+                file,
+            ],
+        )?;
+        let spans: Vec<_> = diff.lines().filter_map(hunk_ranges).collect();
+        let mut changed = BTreeSet::new();
+        for (index, revision) in [base, head].into_iter().enumerate() {
+            let lines = spans.iter().flat_map(|span| span[index].clone());
+            let source = Command::new("git")
+                .args(["show", &format!("{revision}:{file}")])
+                .current_dir(repo)
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| String::from_utf8(output.stdout).ok());
+            if let Some(source) = source {
+                changed.extend(functions_on_lines(&source, lines));
+            } else if lines.count() != 0 {
+                changed.insert(OUTSIDE_FUNCTION.to_owned());
+            }
+        }
+        if changed.is_empty() {
+            changed.insert(OUTSIDE_FUNCTION.to_owned());
+        }
+        result.insert(file.clone(), changed.into_iter().collect());
+    }
+    Ok(result)
+}
+
+fn hunk_ranges(line: &str) -> Option<[std::ops::Range<usize>; 2]> {
+    let mut header = line.strip_prefix("@@ -")?.split_whitespace();
+    let range = |field: &str| {
+        let (start, count) = field.split_once(',').unwrap_or((field, "1"));
+        let start = start.parse::<usize>().ok()?;
+        Some(start..start.checked_add(count.parse().ok()?)?)
+    };
+    Some([
+        range(header.next()?)?,
+        range(header.next()?.strip_prefix('+')?)?,
+    ])
+}
+
+fn functions_on_lines(source: &str, changed: impl Iterator<Item = usize>) -> BTreeSet<String> {
+    let lines: Vec<_> = source.lines().collect();
+    let mut spans = Vec::new();
+    let mut counts = BTreeMap::new();
+    for (start, line) in lines.iter().enumerate() {
+        let text = line.trim_start();
+        let Some((prefix, signature)) = text.split_once("fn ") else {
+            continue;
+        };
+        if !prefix.split_whitespace().all(|word| {
+            word == "pub"
+                || word.starts_with("pub(")
+                || matches!(
+                    word,
+                    "async" | "const" | "unsafe" | "extern" | "\"C\"" | "\"system\""
+                )
+        }) {
+            continue;
+        }
+        let name = signature.split(['(', '<']).next().unwrap_or("").trim_end();
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || text.ends_with(';')
+        {
+            continue;
+        }
+        let indent = line.len() - text.len();
+        let end = if text.contains('{') && text.ends_with('}') {
+            Some(start)
+        } else {
+            lines
+                .iter()
+                .enumerate()
+                .skip(start + 1)
+                .find_map(|(i, line)| {
+                    (line.trim_end().len() == indent + 1 && line.trim() == "}").then_some(i)
+                })
+        };
+        if let Some(end) = end {
+            spans.push((start + 1, end + 1, name));
+            *counts.entry(name).or_insert(0_u32) += 1;
+        }
+    }
+    changed
+        .map(|line| {
+            spans
+                .iter()
+                .rev()
+                .find(|&&(start, end, _)| (start..=end).contains(&line))
+                .filter(|&&(_, _, name)| counts[name] == 1)
+                .map_or(OUTSIDE_FUNCTION, |&(_, _, name)| name)
+                .to_owned()
+        })
+        .collect()
 }
 
 fn github_repo(repo: &str) -> Option<(&str, &str)> {
@@ -392,35 +515,46 @@ fn measure_activation(
     let mut metric_deltas = Vec::new();
 
     for cand_r in &candidate.benchmarks {
-        if cand_r.status != BenchStatus::Passed {
+        if cand_r.status != BenchStatus::Passed || !cand_r.correctness_ok {
             continue;
         }
         let el = parse_u64_extra(&cand_r.extra, "eligible_cases").unwrap_or(0);
         let rej = parse_u64_extra(&cand_r.extra, "rejected_cases").unwrap_or(0);
-        if el == 0 && rej == 0 {
+        if el == 0 || rej == 0 {
             continue;
         }
-        eligible_total += el;
-        rejected_total += rej;
 
         let Some(base_r) = base_map.get(cand_r.name.as_str()) else {
             continue;
         };
-        if let (Some(br), Some(cr)) = (
+        if base_r.status != BenchStatus::Passed
+            || !base_r.correctness_ok
+            || base_r.workload_version != cand_r.workload_version
+            || base_r.seed != cand_r.seed
+            || parse_u64_extra(&base_r.extra, "eligible_cases") != Some(el)
+            || parse_u64_extra(&base_r.extra, "rejected_cases") != Some(rej)
+        {
+            continue;
+        }
+        eligible_total += el;
+        rejected_total += rej;
+        let rejects_match = if let (Some(br), Some(cr)) = (
             base_r.extra.get("rejected_digest"),
             cand_r.extra.get("rejected_digest"),
         ) {
-            let ok = br == cr;
-            rejected_unchanged = Some(rejected_unchanged.map_or(ok, |prev| prev && ok));
+            let ok = !br.is_empty() && br == cr;
             if !ok {
                 metric_deltas.push(format!(
                     "{}: rejected_digest CHANGED ({br} -> {cr})",
                     cand_r.name
                 ));
             }
-        }
+            ok
+        } else {
+            false
+        };
+        rejected_unchanged = Some(rejected_unchanged.unwrap_or(true) && rejects_match);
 
-        let mut changed = false;
         for (key, label) in [
             ("handle_from_heap_total", "heap_handles"),
             ("handle_from_heap_uniform", "uniform_handles"),
@@ -435,12 +569,30 @@ fn measure_activation(
                 parse_u64_extra(&cand_r.extra, key),
             ) && bv != cv
             {
-                changed = true;
-                let diff = cv as i64 - bv as i64;
+                let diff = i128::from(cv) - i128::from(bv);
                 metric_deltas.push(format!("{}: {label} {bv} -> {cv} ({diff:+})", cand_r.name));
             }
         }
-        if changed {
+        let less = |key| {
+            parse_u64_extra(&cand_r.extra, key)
+                .zip(parse_u64_extra(&base_r.extra, key))
+                .is_some_and(|(cand, base)| cand < base)
+        };
+        let more = |key| {
+            parse_u64_extra(&cand_r.extra, key)
+                .zip(parse_u64_extra(&base_r.extra, key))
+                .is_some_and(|(cand, base)| cand > base)
+        };
+        let signature = match cand_r.name.as_str() {
+            "shaders/guest_load_clusters" => {
+                less("directory_loads") && less("guest_raw_buffer_loads")
+            }
+            "shaders/uniform_guest_loads" => {
+                more("handle_from_heap_uniform") && less("handle_from_heap_nonuniform")
+            }
+            _ => false,
+        };
+        if rejects_match && signature {
             activated_benchmarks.push(cand_r.name.clone());
         }
     }
@@ -449,7 +601,7 @@ fn measure_activation(
         return None;
     }
 
-    let verified = !activated_benchmarks.is_empty() && rejected_unchanged != Some(false);
+    let verified = !activated_benchmarks.is_empty() && rejected_unchanged == Some(true);
     Some(ActivationSummary {
         verified,
         eligible_cases: eligible_total,
@@ -462,27 +614,40 @@ fn measure_activation(
 
 pub fn analyze_coverage(
     changed_files: &[String],
+    changed_functions: &BTreeMap<String, Vec<String>>,
     baseline: Option<&RunReport>,
     candidate: &RunReport,
 ) -> CoverageReport {
-    let passed: BTreeSet<&str> = candidate
+    let base_map: BTreeMap<_, _> = baseline
+        .into_iter()
+        .flat_map(|report| &report.benchmarks)
+        .map(|bench| (bench.name.as_str(), bench))
+        .collect();
+    let pairs: Vec<_> = candidate
         .benchmarks
         .iter()
-        .filter(|b| b.status == BenchStatus::Passed)
-        .map(|b| b.name.as_str())
+        .filter_map(|cand| {
+            let base = *base_map.get(cand.name.as_str())?;
+            (base.status == BenchStatus::Passed
+                && cand.status == BenchStatus::Passed
+                && base.correctness_ok
+                && cand.correctness_ok
+                && base.workload_version == cand.workload_version
+                && base.seed == cand.seed
+                && base.measured_iters > 0
+                && base.measured_iters == cand.measured_iters)
+                .then_some((base, cand))
+        })
         .collect();
+    let passed: BTreeSet<_> = pairs.iter().map(|(_, cand)| cand.name.as_str()).collect();
     let activation = measure_activation(baseline, candidate);
-    let activated_set: BTreeSet<&str> = activation
-        .as_ref()
-        .map(|a| a.activated_benchmarks.iter().map(String::as_str).collect())
-        .unwrap_or_default();
 
     let mut files = Vec::new();
     let mut doc_files_ignored = 0usize;
     let mut code_files_total = 0usize;
     let mut code_files_covered = 0usize;
     let mut code_files_verified = 0usize;
-    let mut any_partial_gpu_gap = false;
+    let mut partial_functions = false;
 
     for file in changed_files {
         if is_non_runtime_file(file) {
@@ -490,43 +655,69 @@ pub fn analyze_coverage(
             continue;
         }
         code_files_total += 1;
-        let (exercised_by, gap) = classify_file_coverage(file, &passed);
-        let covered = !exercised_by.is_empty();
-        let has_verified_activation = exercised_by
+        let (mut exercised_by, mut gap) = classify_file_coverage(file, &passed);
+        let functions = changed_functions.get(file).cloned().unwrap_or_default();
+        let mut verified_functions = Vec::new();
+        for function in functions
             .iter()
-            .any(|b| activated_set.contains(b.as_str()));
+            .filter(|name| name.as_str() != OUTSIDE_FUNCTION)
+        {
+            let qualified = format!("{file}::{function}");
+            for &(base, cand) in &pairs {
+                let exercised = |result: &crate::protocol::BenchmarkResult| {
+                    result
+                        .extra
+                        .get("production_functions")
+                        .is_some_and(|names| names.split(',').any(|name| name == qualified))
+                };
+                if exercised(base) && exercised(cand) {
+                    if !exercised_by.contains(&cand.name) {
+                        exercised_by.push(cand.name.clone());
+                    }
+                    if !verified_functions.contains(function) {
+                        verified_functions.push(function.clone());
+                    }
+                }
+            }
+        }
+        let covered = !exercised_by.is_empty();
+        let all_verified = !functions.is_empty() && functions == verified_functions;
         let verification = if !covered {
             "uncovered".to_owned()
-        } else if has_verified_activation {
+        } else if all_verified {
             code_files_verified += 1;
             "verified".to_owned()
+        } else if !verified_functions.is_empty() {
+            partial_functions = true;
+            gap = Some("only a subset of changed functions executed on both sides".to_owned());
+            "partial".to_owned()
         } else {
             "inferred".to_owned()
         };
+        if all_verified {
+            gap = None;
+        }
         if covered {
             code_files_covered += 1;
-        }
-        if gap.is_some() {
-            any_partial_gpu_gap = true;
         }
         files.push(FileCoverage {
             file: file.clone(),
             covered,
             verification,
             exercised_by,
+            changed_functions: functions,
+            verified_functions,
             gap_reason: gap,
         });
     }
 
     let status = if code_files_total == 0 {
-        CoverageStatus::Inferred
+        CoverageStatus::DocumentationOnly
     } else if code_files_covered == 0 {
         CoverageStatus::Missing
-    } else if code_files_covered < code_files_total || any_partial_gpu_gap {
+    } else if code_files_covered < code_files_total || partial_functions {
         CoverageStatus::Partial
-    } else if code_files_verified == code_files_total
-        && activation.as_ref().is_some_and(|a| a.verified)
-    {
+    } else if code_files_verified == code_files_total {
         CoverageStatus::Verified
     } else {
         CoverageStatus::Inferred
@@ -549,17 +740,20 @@ pub fn analyze_coverage(
 
     let summary = match status {
         CoverageStatus::Verified => format!(
-            "All {code_files_total} changed code file(s) executed with verified activation ({doc_files_ignored} doc/tooling file(s) ignored).{act_note}"
+            "All changed functions in {code_files_total} runtime file(s) executed on both sides ({doc_files_ignored} doc/tooling file(s) ignored).{act_note}"
         ),
         CoverageStatus::Inferred => format!(
             "{code_files_covered}/{code_files_total} changed code file(s) mapped to passing CPU benchmarks (inferred; {doc_files_ignored} doc/tooling file(s) ignored).{act_note}"
         ),
         CoverageStatus::Partial => format!(
-            "{code_files_covered}/{code_files_total} changed code file(s) exercised on CPU ({code_files_verified} with verified codegen activation); remaining file(s) or GPU execution paths are uncovered.{act_note}"
+            "{code_files_covered}/{code_files_total} changed runtime file(s) have matched workload evidence ({code_files_verified} with all changed functions verified). Other functions or runtime paths remain uncovered.{act_note}"
         ),
         CoverageStatus::Missing => format!(
             "MISSING COVERAGE: 0/{code_files_total} changed code file(s) are exercised by passing benchmarks on this host/profile. Do not interpret unrelated passing CPU suites as neutral PR performance."
         ),
+        CoverageStatus::DocumentationOnly => {
+            format!("No changed runtime code ({doc_files_ignored} documentation/tooling files).")
+        }
     };
 
     CoverageReport {
@@ -823,7 +1017,8 @@ mod tests {
                 "crates/victory-gpu/src/shader_cache.rs".into(),
                 "docs/SETTINGS.md".into(),
             ],
-            None,
+            &BTreeMap::new(),
+            Some(&rep),
             &rep,
         );
         assert_eq!(partial.status, CoverageStatus::Partial);
@@ -832,17 +1027,94 @@ mod tests {
 
         let missing = analyze_coverage(
             &["crates/victory-gpu/src/um/residency.rs".into()],
+            &BTreeMap::new(),
             None,
             &rep,
         );
         assert_eq!(missing.status, CoverageStatus::Missing);
         assert_eq!(missing.code_files_covered, 0);
+
+        let file = "crates/victory-gpu/src/um/residency.rs";
+        let mut baseline = dummy_report(&["residency/migration_planning"]);
+        baseline.benchmarks[0]
+            .extra
+            .insert("production_functions".into(), format!("{file}::runs"));
+        let mut candidate = baseline.clone();
+        let files = [file.to_owned()];
+        let changed = BTreeMap::from([(file.to_owned(), vec!["runs".into(), "tick".into()])]);
+        let coverage = analyze_coverage(&files, &changed, Some(&baseline), &candidate);
+        assert_eq!(coverage.status, CoverageStatus::Partial);
+        assert_eq!(coverage.files[0].verified_functions, ["runs"]);
+        candidate.benchmarks[0].status = BenchStatus::Unsupported;
+        assert_eq!(
+            analyze_coverage(&files, &changed, Some(&candidate), &baseline).status,
+            CoverageStatus::Missing
+        );
+        assert_eq!(
+            analyze_coverage(
+                &["docs/readme.md".into()],
+                &BTreeMap::new(),
+                None,
+                &candidate
+            )
+            .status,
+            CoverageStatus::DocumentationOnly
+        );
+
+        let mut base_shader = dummy_report(&["shaders/guest_load_clusters"]);
+        base_shader.benchmarks[0].extra.extend([
+            ("eligible_cases".into(), "1".into()),
+            ("rejected_cases".into(), "1".into()),
+            ("directory_loads".into(), "4".into()),
+            ("guest_raw_buffer_loads".into(), "5".into()),
+            ("dxil_bytes".into(), "200".into()),
+            ("rejected_digest".into(), "identical".into()),
+        ]);
+        let mut new_shader = base_shader.clone();
+        let metrics = &mut new_shader.benchmarks[0].extra;
+        metrics.insert("dxil_bytes".into(), "100".into());
+        assert!(
+            !measure_activation(Some(&base_shader), &new_shader)
+                .unwrap()
+                .verified
+        );
+        new_shader.benchmarks[0].extra.extend([
+            ("directory_loads".into(), "2".into()),
+            ("guest_raw_buffer_loads".into(), "4".into()),
+        ]);
+        assert!(
+            measure_activation(Some(&base_shader), &new_shader)
+                .unwrap()
+                .verified
+        );
+        new_shader.benchmarks[0].extra.remove("rejected_digest");
+        assert!(
+            !measure_activation(Some(&base_shader), &new_shader)
+                .unwrap()
+                .verified
+        );
     }
 }
 
 #[cfg(test)]
 mod revision_tests {
     use super::*;
+
+    #[test]
+    fn maps_changed_lines_to_functions_and_preserves_unknown_changes() {
+        let source = "\nconst FOO: u32 = 1;\nfn outer() {\n    fn inner() {\n        action();\n    }\n    inner();\n}\n";
+        let [old, new] = hunk_ranges("@@ -2,0 +3,5 @@").unwrap();
+        assert!(old.is_empty());
+        assert_eq!(new, 3..8);
+        assert_eq!(
+            functions_on_lines(source, [2, 5, 7].into_iter()),
+            BTreeSet::from([
+                OUTSIDE_FUNCTION.to_owned(),
+                "inner".to_owned(),
+                "outer".to_owned()
+            ])
+        );
+    }
 
     #[test]
     fn only_uses_the_named_github_fetch_remote() {

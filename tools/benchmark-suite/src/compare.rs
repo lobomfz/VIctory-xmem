@@ -130,7 +130,8 @@ pub fn compare_pr(
     let mut comp = compare_revisions(repo_root, &pr_info.base_sha, &pr_info.head_sha, &opts)?;
     let coverage = analyze_coverage(
         &pr_info.changed_files,
-        Some(&comp.baseline),
+        &pr_info.changed_functions,
+        comp.compatible.then_some(&comp.baseline),
         &comp.candidate,
     );
     comp.pr_info = Some(pr_info);

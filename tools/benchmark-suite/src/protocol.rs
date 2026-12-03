@@ -343,6 +343,7 @@ pub enum CoverageStatus {
     Inferred,
     Partial,
     Missing,
+    DocumentationOnly,
 }
 
 impl CoverageStatus {
@@ -352,6 +353,7 @@ impl CoverageStatus {
             CoverageStatus::Inferred => "Inferred",
             CoverageStatus::Partial => "Partial",
             CoverageStatus::Missing => "Missing coverage",
+            CoverageStatus::DocumentationOnly => "No changed runtime code",
         }
     }
 }
@@ -375,6 +377,7 @@ pub struct PrSummary {
     pub head_ref: String,
     pub head_sha: String,
     pub changed_files: Vec<String>,
+    pub changed_functions: BTreeMap<String, Vec<String>>,
     pub auto_flags: Vec<DetectedFlag>,
     pub offline_cached: bool,
 }
@@ -396,6 +399,8 @@ pub struct FileCoverage {
     /// `"verified"`, `"inferred"`, or `"uncovered"`.
     pub verification: String,
     pub exercised_by: Vec<String>,
+    pub changed_functions: Vec<String>,
+    pub verified_functions: Vec<String>,
     pub gap_reason: Option<String>,
 }
 

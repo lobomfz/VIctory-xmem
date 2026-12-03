@@ -518,7 +518,7 @@ fn enforce_comparison_status(report: &ComparisonReport, cli: &Cli) {
         && report.coverage.as_ref().is_none_or(|coverage| {
             matches!(
                 coverage.status,
-                CoverageStatus::Missing | CoverageStatus::Partial
+                CoverageStatus::Missing | CoverageStatus::Partial | CoverageStatus::Inferred
             )
         })
     {

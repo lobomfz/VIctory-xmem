@@ -429,6 +429,26 @@ fn comparison_to_json(comp: &ComparisonReport) -> JsonValue {
                                 ("covered", JsonValue::Bool(f.covered)),
                                 ("verification", JsonValue::String(f.verification.clone())),
                                 (
+                                    "changed_functions",
+                                    JsonValue::Array(
+                                        f.changed_functions
+                                            .iter()
+                                            .cloned()
+                                            .map(JsonValue::String)
+                                            .collect(),
+                                    ),
+                                ),
+                                (
+                                    "verified_functions",
+                                    JsonValue::Array(
+                                        f.verified_functions
+                                            .iter()
+                                            .cloned()
+                                            .map(JsonValue::String)
+                                            .collect(),
+                                    ),
+                                ),
+                                (
                                     "exercised_by",
                                     JsonValue::Array(
                                         f.exercised_by
