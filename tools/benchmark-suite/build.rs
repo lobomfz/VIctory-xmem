@@ -2,6 +2,12 @@ use std::path::Path;
 use std::process::Command;
 
 fn main() {
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    for path in ["Cargo.toml", "build.rs", "src"] {
+        hash_tree(Path::new(path), &mut hash);
+    }
+    println!("cargo:rustc-env=BENCH_HARNESS_HASH=fnv1a64-{hash:016x}");
+
     println!("cargo::rustc-check-cfg=cfg(has_pub_bvh)");
 
     let shader_lib = Path::new("../../crates/victory-shader/src/lib.rs");
@@ -22,4 +28,29 @@ fn main() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_owned());
     println!("cargo:rustc-env=BENCH_RUSTC_VERSION={rustc_version}");
+}
+
+fn hash_tree(path: &Path, hash: &mut u64) {
+    println!("cargo:rerun-if-changed={}", path.display());
+    if path.is_dir() {
+        let mut entries: Vec<_> = std::fs::read_dir(path)
+            .expect("list benchmark harness sources")
+            .map(|entry| entry.expect("read benchmark harness entry").path())
+            .collect();
+        entries.sort();
+        for entry in entries {
+            hash_tree(&entry, hash);
+        }
+    } else {
+        let name = path
+            .to_str()
+            .expect("UTF-8 benchmark harness path")
+            .replace('\\', "/");
+        let bytes = std::fs::read(path).expect("read benchmark harness source");
+        for field in [name.as_bytes(), bytes.as_slice()] {
+            for byte in (field.len() as u64).to_le_bytes().iter().chain(field) {
+                *hash = (*hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
 }

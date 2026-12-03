@@ -9,10 +9,7 @@ use crate::protocol::{BenchStatus, ComparisonClass, ComparisonReport, CoverageSt
 pub fn print_run_summary(report: &RunReport) {
     println!(
         "VIctory Benchmark Suite (protocol v{}, adapter={}, profile={}, commit={})",
-        report.protocol_version,
-        report.adapter.name,
-        report.profile,
-        report.environment.git_commit
+        report.protocol_version, report.adapter.name, report.profile, report.environment.git_commit
     );
     println!(
         "Host: {} {} | CPU: {} ({} cores) | GPU: {}",
@@ -42,11 +39,7 @@ pub fn print_run_summary(report: &RunReport) {
                 if let Some(f) = &b.frame_metrics {
                     println!(
                         "{:<36} {:<18} {:>9.3} ms {:>9.1} FPS* {:>10.1}%",
-                        b.name,
-                        "passed",
-                        f.median_frame_ms,
-                        f.synthetic_avg_fps,
-                        f.cv_pct
+                        b.name, "passed", f.median_frame_ms, f.synthetic_avg_fps, f.cv_pct
                     );
                 } else if let Some(m) = &b.micro_metrics {
                     let tp = match m.throughput_mb_s {
@@ -110,10 +103,7 @@ pub fn print_run_summary(report: &RunReport) {
 
 pub fn print_comparison_summary(comp: &ComparisonReport) {
     if let Some(pr) = &comp.pr_info {
-        println!(
-            "PR #{}: {} ({})",
-            pr.number, pr.title, pr.url
-        );
+        println!("PR #{}: {} ({})", pr.number, pr.title, pr.url);
         println!(
             "Base: {} ({}) -> Head: {} ({})",
             &pr.base_sha[..12.min(pr.base_sha.len())],
@@ -169,11 +159,7 @@ pub fn print_comparison_summary(comp: &ComparisonReport) {
         );
     }
     if let Some(cov) = &comp.coverage {
-        println!(
-            "PR Coverage: {} — {}",
-            cov.status.as_str(),
-            cov.summary
-        );
+        println!("PR Coverage: {} — {}", cov.status.as_str(), cov.summary);
         for fc in &cov.files {
             if fc.covered {
                 println!(
@@ -221,7 +207,10 @@ pub fn print_comparison_summary(comp: &ComparisonReport) {
                 row.label, row.baseline, row.candidate, row.change
             );
         }
-        println!("Overall frame classification: {}", fs.classification.as_str());
+        println!(
+            "Overall frame classification: {}",
+            fs.classification.as_str()
+        );
     }
     println!();
     println!(
@@ -322,6 +311,7 @@ fn comparison_to_json(comp: &ComparisonReport) -> JsonValue {
             ("base_sha", JsonValue::String(pr.base_sha.clone())),
             ("head_ref", JsonValue::String(pr.head_ref.clone())),
             ("head_sha", JsonValue::String(pr.head_sha.clone())),
+            ("offline_cached", JsonValue::Bool(pr.offline_cached)),
             (
                 "changed_files",
                 JsonValue::Array(
@@ -353,10 +343,7 @@ fn comparison_to_json(comp: &ComparisonReport) -> JsonValue {
     let cov_json = match &comp.coverage {
         None => JsonValue::Null,
         Some(cov) => JsonValue::obj([
-            (
-                "status",
-                JsonValue::String(cov.status.as_str().to_owned()),
-            ),
+            ("status", JsonValue::String(cov.status.as_str().to_owned())),
             (
                 "code_files_total",
                 JsonValue::Number(cov.code_files_total as f64),
@@ -379,14 +366,8 @@ fn comparison_to_json(comp: &ComparisonReport) -> JsonValue {
                     None => JsonValue::Null,
                     Some(a) => JsonValue::obj([
                         ("verified", JsonValue::Bool(a.verified)),
-                        (
-                            "eligible_cases",
-                            JsonValue::Number(a.eligible_cases as f64),
-                        ),
-                        (
-                            "rejected_cases",
-                            JsonValue::Number(a.rejected_cases as f64),
-                        ),
+                        ("eligible_cases", JsonValue::Number(a.eligible_cases as f64)),
+                        ("rejected_cases", JsonValue::Number(a.rejected_cases as f64)),
                         (
                             "rejected_unchanged",
                             match a.rejected_unchanged {
@@ -438,10 +419,7 @@ fn comparison_to_json(comp: &ComparisonReport) -> JsonValue {
                                             .collect(),
                                     ),
                                 ),
-                                (
-                                    "gap_reason",
-                                    JsonValue::opt_str(f.gap_reason.as_deref()),
-                                ),
+                                ("gap_reason", JsonValue::opt_str(f.gap_reason.as_deref())),
                             ])
                         })
                         .collect(),
@@ -472,7 +450,13 @@ fn comparison_to_json(comp: &ComparisonReport) -> JsonValue {
         ("interleaved", JsonValue::Bool(comp.interleaved)),
         (
             "schedule",
-            JsonValue::Array(comp.schedule.iter().cloned().map(JsonValue::String).collect()),
+            JsonValue::Array(
+                comp.schedule
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
         ),
         ("baseline_env", env_list(&comp.baseline_env)),
         ("candidate_env", env_list(&comp.candidate_env)),
@@ -495,7 +479,11 @@ fn render_run_summary_md(r: &RunReport) -> String {
         "- **Commit**: `{}` (`{}`{}) | **Compiler**: `{}` (`{}`)",
         r.environment.git_commit,
         r.environment.git_branch,
-        if r.environment.git_dirty { ", dirty" } else { "" },
+        if r.environment.git_dirty {
+            ", dirty"
+        } else {
+            ""
+        },
         r.environment.rustc_version,
         r.environment.build_profile
     );
@@ -507,7 +495,10 @@ fn render_run_summary_md(r: &RunReport) -> String {
         r.environment.cpu_model,
         r.environment.cpu_cores,
         if r.environment.gpu_available {
-            format!("{} ({})", r.environment.gpu_device, r.environment.gpu_backend)
+            format!(
+                "{} ({})",
+                r.environment.gpu_device, r.environment.gpu_backend
+            )
         } else {
             format!("Unavailable — {}", r.environment.gpu_backend)
         }
@@ -518,24 +509,51 @@ fn render_run_summary_md(r: &RunReport) -> String {
         let _ = writeln!(s, "> **Note:** {}\n", f.fps_note);
         let _ = writeln!(s, "| Metric | Measured |");
         let _ = writeln!(s, "|---|---:|");
-        let _ = writeln!(s, "| CPU synthetic throughput (FPS eq) | {:.1} |", f.synthetic_avg_fps);
+        let _ = writeln!(
+            s,
+            "| CPU synthetic throughput (FPS eq) | {:.1} |",
+            f.synthetic_avg_fps
+        );
         let _ = writeln!(s, "| 1% low (P99 eq) | {:.1} fps |", f.low_1pct_fps);
-        let _ = writeln!(s, "| 1% low (slowest 1% avg) | {:.1} fps |", f.low_1pct_avg_fps);
+        let _ = writeln!(
+            s,
+            "| 1% low (slowest 1% avg) | {:.1} fps |",
+            f.low_1pct_avg_fps
+        );
         let _ = writeln!(s, "| 0.1% low (P99.9 eq) | {:.1} fps |", f.low_0_1pct_fps);
-        let _ = writeln!(s, "| Average / Median frame | {:.3} ms / {:.3} ms |", f.avg_frame_ms, f.median_frame_ms);
-        let _ = writeln!(s, "| P95 / P99 / P99.9 | {:.3} ms / {:.3} ms / {:.3} ms |", f.p95_frame_ms, f.p99_frame_ms, f.p99_9_frame_ms);
+        let _ = writeln!(
+            s,
+            "| Average / Median frame | {:.3} ms / {:.3} ms |",
+            f.avg_frame_ms, f.median_frame_ms
+        );
+        let _ = writeln!(
+            s,
+            "| P95 / P99 / P99.9 | {:.3} ms / {:.3} ms / {:.3} ms |",
+            f.p95_frame_ms, f.p99_frame_ms, f.p99_9_frame_ms
+        );
         let _ = writeln!(s, "| Worst frame | {:.3} ms |", f.worst_frame_ms);
-        let _ = writeln!(s, "| CPU avg / Sync avg | {:.3} ms / {:.3} ms |", f.cpu_avg_ms, f.sync_avg_ms);
+        let _ = writeln!(
+            s,
+            "| CPU avg / Sync avg | {:.3} ms / {:.3} ms |",
+            f.cpu_avg_ms, f.sync_avg_ms
+        );
         let _ = writeln!(
             s,
             "| GPU avg / VRAM peak | {} / {} |\n",
-            f.gpu_avg_ms.map_or_else(|| "unsupported".into(), |v| format!("{v:.3} ms")),
-            f.vram_peak_bytes.map_or_else(|| "unsupported".into(), |v| format!("{:.1} MiB", v as f64 / (1024.0 * 1024.0)))
+            f.gpu_avg_ms
+                .map_or_else(|| "unsupported".into(), |v| format!("{v:.3} ms")),
+            f.vram_peak_bytes.map_or_else(
+                || "unsupported".into(),
+                |v| format!("{:.1} MiB", v as f64 / (1024.0 * 1024.0))
+            )
         );
     }
 
     let _ = writeln!(s, "## All Benchmarks\n");
-    let _ = writeln!(s, "| Suite | Benchmark | Status | Median (ms) | Primary Metric | CV% | Notes |");
+    let _ = writeln!(
+        s,
+        "| Suite | Benchmark | Status | Median (ms) | Primary Metric | CV% | Notes |"
+    );
     let _ = writeln!(s, "|---|---|---|---:|---:|---:|---|");
     for b in &r.benchmarks {
         let (med, prim, cv) = if let Some(f) = &b.frame_metrics {
@@ -575,7 +593,11 @@ fn render_run_summary_md(r: &RunReport) -> String {
 fn render_comp_summary_md(c: &ComparisonReport) -> String {
     let mut s = String::new();
     if let Some(pr) = &c.pr_info {
-        let _ = writeln!(s, "# PR #{} Benchmark Comparison — {}\n", pr.number, pr.title);
+        let _ = writeln!(
+            s,
+            "# PR #{} Benchmark Comparison — {}\n",
+            pr.number, pr.title
+        );
         let _ = writeln!(
             s,
             "- **PR:** [{}#{}]({}) (`{}` -> `{}`)",
@@ -587,7 +609,11 @@ fn render_comp_summary_md(c: &ComparisonReport) -> String {
                 .iter()
                 .map(|f| format!("`{}={}` ({})", f.name, f.value, f.source_file))
                 .collect();
-            let _ = writeln!(s, "- **Auto-activated candidate flags:** {}", list.join(", "));
+            let _ = writeln!(
+                s,
+                "- **Auto-activated candidate flags:** {}",
+                list.join(", ")
+            );
         }
     } else {
         let _ = writeln!(s, "# VIctory Synthetic Benchmark Comparison\n");
@@ -613,9 +639,17 @@ fn render_comp_summary_md(c: &ComparisonReport) -> String {
 
     if let Some(cov) = &c.coverage {
         let _ = writeln!(s, "## PR Code Coverage\n");
-        let _ = writeln!(s, "- **Status:** **{}** — {}\n", cov.status.as_str(), cov.summary);
+        let _ = writeln!(
+            s,
+            "- **Status:** **{}** — {}\n",
+            cov.status.as_str(),
+            cov.summary
+        );
         if !cov.files.is_empty() {
-            let _ = writeln!(s, "| Changed Code File | Covered | Exercised By | Coverage Gap |");
+            let _ = writeln!(
+                s,
+                "| Changed Code File | Covered | Exercised By | Coverage Gap |"
+            );
             let _ = writeln!(s, "|---|---|---|---|");
             for fc in &cov.files {
                 let ex = if fc.exercised_by.is_empty() {
@@ -663,16 +697,25 @@ fn render_comp_summary_md(c: &ComparisonReport) -> String {
         let _ = writeln!(s, "| Metric | Baseline | Candidate | Change |");
         let _ = writeln!(s, "|---|---:|---:|---:|");
         for r in &fs.rows {
-            let _ = writeln!(s, "| {} | {} | {} | {} |", r.label, r.baseline, r.candidate, r.change);
+            let _ = writeln!(
+                s,
+                "| {} | {} | {} | {} |",
+                r.label, r.baseline, r.candidate, r.change
+            );
         }
         let _ = writeln!(s, "\nClassification: **{}**\n", fs.classification.as_str());
     }
     let _ = writeln!(s, "## Per-Benchmark Breakdown\n");
-    let _ = writeln!(s, "| Benchmark | Baseline (ms) | Candidate (ms) | Change | p-value | Equivalence | Classification | Note |");
+    let _ = writeln!(
+        s,
+        "| Benchmark | Baseline (ms) | Candidate (ms) | Change | p-value | Equivalence | Classification | Note |"
+    );
     let _ = writeln!(s, "|---|---:|---:|---:|---:|---|---|---|");
     for d in &c.deltas {
         let fmt_ms = |o: Option<f64>| o.map_or_else(|| "-".into(), |v| format!("{v:.3}"));
-        let chg = d.change_pct.map_or_else(|| "-".into(), |v| format!("{v:+.2}%"));
+        let chg = d
+            .change_pct
+            .map_or_else(|| "-".into(), |v| format!("{v:+.2}%"));
         let pv = d.p_value.map_or_else(|| "-".into(), |v| format!("{v:.4}"));
         let _ = writeln!(
             s,
@@ -740,12 +783,25 @@ fn render_comp_csv(c: &ComparisonReport) -> String {
 
 fn render_run_analysis_md(r: &RunReport) -> String {
     let mut s = String::from("# Benchmark Analysis\n\n");
-    let passed = r.benchmarks.iter().filter(|b| b.status == BenchStatus::Passed).count();
-    let unsup = r.benchmarks.iter().filter(|b| b.status == BenchStatus::Unsupported).count();
+    let passed = r
+        .benchmarks
+        .iter()
+        .filter(|b| b.status == BenchStatus::Passed)
+        .count();
+    let unsup = r
+        .benchmarks
+        .iter()
+        .filter(|b| b.status == BenchStatus::Unsupported)
+        .count();
     let failed = r
         .benchmarks
         .iter()
-        .filter(|b| matches!(b.status, BenchStatus::FailedCorrectness | BenchStatus::Error))
+        .filter(|b| {
+            matches!(
+                b.status,
+                BenchStatus::FailedCorrectness | BenchStatus::Error
+            )
+        })
         .count();
     let _ = writeln!(
         s,
@@ -761,7 +817,10 @@ fn render_run_analysis_md(r: &RunReport) -> String {
         })
         .collect();
     if unstable.is_empty() {
-        let _ = writeln!(s, "- **Measurement stability**: All executed workloads had CV <= 15%.\n");
+        let _ = writeln!(
+            s,
+            "- **Measurement stability**: All executed workloads had CV <= 15%.\n"
+        );
     } else {
         let _ = writeln!(s, "## Unstable Measurements (CV > 15%)\n");
         for b in unstable {
@@ -778,7 +837,11 @@ fn render_run_analysis_md(r: &RunReport) -> String {
 
     if unsup > 0 {
         let _ = writeln!(s, "## Explicitly Unsupported Benchmarks\n");
-        for b in r.benchmarks.iter().filter(|b| b.status == BenchStatus::Unsupported) {
+        for b in r
+            .benchmarks
+            .iter()
+            .filter(|b| b.status == BenchStatus::Unsupported)
+        {
             let _ = writeln!(
                 s,
                 "- `{}`: {}",
@@ -800,8 +863,17 @@ fn render_comp_analysis_md(c: &ComparisonReport) -> String {
         );
     }
     if let Some(cov) = &c.coverage {
-        let _ = writeln!(s, "- **PR Coverage:** `{}` — {}\n", cov.status.as_str(), cov.summary);
-        for fc in cov.files.iter().filter(|f| !f.covered || f.gap_reason.is_some()) {
+        let _ = writeln!(
+            s,
+            "- **PR Coverage:** `{}` — {}\n",
+            cov.status.as_str(),
+            cov.summary
+        );
+        for fc in cov
+            .files
+            .iter()
+            .filter(|f| !f.covered || f.gap_reason.is_some())
+        {
             let _ = writeln!(
                 s,
                 "- `{}`: {}",
@@ -864,7 +936,11 @@ fn render_run_html(r: &RunReport) -> String {
             .frame_metrics
             .as_ref()
             .map(|f| f.median_frame_ms)
-            .or_else(|| b.micro_metrics.as_ref().map(|m| m.latency_median_us / 1000.0))
+            .or_else(|| {
+                b.micro_metrics
+                    .as_ref()
+                    .map(|m| m.latency_median_us / 1000.0)
+            })
             .unwrap_or(0.0);
         let _ = writeln!(
             rows,
@@ -904,7 +980,9 @@ fn render_comp_html(c: &ComparisonReport) -> String {
             ComparisonClass::Inconclusive => "#9a6700",
             _ => "#6e7781",
         };
-        let chg = d.change_pct.map_or_else(|| "-".into(), |p| format!("{p:+.2}%"));
+        let chg = d
+            .change_pct
+            .map_or_else(|| "-".into(), |p| format!("{p:+.2}%"));
         let _ = writeln!(
             rows,
             "<tr><td>{}</td><td>{:.3} ms</td><td>{:.3} ms</td><td>{chg}</td><td>{}</td><td><svg width=\"124\" height=\"12\"><rect width=\"{bar_w:.1}\" height=\"10\" y=\"1\" fill=\"{color}\"/></svg> {}</td></tr>",

@@ -99,6 +99,9 @@ fn cpu_smoke_suite_passes_correctness_and_reports_gpu_unsupported() {
     let json_raw = std::fs::read_to_string(tmp.path().join("results.json")).unwrap();
     let parsed = RunReport::from_json_str(&json_raw).unwrap();
     assert_eq!(parsed.benchmarks.len(), report.benchmarks.len());
+    assert_eq!(parsed.seed, report.seed);
+    assert!(!parsed.harness_hash.is_empty());
+    assert_eq!(parsed.harness_hash, report.harness_hash);
 
     let comp = compare_reports(report, parsed, 1, false);
     assert!(comp.compatible);

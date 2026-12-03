@@ -8,7 +8,8 @@ use victory_benchmark_suite::compare::{
 };
 use victory_benchmark_suite::env::{detect_environment, timestamp_utc_now};
 use victory_benchmark_suite::protocol::{
-    BenchStatus, PROTOCOL_VERSION, Profile, RunReport, SuiteId, workload_version,
+    BenchStatus, ComparisonClass, ComparisonReport, CoverageStatus, PROTOCOL_VERSION, Profile,
+    RunReport, SuiteId, workload_version,
 };
 use victory_benchmark_suite::report::{
     print_comparison_summary, print_run_summary, write_comparison_artifacts, write_run_artifacts,
@@ -37,6 +38,22 @@ struct Cli {
     /// Disable automatic activation of opt-in flags detected in a PR diff.
     #[arg(long)]
     no_auto_flags: bool,
+
+    /// Use only previously verified PR metadata and locally cached dependencies.
+    #[arg(long, global = true)]
+    offline: bool,
+
+    /// Fail on statistically supported regressions over the allowed percentage.
+    #[arg(long, global = true)]
+    strict: bool,
+
+    /// Maximum regression percentage in strict mode.
+    #[arg(long, global = true, default_value_t = 5.0)]
+    max_regression_pct: f64,
+
+    /// Require benchmark coverage of all changed code in a PR.
+    #[arg(long, requires = "pr")]
+    require_coverage: bool,
 
     /// Comma-separated list of suites to execute (default: all).
     #[arg(long, global = true, value_name = "SUITES")]
@@ -205,8 +222,9 @@ fn resolve_profile(cli: &Cli) -> Result<Profile> {
         return Ok(Profile::Full);
     }
     if let Some(p) = &cli.profile {
-        return Profile::parse(p)
-            .ok_or_else(|| anyhow::anyhow!("invalid profile `{p}` (expected quick|standard|full)"));
+        return Profile::parse(p).ok_or_else(|| {
+            anyhow::anyhow!("invalid profile `{p}` (expected quick|standard|full)")
+        });
     }
     Ok(Profile::Standard)
 }
@@ -252,7 +270,10 @@ fn build_compare_opts(
     keep_worktrees: bool,
 ) -> Result<CompareOptions> {
     let default_blocks = if profile == Profile::Quick { 1 } else { 2 };
-    let blocks = rounds_override.or(cli.blocks).unwrap_or(default_blocks).max(1);
+    let blocks = rounds_override
+        .or(cli.blocks)
+        .unwrap_or(default_blocks)
+        .max(1);
     Ok(CompareOptions {
         suites,
         profile,
@@ -261,6 +282,7 @@ fn build_compare_opts(
         seed: cli.seed,
         warmup_override: cli.warmup,
         keep_worktrees,
+        offline: cli.offline,
         base_env: parse_kv_pairs(&cli.base_env)?,
         cand_env: parse_kv_pairs(&cli.cand_env)?,
         base_features: parse_features(cli.base_features.as_deref()),
@@ -270,6 +292,9 @@ fn build_compare_opts(
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if !cli.max_regression_pct.is_finite() || cli.max_regression_pct < 0.0 {
+        bail!("--max-regression-pct must be a finite nonnegative percentage");
+    }
     if cli.list || matches!(cli.cmd, Some(Cmd::List)) {
         print_suites();
         return Ok(());
@@ -289,9 +314,7 @@ fn main() -> Result<()> {
             .unwrap_or_else(|| default_out_dir(&repo_root, &format!("pr-{pr_num}")));
         write_comparison_artifacts(&out_dir, &comp)?;
         println!("\nArtifacts written to {}", out_dir.display());
-        if !comp.compatible {
-            bail!("incompatible PR comparison: {:?}", comp.incompatibility_reason);
-        }
+        enforce_comparison_status(&comp, &cli);
         return Ok(());
     }
 
@@ -348,7 +371,9 @@ fn main() -> Result<()> {
         Some(Cmd::CompareFlags) => {
             let copts = build_compare_opts(&cli, suites, profile, None, false)?;
             if copts.base_env == copts.cand_env && copts.base_features == copts.cand_features {
-                bail!("compare-flags requires --base-env/--cand-env or --base-features/--cand-features");
+                bail!(
+                    "compare-flags requires --base-env/--cand-env or --base-features/--cand-features"
+                );
             }
             let comp = compare_flags(&repo_root, &copts)?;
             print_comparison_summary(&comp);
@@ -358,10 +383,12 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| default_out_dir(&repo_root, "compare-flags"));
             write_comparison_artifacts(&out_dir, &comp)?;
             println!("\nArtifacts written to {}", out_dir.display());
+            enforce_comparison_status(&comp, &cli);
             Ok(())
         }
         Some(Cmd::Compare(args)) => {
-            let copts = build_compare_opts(&cli, suites, profile, args.rounds, args.keep_worktrees)?;
+            let copts =
+                build_compare_opts(&cli, suites, profile, args.rounds, args.keep_worktrees)?;
             let comp = compare_revisions(&repo_root, &args.baseline, &args.candidate, &copts)?;
             print_comparison_summary(&comp);
             let out_dir = cli
@@ -370,9 +397,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| default_out_dir(&repo_root, "compare"));
             write_comparison_artifacts(&out_dir, &comp)?;
             println!("\nArtifacts written to {}", out_dir.display());
-            if !comp.compatible {
-                bail!("incompatible comparison: {:?}", comp.incompatibility_reason);
-            }
+            enforce_comparison_status(&comp, &cli);
             Ok(())
         }
         Some(Cmd::CompareForks(args)) => {
@@ -385,12 +410,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| default_out_dir(&repo_root, "compare-forks"));
             write_comparison_artifacts(&out_dir, &comp)?;
             println!("\nArtifacts written to {}", out_dir.display());
-            if !comp.compatible {
-                bail!(
-                    "incompatible fork comparison: {:?}",
-                    comp.incompatibility_reason
-                );
-            }
+            enforce_comparison_status(&comp, &cli);
             Ok(())
         }
         Some(Cmd::CompareJson(args)) => {
@@ -404,6 +424,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| default_out_dir(&repo_root, "compare-json"));
             write_comparison_artifacts(&out_dir, &comp)?;
             println!("\nArtifacts written to {}", out_dir.display());
+            enforce_comparison_status(&comp, &cli);
             Ok(())
         }
         Some(Cmd::List) => unreachable!(),
@@ -435,7 +456,12 @@ fn main() -> Result<()> {
             let failed = report
                 .benchmarks
                 .iter()
-                .filter(|b| matches!(b.status, BenchStatus::FailedCorrectness | BenchStatus::Error))
+                .filter(|b| {
+                    matches!(
+                        b.status,
+                        BenchStatus::FailedCorrectness | BenchStatus::Error
+                    )
+                })
                 .count();
             if failed > 0 {
                 bail!("{failed} benchmark(s) failed execution or correctness validation");
@@ -443,4 +469,42 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn enforce_comparison_status(report: &ComparisonReport, cli: &Cli) {
+    let (status, reason) = if report
+        .deltas
+        .iter()
+        .any(|d| d.classification == ComparisonClass::FailedCorrectnessValidation)
+    {
+        (2, "benchmark correctness validation failed")
+    } else if !report.compatible {
+        (
+            3,
+            report
+                .incompatibility_reason
+                .as_deref()
+                .unwrap_or("incompatible benchmark reports"),
+        )
+    } else if cli.strict
+        && report.deltas.iter().any(|d| {
+            d.classification == ComparisonClass::Regression
+                && d.change_pct.is_some_and(|pct| pct > cli.max_regression_pct)
+        })
+    {
+        (4, "significant regression exceeded --max-regression-pct")
+    } else if cli.require_coverage
+        && report.coverage.as_ref().is_none_or(|coverage| {
+            matches!(
+                coverage.status,
+                CoverageStatus::Missing | CoverageStatus::Partial
+            )
+        })
+    {
+        (5, "benchmark coverage is incomplete")
+    } else {
+        return;
+    };
+    eprintln!("{reason}");
+    std::process::exit(status);
 }

@@ -10,164 +10,207 @@ use crate::protocol::{
     PrSummary, RunReport,
 };
 
-pub fn resolve_pr(repo_root: &Path, pr_number: u64, pr_repo: &str) -> Result<PrSummary> {
-    let mut title = format!("PR #{pr_number}");
-    let mut url = format!("https://github.com/{pr_repo}/pull/{pr_number}");
-    let mut base_ref = "origin/main".to_owned();
-    let mut gh_head_sha: Option<String> = None;
+pub fn resolve_pr(
+    repo_root: &Path,
+    pr_number: u64,
+    pr_repo: &str,
+    offline: bool,
+) -> Result<PrSummary> {
+    let (owner, name) = github_repo(pr_repo).context("expected a GitHub owner/repository")?;
+    let repo = format!("{owner}/{name}").to_ascii_lowercase();
+    let cache = repo_root
+        .join("target/bench-prs")
+        .join(&repo)
+        .join(format!("{pr_number}.json"));
+    let endpoint = format!("repos/{pr_repo}/pulls/{pr_number}");
+    let metadata = if offline {
+        std::fs::read_to_string(&cache).with_context(|| {
+            format!("no verified metadata for {pr_repo} #{pr_number}; resolve once online first")
+        })?
+    } else {
+        fetch_metadata(repo_root, &endpoint)?
+    };
+    let value = json::parse(&metadata)?;
+    let obj = value
+        .as_obj()
+        .context("invalid GitHub pull request metadata")?;
+    let base = obj
+        .get("base")
+        .and_then(JsonValue::as_obj)
+        .context("missing GitHub base")?;
+    let head = obj
+        .get("head")
+        .and_then(JsonValue::as_obj)
+        .context("missing GitHub head")?;
+    let actual_repo = base
+        .get("repo")
+        .and_then(JsonValue::as_obj)
+        .and_then(|r| r.get("full_name"))
+        .and_then(JsonValue::as_str);
+    if !actual_repo.is_some_and(|s| s.eq_ignore_ascii_case(&repo)) {
+        bail!("GitHub metadata did not identify {pr_repo} as the base repository");
+    }
+    let base_branch = base
+        .get("ref")
+        .and_then(JsonValue::as_str)
+        .context("missing GitHub base branch")?;
+    let oid = |r: &std::collections::BTreeMap<String, JsonValue>| {
+        r.get("sha")
+            .and_then(JsonValue::as_str)
+            .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned)
+            .context("missing or invalid GitHub commit SHA")
+    };
+    let base_oid = oid(base)?;
+    let head_sha = oid(head)?;
+    let head_ref = format!("refs/benchmark/pr/{repo}/{pr_number}/head");
+    let base_ref = format!("refs/benchmark/pr/{repo}/{pr_number}/base");
 
-    if let Some(gh) = find_gh()
-        && let Ok(out) = Command::new(gh)
-            .args([
-                "pr",
-                "view",
-                &pr_number.to_string(),
-                "--repo",
-                pr_repo,
-                "--json",
-                "title,url,baseRefName,headRefOid",
-            ])
-            .current_dir(repo_root)
-            .output()
-        && out.status.success()
-        && let Ok(val) = json::parse(&String::from_utf8_lossy(&out.stdout))
-        && let Some(obj) = val.as_obj()
-    {
-        if let Some(t) = obj.get("title").and_then(JsonValue::as_str) {
-            title = t.to_owned();
-        }
-        if let Some(u) = obj.get("url").and_then(JsonValue::as_str) {
-            url = u.to_owned();
-        }
-        if let Some(b) = obj.get("baseRefName").and_then(JsonValue::as_str) {
-            let cand = format!("origin/{b}");
-            if rev_exists(repo_root, &cand) {
-                base_ref = cand;
-            } else if rev_exists(repo_root, b) {
-                base_ref = b.to_owned();
-            }
-        }
-        if let Some(h) = obj.get("headRefOid").and_then(JsonValue::as_str) {
-            gh_head_sha = Some(h.to_owned());
+    if !offline {
+        let remotes = git_output(repo_root, &["remote", "-v"])?;
+        let url = format!("https://github.com/{pr_repo}.git");
+        let remote = matching_remote(&remotes, &repo).unwrap_or(&url);
+        git_output(
+            repo_root,
+            &[
+                "fetch",
+                "--atomic",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+                remote,
+                &format!("+refs/heads/{base_branch}:{base_ref}"),
+                &format!("+refs/pull/{pr_number}/head:{head_ref}"),
+            ],
+        )?;
+        if rev_sha(repo_root, &head_ref)? != head_sha || rev_sha(repo_root, &base_ref)? != base_oid
+        {
+            bail!("PR revisions changed between GitHub metadata and fetch; resolve again");
         }
     }
-
-    let (head_ref, head_sha) = resolve_pr_head(repo_root, pr_number, gh_head_sha.as_deref())?;
-    let base_target = if rev_exists(repo_root, &base_ref) {
-        base_ref.clone()
-    } else if rev_exists(repo_root, "main") {
-        base_ref = "main".to_owned();
-        "main".to_owned()
-    } else {
-        base_ref = "HEAD".to_owned();
-        "HEAD".to_owned()
-    };
-
-    let base_sha = merge_base(repo_root, &base_target, &head_sha)?;
+    for sha in [&base_oid, &head_sha] {
+        if rev_sha(repo_root, sha)? != *sha {
+            bail!("verified PR commit {sha} is missing from this repository");
+        }
+    }
+    let base_sha = merge_base(repo_root, &base_oid, &head_sha)?;
     let changed_files = diff_files(repo_root, &base_sha, &head_sha)?;
     let auto_flags = detect_pr_flags(repo_root, &base_sha, &head_sha)?;
+    if !offline {
+        use std::io::Write;
+        let dir = cache.parent().context("invalid PR cache path")?;
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(metadata.as_bytes())?;
+        file.persist(cache)?;
+    }
 
     Ok(PrSummary {
         number: pr_number,
         repo: pr_repo.to_owned(),
-        title,
-        url,
-        base_ref,
+        title: obj
+            .get("title")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("Pull request")
+            .to_owned(),
+        url: format!("https://github.com/{pr_repo}/pull/{pr_number}"),
+        base_ref: base_branch.to_owned(),
         base_sha,
         head_ref,
         head_sha,
         changed_files,
         auto_flags,
+        offline_cached: offline,
     })
 }
 
-fn find_gh() -> Option<&'static str> {
-    ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"]
+fn github_repo(repo: &str) -> Option<(&str, &str)> {
+    let (owner, name) = repo.split_once('/')?;
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    (valid(owner) && valid(name)).then_some((owner, name))
+}
+
+fn matching_remote<'a>(remotes: &'a str, repo: &str) -> Option<&'a str> {
+    remotes.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let name = fields.next()?;
+        let url = fields.next()?;
+        if fields.next()? != "(fetch)" {
+            return None;
+        }
+        let path = [
+            "https://github.com/",
+            "ssh://git@github.com/",
+            "git@github.com:",
+        ]
         .into_iter()
-        .find(|&bin| {
-            Command::new(bin)
-                .arg("--version")
-                .output()
-                .is_ok_and(|o| o.status.success())
-        })
+        .find_map(|prefix| url.strip_prefix(prefix))?;
+        let path = path.trim_end_matches('/').trim_end_matches(".git");
+        path.eq_ignore_ascii_case(repo).then_some(name)
+    })
 }
 
-fn rev_exists(repo_root: &Path, rev: &str) -> bool {
-    Command::new("git")
-        .args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])
+fn fetch_metadata(repo_root: &Path, endpoint: &str) -> Result<String> {
+    if let Ok(out) = Command::new("gh")
+        .args(["api", endpoint])
         .current_dir(repo_root)
         .output()
-        .is_ok_and(|o| o.status.success())
-}
-
-fn rev_sha(repo_root: &Path, rev: &str) -> Result<String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
+        && out.status.success()
+    {
+        return String::from_utf8(out.stdout).context("GitHub metadata was not UTF-8");
+    }
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "20",
+            &format!("https://api.github.com/{endpoint}"),
+        ])
         .current_dir(repo_root)
         .output()
-        .context("running git rev-parse")?;
+        .context("reading GitHub PR metadata using gh or curl")?;
     if !out.status.success() {
         bail!(
-            "failed to resolve `{rev}`: {}",
+            "could not read GitHub PR metadata: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    String::from_utf8(out.stdout).context("GitHub metadata was not UTF-8")
 }
 
-fn resolve_pr_head(
-    repo_root: &Path,
-    pr_number: u64,
-    gh_head_sha: Option<&str>,
-) -> Result<(String, String)> {
-    let candidates = [
-        format!("refs/remotes/origin/pr/{pr_number}"),
-        format!("refs/remotes/upstream/pr/{pr_number}"),
-        format!("refs/pull/{pr_number}/head"),
-        format!("origin/pr/{pr_number}"),
-    ];
-    for c in &candidates {
-        if rev_exists(repo_root, c) {
-            return Ok((c.clone(), rev_sha(repo_root, c)?));
-        }
+fn git_output(repo_root: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(repo_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .with_context(|| format!("running git {}", args[0]))?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
-    if let Some(sha) = gh_head_sha
-        && rev_exists(repo_root, sha)
-    {
-        return Ok((format!("pr/{pr_number}"), sha.to_owned()));
-    }
-    // Attempt fetching from origin or upstream into a local ref.
-    for remote in ["origin", "upstream"] {
-        let refspec = format!("pull/{pr_number}/head:refs/remotes/{remote}/pr/{pr_number}");
-        let fetch = Command::new("git")
-            .args(["fetch", remote, &refspec])
-            .current_dir(repo_root)
-            .output();
-        if let Ok(o) = fetch
-            && o.status.success()
-        {
-            let r = format!("refs/remotes/{remote}/pr/{pr_number}");
-            return Ok((r.clone(), rev_sha(repo_root, &r)?));
-        }
-    }
-    bail!(
-        "cannot resolve PR #{pr_number} locally (`origin/pr/{pr_number}` missing and `git fetch` failed)"
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+fn rev_sha(repo_root: &Path, rev: &str) -> Result<String> {
+    git_output(
+        repo_root,
+        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
     )
 }
 
 fn merge_base(repo_root: &Path, base: &str, head: &str) -> Result<String> {
-    let out = Command::new("git")
-        .args(["merge-base", base, head])
-        .current_dir(repo_root)
-        .output()
-        .context("running git merge-base")?;
-    if out.status.success() {
-        let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if !sha.is_empty() {
-            return Ok(sha);
-        }
-    }
-    rev_sha(repo_root, base)
+    git_output(repo_root, &["merge-base", base, head])
+        .context("PR revisions have no accessible common ancestor; fetch the full history")
 }
 
 fn diff_files(repo_root: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<String>> {
@@ -207,64 +250,88 @@ pub fn detect_pr_flags(
     Ok(parse_opt_in_flags_from_diff(&text))
 }
 
-/// Scans unified diff text for newly introduced opt-in `VICTORY_*` env switches
-/// (checking `== "1"` / `is_some_and` / default `0` in `.rs` and `.md` hunks).
+/// Infer only recognizable activation expressions. An explicit candidate override
+/// always wins, and benchmark coverage still requires independent execution evidence.
 pub fn parse_opt_in_flags_from_diff(diff: &str) -> Vec<DetectedFlag> {
-    let mut current_file = String::new();
-    let mut seen = BTreeSet::new();
     let mut found = Vec::new();
-    let mut removed_switches = BTreeSet::new();
-    let mut added_rs_lines: Vec<(String, String)> = Vec::new();
-    let mut added_md_optin = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut file = "";
+    let mut hunk = Vec::new();
+    let mut doc_opt_in = BTreeSet::new();
+    let mut hunks = Vec::new();
 
-    for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            current_file = rest.trim().to_owned();
-            continue;
-        }
-        if line.starts_with("---") || line.starts_with("@@") {
-            continue;
-        }
-        if let Some(rem) = line.strip_prefix('-') {
-            for name in extract_victory_names(rem) {
-                removed_switches.insert(name);
+    for line in diff.lines().chain(std::iter::once("@@")) {
+        if line.starts_with("@@") || line.starts_with("+++ ") || line.starts_with("diff --git ") {
+            if !hunk.is_empty() {
+                hunks.push((file, std::mem::take(&mut hunk)));
+            }
+            if let Some(path) = line.strip_prefix("+++ ") {
+                file = path.strip_prefix("b/").unwrap_or("");
             }
             continue;
         }
-        if let Some(add) = line.strip_prefix('+') {
-            if current_file.ends_with(".rs") && !current_file.starts_with("xtask/") {
-                added_rs_lines.push((current_file.clone(), add.to_owned()));
-            } else if current_file.ends_with(".md")
-                && (add.contains("| `0` |") || add.contains("Opt in") || add.contains("opt-in"))
-            {
-                for name in extract_victory_names(add) {
-                    added_md_optin.insert(name);
-                }
-            }
+        let Some((kind, content)) = line.split_at_checked(1) else {
+            continue;
+        };
+        if file.ends_with(".md")
+            && kind == "+"
+            && (content.contains("| `0` |") || content.to_ascii_lowercase().contains("opt-in"))
+        {
+            doc_opt_in.extend(extract_victory_names(content));
+        } else if file.ends_with(".rs")
+            && !file.starts_with("xtask/")
+            && matches!(kind, " " | "+")
+            && !content.trim_start().starts_with("//")
+        {
+            hunk.push((kind == "+", content));
         }
     }
 
-    for (file, line) in &added_rs_lines {
-        for name in extract_victory_names(line) {
-            if removed_switches.contains(&name) || seen.contains(&name) {
+    for (file, lines) in hunks {
+        for (index, &(_, line)) in lines.iter().enumerate() {
+            let names = extract_victory_names(line);
+            let [name] = names.as_slice() else { continue };
+            let mut expr = String::new();
+            let mut changed = false;
+            for &(added, part) in lines[index..].iter().take(6) {
+                if !expr.is_empty()
+                    && (["fn ", "pub ", "let ", "}"]
+                        .iter()
+                        .any(|prefix| part.trim_start().starts_with(prefix))
+                        || !extract_victory_names(part).is_empty())
+                {
+                    break;
+                }
+                expr.push_str(part.trim());
+                changed |= added;
+                if part.contains(';') {
+                    break;
+                }
+            }
+            if !changed || expr.contains("!= \"0\"") || expr.contains("is_none_or") {
                 continue;
             }
-            let is_opt_in_rs = line.contains("== \"1\"")
-                || line.contains("switch::on")
-                || added_md_optin.contains(&name);
-            let is_default_on = line.contains("!= \"0\"") || line.contains("is_none_or");
-            if is_opt_in_rs && !is_default_on {
-                seen.insert(name.clone());
+            let value = if expr.contains("switch::on(")
+                || expr.contains("== \"1\"")
+                || expr.contains("Ok(\"1\")")
+                || doc_opt_in.contains(name)
+            {
+                "1"
+            } else if expr.contains("Ok(\"shadow\")") || expr.contains("== \"shadow\"") {
+                "shadow"
+            } else {
+                continue;
+            };
+            if seen.insert(name.clone()) {
                 found.push(DetectedFlag {
-                    name,
-                    value: "1".to_owned(),
-                    source_file: file.clone(),
-                    reason: "newly introduced opt-in PR switch detected in diff".to_owned(),
+                    name: name.clone(),
+                    value: value.to_owned(),
+                    source_file: file.to_owned(),
+                    reason: "changed opt-in expression detected in PR diff".to_owned(),
                 });
             }
         }
     }
-
     found
 }
 
@@ -291,7 +358,10 @@ fn parse_u64_extra(extra: &std::collections::BTreeMap<String, String>, key: &str
     extra.get(key).and_then(|s| s.parse::<u64>().ok())
 }
 
-fn measure_activation(baseline: Option<&RunReport>, candidate: &RunReport) -> Option<ActivationSummary> {
+fn measure_activation(
+    baseline: Option<&RunReport>,
+    candidate: &RunReport,
+) -> Option<ActivationSummary> {
     let base_map: std::collections::BTreeMap<&str, &crate::protocol::BenchmarkResult> = baseline
         .map(|b| b.benchmarks.iter().map(|r| (r.name.as_str(), r)).collect())
         .unwrap_or_default();
@@ -324,7 +394,10 @@ fn measure_activation(baseline: Option<&RunReport>, candidate: &RunReport) -> Op
             let ok = br == cr;
             rejected_unchanged = Some(rejected_unchanged.map_or(ok, |prev| prev && ok));
             if !ok {
-                metric_deltas.push(format!("{}: rejected_digest CHANGED ({br} -> {cr})", cand_r.name));
+                metric_deltas.push(format!(
+                    "{}: rejected_digest CHANGED ({br} -> {cr})",
+                    cand_r.name
+                ));
             }
         }
 
@@ -432,7 +505,9 @@ pub fn analyze_coverage(
         CoverageStatus::Missing
     } else if code_files_covered < code_files_total || any_partial_gpu_gap {
         CoverageStatus::Partial
-    } else if code_files_verified == code_files_total && activation.as_ref().is_some_and(|a| a.verified) {
+    } else if code_files_verified == code_files_total
+        && activation.as_ref().is_some_and(|a| a.verified)
+    {
         CoverageStatus::Verified
     } else {
         CoverageStatus::Inferred
@@ -519,7 +594,10 @@ fn classify_file_coverage(file: &str, passed: &BTreeSet<&str>) -> (Vec<String>, 
                 ex.push(name.to_owned());
             }
         }
-        let gap = if file.contains("emit/lower.rs") || file.contains("emit/bitcode") || file.contains("emit/mod.rs") {
+        let gap = if file.contains("emit/lower.rs")
+            || file.contains("emit/bitcode")
+            || file.contains("emit/mod.rs")
+        {
             (!has("shaders/gpu_execute"))
                 .then(|| "DXIL translation is exercised on CPU; GPU execution of lowered DXIL was skipped/unsupported".to_owned())
         } else {
@@ -574,9 +652,9 @@ fn classify_file_coverage(file: &str, passed: &BTreeSet<&str>) -> (Vec<String>, 
         if has("sync/xasync_and_d3d12x_fence") {
             ex.push("sync/xasync_and_d3d12x_fence".to_owned());
         }
-        let gap = ex
-            .is_empty()
-            .then(|| "Windows-target XTaskQueue/fence COM paths are unsupported on this host".to_owned());
+        let gap = ex.is_empty().then(|| {
+            "Windows-target XTaskQueue/fence COM paths are unsupported on this host".to_owned()
+        });
         return (ex, gap);
     }
 
@@ -636,6 +714,7 @@ mod tests {
     #[test]
     fn coverage_distinguishes_partial_and_missing() {
         let dummy_report = |names: &[&str]| RunReport {
+            harness_hash: env!("BENCH_HARNESS_HASH").to_owned(),
             protocol_version: PROTOCOL_VERSION,
             adapter: AdapterInfo {
                 name: "xmem".into(),
@@ -711,5 +790,48 @@ mod tests {
         );
         assert_eq!(missing.status, CoverageStatus::Missing);
         assert_eq!(missing.code_files_covered, 0);
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    #[test]
+    fn only_uses_the_named_github_fetch_remote() {
+        let remotes = "fork https://github.com/alice/repo.git (fetch)\n\
+                       upstream git@github.com:Owner/Repo.git (fetch)\n\
+                       evil https://github.com/owner/repo.git (push)";
+        assert_eq!(matching_remote(remotes, "owner/repo"), Some("upstream"));
+        assert_eq!(matching_remote(remotes, "owner/other"), None);
+        assert!(github_repo("../repo").is_none());
+    }
+
+    #[test]
+    fn detects_changed_default_and_shadow_without_enabling_default_on() {
+        let diff = r#"
++++ b/crates/victory-gpu/src/switch.rs
+@@
+     match std::env::var("VICTORY_PROBE").as_deref() {
+-        Ok("0") => false,
+-        _ => true,
++        Ok("shadow") => true,
++        _ => false,
+     }
+@@
++    let active = switch::on("VICTORY_FLAG");
++    let default_on = std::env::var("VICTORY_DEFAULT").ok().is_none_or(|v| v != "0");
+"#;
+        let values: Vec<_> = parse_opt_in_flags_from_diff(diff)
+            .into_iter()
+            .map(|flag| (flag.name, flag.value))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("VICTORY_PROBE".into(), "shadow".into()),
+                ("VICTORY_FLAG".into(), "1".into())
+            ]
+        );
     }
 }

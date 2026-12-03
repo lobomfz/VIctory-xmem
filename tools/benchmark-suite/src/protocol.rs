@@ -305,6 +305,7 @@ pub struct EnvInfo {
 
 #[derive(Debug, Clone)]
 pub struct RunReport {
+    pub harness_hash: String,
     pub protocol_version: u32,
     pub adapter: AdapterInfo,
     pub environment: EnvInfo,
@@ -374,6 +375,7 @@ pub struct PrSummary {
     pub head_sha: String,
     pub changed_files: Vec<String>,
     pub auto_flags: Vec<DetectedFlag>,
+    pub offline_cached: bool,
 }
 
 #[derive(Debug, Clone)]

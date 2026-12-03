@@ -52,7 +52,7 @@
 
 ## 2. Current State & Repository Notes
 
-- **Clean working tree:** Worktree `W` is clean after `021765c` (plus this `PROGRESS.md` update once committed). No partial changes exist for Milestones 3–5.
+- **Starting state:** The benchmark worktree at Antigravity’s handoff (`3258860`) had no staged, unstaged, or untracked changes.
 - **Asset policy & switch test pitfalls (IMPORTANT for next agent):**
   - `xtask/src/switches.rs` scans ALL `.md` files in the repo (including `PROGRESS.md`) and FAILS `cargo test -p xtask -- switches` if ANY `VICTORY_*` token in any `.md` file does not appear quoted (`"VICTORY_..."`) in a non-`xtask` `.rs` file in `W`. Avoid writing PR-only `VICTORY_*` env names into `.md` files unless they also appear quoted in `.rs`.
   - Git index/commit/push commands (`git add`, `git commit`, `git push`, `gh`) touching `/Users/tommiehansen/dev/VIctory-xmem/.git/worktrees/...` need unsandboxed execution (`BypassSandbox: true`); keep `cargo xtask`, `cargo clippy`, `cargo test`, and `./tools/benchmark-suite/run` sandboxed cleanly.
@@ -71,20 +71,12 @@
 
 ## 3. Outstanding Issues & Exact Remaining Implementation Steps
 
-### Milestone 3 — Git PR Revision Resolution, Flag Isolation, Harness Hash & Strict Mode
-1. **Build-time harness source hash (`tools/benchmark-suite/build.rs`, `src/protocol.rs`, `src/json.rs`, `src/report.rs`):**
-   - Walk `tools/benchmark-suite/src/` in `build.rs` and compute a deterministic FNV/SHA hash emitted via `cargo:rustc-env=BENCH_HARNESS_HASH=...`. Store `harness_hash` on `RunReport` and check it in `compare_reports`.
-2. **Fix PR resolution & remote mapping (`tools/benchmark-suite/src/pr.rs`, `src/main.rs`):**
-   - Add `--offline` CLI flag (`offline_cached: bool` on `PrSummary`, surfaced in `report.rs`).
-   - Map `pr_repo` (e.g., `lobomfz/VIctory-xmem`) to the matching git remote URL from `git remote -v` so identically numbered PRs from different remotes/forks are never confused.
-   - When `!offline`: fetch `pull/<N>/head` + base branch from the matching remote (or `https://github.com/<pr_repo>.git`) BEFORE reading `refs/remotes/...`; query `gh pr view --json title,url,baseRefName,baseRefOid,headRefOid` and verify resolved head SHA matches GitHub metadata; error out explicitly if `merge-base` cannot be resolved rather than falling back to `rev_sha(base)`.
-   - Extend `parse_opt_in_flags_from_diff` to detect non-`"1"` opt-in switches (`Ok("1")`, `Ok("shadow")`, `switch::on`, modified defaults on existing switches).
-3. **Environment isolation (`tools/benchmark-suite/src/compare.rs::exec_round`):**
-   - Strip all inherited `VICTORY_*` env vars from child `Command`s (`cmd.env_remove(k)`) before applying explicit `--base-env` / `--cand-env` / auto-detected PR flags. Record effective switches on both sides.
-4. **Strict mode & documented exit codes (`tools/benchmark-suite/src/main.rs`):**
-   - Add `--strict`, `--require-coverage`, `--max-regression-pct <PCT>` (default `5.0`).
-   - Return documented exit codes (`0` = ok, `2` = correctness/divergence failure, `3` = incompatible comparison, `4` = regression exceeding threshold in `--strict`, `5` = `Missing` coverage when `--require-coverage` is active).
-   - Add unit tests for env removal, non-`"1"` diff flag parsing, remote URL matching, and strict exit-code classifier.
+### Milestone 3 — Revision Resolution and Isolation
+
+- Online PR mode checks GitHub metadata against the matching repository’s fetched base and head. Offline mode uses the exact verified object IDs cached by a previous online run. Reports retain the merge base used for timing and identify cached metadata.
+- Comparison children inherit no Victory feature overrides. They receive only the explicit baseline/candidate overrides and recognized opt-ins, with explicit candidate values taking precedence. Revision comparisons overlay one harness onto both snapshots and compare the build-time fingerprint, profile, and exact 64-bit seed.
+- Strict comparison exit codes distinguish correctness failure (2), incompatibility (3), a regression beyond the requested threshold (4), and incomplete coverage (5).
+- Validation on macOS ARM64: eight library tests passed, including remote mapping and changed opt-in defaults. Live GitHub PR comparison is tracked in the validation matrix below.
 
 ### Milestone 4 — Statistical Reliability & Expanded Sensitivity
 1. **Preserve per-run medians & aggregate secondary metrics (`src/protocol.rs`, `src/compare.rs`, `src/json.rs`):**

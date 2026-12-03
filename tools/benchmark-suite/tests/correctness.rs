@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use victory_benchmark_suite::adapter::{AdapterOutcome, BenchmarkAdapter, DescriptorRunOutput, ShaderTranslationOutput, SyncRunOutput, TextureDetileOutput, TextureLayoutOutput};
+use victory_benchmark_suite::adapter::{
+    AdapterOutcome, BenchmarkAdapter, DescriptorRunOutput, ShaderTranslationOutput, SyncRunOutput,
+    TextureDetileOutput, TextureLayoutOutput,
+};
 use victory_benchmark_suite::compare::{check_equivalence, compare_reports, merge_rounds};
 use victory_benchmark_suite::env::GpuCapability;
 use victory_benchmark_suite::fixtures::{SynthBvhScene, TextureJob, build_synthetic_bvh_scene};
@@ -39,6 +42,7 @@ fn dummy_result(name: &str, suite: &str, digest: &str, ok: bool) -> BenchmarkRes
 
 fn dummy_report(bench: BenchmarkResult) -> RunReport {
     RunReport {
+        harness_hash: env!("BENCH_HARNESS_HASH").to_owned(),
         protocol_version: PROTOCOL_VERSION,
         adapter: AdapterInfo {
             name: "xmem".into(),
@@ -126,8 +130,18 @@ fn frame_non_shader_divergence_is_rejected_even_if_dxil_valid() {
 
 #[test]
 fn merge_rounds_catches_digest_divergence_on_later_round() {
-    let r0 = dummy_report(dummy_result("textures/layout_thousands", "textures", "same", true));
-    let r1 = dummy_report(dummy_result("textures/layout_thousands", "textures", "corrupted", true));
+    let r0 = dummy_report(dummy_result(
+        "textures/layout_thousands",
+        "textures",
+        "same",
+        true,
+    ));
+    let r1 = dummy_report(dummy_result(
+        "textures/layout_thousands",
+        "textures",
+        "corrupted",
+        true,
+    ));
     let merged = merge_rounds(vec![r0, r1]).unwrap();
     let b = &merged.benchmarks[0];
     assert_eq!(b.status, BenchStatus::FailedCorrectness);

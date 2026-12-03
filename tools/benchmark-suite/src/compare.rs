@@ -22,6 +22,7 @@ pub struct CompareOptions {
     pub seed: u64,
     pub warmup_override: Option<usize>,
     pub keep_worktrees: bool,
+    pub offline: bool,
     pub base_env: Vec<(String, String)>,
     pub cand_env: Vec<(String, String)>,
     pub base_features: Vec<String>,
@@ -71,6 +72,7 @@ pub fn compare_revisions(
         &base_sha,
         base_short,
         &opts.base_features,
+        opts.offline,
     )?;
     let cand_target = match prepare_revision_target(
         repo_root,
@@ -79,6 +81,7 @@ pub fn compare_revisions(
         &cand_sha,
         cand_short,
         &opts.cand_features,
+        opts.offline,
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -113,7 +116,7 @@ pub fn compare_pr(
     auto_flags: bool,
     mut opts: CompareOptions,
 ) -> Result<ComparisonReport> {
-    let pr_info: PrSummary = pr::resolve_pr(repo_root, pr_number, pr_repo)?;
+    let pr_info: PrSummary = pr::resolve_pr(repo_root, pr_number, pr_repo, opts.offline)?;
     if auto_flags {
         for flag in &pr_info.auto_flags {
             if !opts.cand_env.iter().any(|(k, _)| k == &flag.name) {
@@ -122,7 +125,11 @@ pub fn compare_pr(
         }
     }
     let mut comp = compare_revisions(repo_root, &pr_info.base_sha, &pr_info.head_sha, &opts)?;
-    let coverage = analyze_coverage(&pr_info.changed_files, Some(&comp.baseline), &comp.candidate);
+    let coverage = analyze_coverage(
+        &pr_info.changed_files,
+        Some(&comp.baseline),
+        &comp.candidate,
+    );
     comp.pr_info = Some(pr_info);
     comp.coverage = Some(coverage);
     Ok(comp)
@@ -136,6 +143,7 @@ pub fn compare_flags(repo_root: &Path, opts: &CompareOptions) -> Result<Comparis
         repo_root,
         &cache_root.join(format!("flags-base-{short_sha}")),
         &opts.base_features,
+        opts.offline,
     )?;
     let cand_bin = if opts.base_features == opts.cand_features {
         base_bin.clone()
@@ -144,6 +152,7 @@ pub fn compare_flags(repo_root: &Path, opts: &CompareOptions) -> Result<Comparis
             repo_root,
             &cache_root.join(format!("flags-cand-{short_sha}")),
             &opts.cand_features,
+            opts.offline,
         )?
     };
     run_abba_targets(repo_root, &base_bin, None, repo_root, &cand_bin, None, opts)
@@ -172,14 +181,29 @@ pub fn compare_forks(
         );
     }
     let cache_root = repo_root.join("target/bench-cache");
-    let bin_a = build_target_binary(&a, &cache_root.join("fork-a"), &opts.base_features)?;
-    let bin_b = build_target_binary(&b, &cache_root.join("fork-b"), &opts.cand_features)?;
+    let bin_a = build_target_binary(
+        &a,
+        &cache_root.join("fork-a"),
+        &opts.base_features,
+        opts.offline,
+    )?;
+    let bin_b = build_target_binary(
+        &b,
+        &cache_root.join("fork-b"),
+        &opts.cand_features,
+        opts.offline,
+    )?;
     run_abba_targets(&a, &bin_a, None, &b, &bin_b, None, opts)
 }
 
 fn resolve_commit(repo_root: &Path, rev: &str) -> Result<String> {
     let out = Command::new("git")
-        .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ])
         .current_dir(repo_root)
         .output()
         .context("running git rev-parse")?;
@@ -199,6 +223,7 @@ fn prepare_revision_target(
     sha: &str,
     short_sha: &str,
     features: &[String],
+    offline: bool,
 ) -> Result<PreparedTarget> {
     let wt_dir = repo_root
         .join("target/bench-worktrees")
@@ -248,18 +273,7 @@ fn prepare_revision_target(
         }
     }
 
-    let suite_cargo = wt_dir.join("tools/benchmark-suite/Cargo.toml");
-    let mut overlay_needed = !suite_cargo.exists();
-    if !overlay_needed {
-        // Older benchmark-suite revisions on PR branches might lack --emit-json/--round;
-        // if main.rs lacks `--emit-json`, overlay the current harness inside the isolated worktree.
-        let main_rs = std::fs::read_to_string(wt_dir.join("tools/benchmark-suite/src/main.rs"))
-            .unwrap_or_default();
-        if !main_rs.contains("emit_json") {
-            overlay_needed = true;
-        }
-    }
-    if overlay_needed {
+    {
         let src_suite = repo_root.join("tools/benchmark-suite");
         let dst_suite = wt_dir.join("tools/benchmark-suite");
         if dst_suite.exists() {
@@ -270,11 +284,8 @@ fn prepare_revision_target(
         let root_toml = std::fs::read_to_string(&root_toml_path)
             .context("reading worktree Cargo.toml for overlay")?;
         if !root_toml.contains("tools/benchmark-suite") {
-            let patched = root_toml.replacen(
-                "\"xtask\"",
-                "\"xtask\", \"tools/benchmark-suite\"",
-                1,
-            );
+            let patched =
+                root_toml.replacen("\"xtask\"", "\"xtask\", \"tools/benchmark-suite\"", 1);
             std::fs::write(&root_toml_path, patched)?;
         }
     }
@@ -287,12 +298,12 @@ fn prepare_revision_target(
     let target_dir = repo_root
         .join("target/bench-cache")
         .join(format!("{short_sha}{feat_suffix}"));
-    let binary = build_target_binary(&wt_dir, &target_dir, features)?;
+    let binary = build_target_binary(&wt_dir, &target_dir, features, offline)?;
 
     Ok(PreparedTarget {
         worktree: wt_dir,
         binary,
-        commit_sha: short_sha.to_owned(),
+        commit_sha: sha.to_owned(),
         rev_label: rev_label.to_owned(),
         owns_worktree: true,
         git_worktree,
@@ -323,6 +334,7 @@ fn build_target_binary(
     repo_dir: &Path,
     target_dir: &Path,
     features: &[String],
+    offline: bool,
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(target_dir)?;
     let mut cmd = Command::new("cargo");
@@ -335,6 +347,10 @@ fn build_target_binary(
     ])
     .arg(repo_dir.join("Cargo.toml"))
     .env("CARGO_TARGET_DIR", target_dir);
+    isolate_switches(&mut cmd);
+    if offline {
+        cmd.env("CARGO_NET_OFFLINE", "true");
+    }
     if !features.is_empty() {
         cmd.arg("--features").arg(features.join(","));
     }
@@ -375,12 +391,7 @@ fn run_abba_targets(
 
     for b in 0..blocks {
         // Order within each block: A, B, B, A
-        let steps = [
-            ("A", true),
-            ("B", false),
-            ("B", false),
-            ("A", true),
-        ];
+        let steps = [("A", true), ("B", false), ("B", false), ("A", true)];
         for (slot_idx, (label, is_base)) in steps.into_iter().enumerate() {
             schedule.push(label.to_owned());
             let out_json = tmp.path().join(format!("b{b}_s{slot_idx}_{label}.json"));
@@ -428,6 +439,7 @@ fn exec_round(
     out_json: &Path,
 ) -> Result<RunReport> {
     let mut cmd = Command::new(bin);
+    isolate_switches(&mut cmd);
     if let Some((sha, branch)) = git_meta {
         cmd.env("BENCH_GIT_COMMIT", sha)
             .env("BENCH_GIT_BRANCH", branch)
@@ -594,14 +606,8 @@ pub fn check_equivalence(
 
     // Never auto-classify differing DXIL hashes as SemanticallyVerified without
     // GPU/interpreter execution; distinguish StructurallyValidUnverified vs Diverged.
-    let base_valid = b
-        .extra
-        .get("structural_valid")
-        .is_some_and(|s| s == "true");
-    let cand_valid = c
-        .extra
-        .get("structural_valid")
-        .is_some_and(|s| s == "true");
+    let base_valid = b.extra.get("structural_valid").is_some_and(|s| s == "true");
+    let cand_valid = c.extra.get("structural_valid").is_some_and(|s| s == "true");
 
     if b.name == "frame/synthetic_workload" {
         let non_shader_same = b.extra.contains_key("non_shader_digest")
@@ -634,8 +640,12 @@ pub fn check_equivalence(
         && cand_valid
     {
         let dxil_note = match (
-            b.extra.get("dxil_bytes").and_then(|s| s.parse::<isize>().ok()),
-            c.extra.get("dxil_bytes").and_then(|s| s.parse::<isize>().ok()),
+            b.extra
+                .get("dxil_bytes")
+                .and_then(|s| s.parse::<isize>().ok()),
+            c.extra
+                .get("dxil_bytes")
+                .and_then(|s| s.parse::<isize>().ok()),
         ) {
             (Some(bb), Some(cb)) => {
                 let diff = cb - bb;
@@ -646,7 +656,10 @@ pub fn check_equivalence(
             _ => "structurally valid DXIL transform; semantic equivalence UNVERIFIED on CPU"
                 .to_owned(),
         };
-        return (OutputEquivalence::StructurallyValidUnverified, Some(dxil_note));
+        return (
+            OutputEquivalence::StructurallyValidUnverified,
+            Some(dxil_note),
+        );
     }
 
     (
@@ -664,7 +677,14 @@ pub fn compare_reports(
     rounds: usize,
     interleaved: bool,
 ) -> ComparisonReport {
-    let mut incompatibility_reason = None;
+    let mut incompatibility_reason =
+        if baseline.harness_hash.is_empty() || baseline.harness_hash != candidate.harness_hash {
+            Some("missing or different benchmark harness fingerprint".to_owned())
+        } else if baseline.profile != candidate.profile || baseline.seed != candidate.seed {
+            Some("profile or seed mismatch".to_owned())
+        } else {
+            None
+        };
     if baseline.protocol_version != candidate.protocol_version {
         incompatibility_reason = Some(format!(
             "protocol mismatch: baseline={} vs candidate={}",
@@ -930,4 +950,16 @@ fn build_frame_summary(base: &RunReport, cand: &RunReport) -> Option<FrameCompar
         classification: class,
         p_value: p_val,
     })
+}
+
+fn isolate_switches(cmd: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("VICTORY_")
+        {
+            cmd.env_remove(name);
+        }
+    }
 }

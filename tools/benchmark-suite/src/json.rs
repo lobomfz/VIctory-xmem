@@ -445,10 +445,11 @@ impl RunReport {
                 "protocol_version",
                 JsonValue::Number(f64::from(self.protocol_version)),
             ),
+            ("harness_hash", JsonValue::String(self.harness_hash.clone())),
             ("adapter", adapter),
             ("environment", env),
             ("profile", JsonValue::String(self.profile.clone())),
-            ("seed", JsonValue::Number(self.seed as f64)),
+            ("seed", JsonValue::String(self.seed.to_string())),
             (
                 "timestamp_utc",
                 JsonValue::String(self.timestamp_utc.clone()),
@@ -549,14 +550,20 @@ impl RunReport {
             .map(bench_from_json)
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
+            harness_hash: obj
+                .get("harness_hash")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default()
+                .to_owned(),
             protocol_version,
             adapter,
             environment,
-            profile: get("profile")?
+            profile: get("profile")?.as_str().unwrap_or("standard").to_owned(),
+            seed: get("seed")?
                 .as_str()
-                .unwrap_or("standard")
-                .to_owned(),
-            seed: get("seed")?.as_u64().unwrap_or(0),
+                .and_then(|value| value.parse().ok())
+                .or_else(|| get("seed").ok()?.as_u64())
+                .ok_or_else(|| anyhow::anyhow!("invalid seed"))?,
             timestamp_utc: get("timestamp_utc")?.as_str().unwrap_or("").to_owned(),
             benchmarks,
         })
@@ -568,10 +575,7 @@ fn bench_to_json(b: &BenchmarkResult) -> JsonValue {
         None => JsonValue::Null,
         Some(f) => JsonValue::obj([
             ("frames", JsonValue::Number(f.frames as f64)),
-            (
-                "synthetic_avg_fps",
-                JsonValue::Number(f.synthetic_avg_fps),
-            ),
+            ("synthetic_avg_fps", JsonValue::Number(f.synthetic_avg_fps)),
             ("low_1pct_fps", JsonValue::Number(f.low_1pct_fps)),
             ("low_1pct_avg_fps", JsonValue::Number(f.low_1pct_avg_fps)),
             ("low_0_1pct_fps", JsonValue::Number(f.low_0_1pct_fps)),
@@ -656,7 +660,13 @@ fn bench_to_json(b: &BenchmarkResult) -> JsonValue {
         ("measured_iters", JsonValue::Number(b.measured_iters as f64)),
         (
             "samples_ms",
-            JsonValue::Array(b.samples_ms.iter().copied().map(JsonValue::Number).collect()),
+            JsonValue::Array(
+                b.samples_ms
+                    .iter()
+                    .copied()
+                    .map(JsonValue::Number)
+                    .collect(),
+            ),
         ),
         ("frame_metrics", fm),
         ("micro_metrics", mm),
@@ -833,7 +843,10 @@ fn bench_from_json(v: &JsonValue) -> Result<BenchmarkResult> {
         name: s("name"),
         workload_version: u("workload_version") as u32,
         seed: u("seed"),
-        is_gpu: o.get("is_gpu").and_then(JsonValue::as_bool).unwrap_or(false),
+        is_gpu: o
+            .get("is_gpu")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
         status,
         reason: o
             .get("reason")

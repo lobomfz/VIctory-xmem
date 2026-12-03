@@ -43,11 +43,7 @@ impl Default for RunOptions {
     }
 }
 
-pub fn run_all(
-    repo_root: &Path,
-    adapter: &dyn BenchmarkAdapter,
-    opts: &RunOptions,
-) -> RunReport {
+pub fn run_all(repo_root: &Path, adapter: &dyn BenchmarkAdapter, opts: &RunOptions) -> RunReport {
     let (environment, gpu) = detect_environment(repo_root, opts.cpu_only);
     let ctx = RunCtx {
         repo_root,
@@ -65,6 +61,7 @@ pub fn run_all(
     }
 
     RunReport {
+        harness_hash: env!("BENCH_HARNESS_HASH").to_owned(),
         protocol_version: PROTOCOL_VERSION,
         adapter: adapter.info(),
         environment,
