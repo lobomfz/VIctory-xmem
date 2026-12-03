@@ -9,6 +9,12 @@ fn main() {
     println!("cargo:rustc-env=BENCH_HARNESS_HASH=fnv1a64-{hash:016x}");
 
     println!("cargo::rustc-check-cfg=cfg(has_pub_bvh)");
+    println!("cargo::rustc-check-cfg=cfg(has_texture_policy)");
+    let texture_policy = Path::new("../../crates/victory-gpu/src/texture_policy.rs");
+    println!("cargo:rerun-if-changed={}", texture_policy.display());
+    if texture_policy.is_file() {
+        println!("cargo::rustc-cfg=has_texture_policy");
+    }
 
     let shader_lib = Path::new("../../crates/victory-shader/src/lib.rs");
     println!("cargo:rerun-if-changed={}", shader_lib.display());

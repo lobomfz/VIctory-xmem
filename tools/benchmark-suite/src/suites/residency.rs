@@ -6,7 +6,10 @@ use crate::suites::{RunCtx, make_unsupported_result};
 /// a mocked CPU simulation, this suite explicitly reports Unsupported when
 /// RADV unified memory is absent.
 pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
-    vec![bench_um_page_migration(ctx)]
+    vec![
+        super::texture_policy::bench_prefetch_limit(ctx),
+        bench_um_page_migration(ctx),
+    ]
 }
 
 fn bench_um_page_migration(ctx: &RunCtx<'_>) -> BenchmarkResult {

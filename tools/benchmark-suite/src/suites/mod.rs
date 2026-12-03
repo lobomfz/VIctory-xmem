@@ -15,6 +15,7 @@ pub mod residency;
 pub mod shaders;
 pub mod sync;
 pub mod textures;
+mod texture_policy;
 
 pub struct RunCtx<'a> {
     pub repo_root: &'a Path,

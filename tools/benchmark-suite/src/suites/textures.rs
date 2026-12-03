@@ -10,13 +10,14 @@ pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
     vec![
         bench_layout_thousands(ctx),
         bench_tile_detile_streaming(ctx),
+        super::texture_policy::bench_bake_sources(ctx),
         bench_gpu_upload(ctx),
     ]
 }
 
 fn bench_layout_thousands(ctx: &RunCtx<'_>) -> BenchmarkResult {
     let init_t = Instant::now();
-    let (warmup, measured, count) = ctx.micro_counts(1000, 4000, 8000);
+    let (warmup, measured, count) = ctx.micro_counts(4096, 16_384, 50_000);
     let jobs = synthetic_texture_jobs(ctx.seed, count);
     let init_ms = init_t.elapsed().as_secs_f64() * 1000.0;
 

@@ -606,6 +606,21 @@ fn classify_file_coverage(file: &str, passed: &BTreeSet<&str>) -> (Vec<String>, 
         return (ex, gap);
     }
 
+    if file == "crates/victory-gpu/src/texture_policy.rs" {
+        let ex: Vec<_> = [
+            "textures/bake_candidate_policy",
+            "residency/prefetch_admission_policy",
+        ]
+        .into_iter()
+        .filter(|name| has(name))
+        .map(str::to_owned)
+        .collect();
+        let gap = (ex.len() != 2).then(|| {
+            "portable production policies were unavailable on at least one revision".to_owned()
+        });
+        return (ex, gap);
+    }
+
     if file.starts_with("crates/victory-formats/src/texture") {
         let mut ex = Vec::new();
         for name in [

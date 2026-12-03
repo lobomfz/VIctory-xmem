@@ -23,6 +23,7 @@ use windows::core::Interface;
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
+use crate::texture_policy::{bake_candidates, bake_record_range};
 
 #[cfg(feature = "diagnostics")]
 mod tiled;
@@ -180,31 +181,6 @@ static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
 const BAKE_SOURCE_COUNTS: usize = 9;
 static BAKE_SOURCES: [AtomicU64; BAKE_SOURCE_COUNTS] =
     [const { AtomicU64::new(0) }; BAKE_SOURCE_COUNTS];
-
-/// The records of its decorations a bake reads ([`State::bake_sources`]),
-/// from the words of a constant buffer of its: the first and the end record
-/// at byte 0x78, if they make a range of at most 256 records.
-fn bake_record_range(constants: &[u32]) -> Option<(u32, u32)> {
-    const RANGE_AT: usize = 0x78 / 4;
-    const MOST_RECORDS: u32 = 256;
-    match constants.get(RANGE_AT..RANGE_AT + 2) {
-        Some(&[first, end]) if end > first && end - first <= MOST_RECORDS => Some((first, end)),
-        _ => None,
-    }
-}
-
-/// The slot numbers among `words` (each once, in the order they come: the
-/// constants' first, at most 1,024): those not 0 that `names_texture` says
-/// hold a texture view.
-fn bake_candidates(words: Vec<u32>, names_texture: impl Fn(u32) -> bool) -> Vec<u32> {
-    const MOST_SOURCES: usize = 1024;
-    let mut seen = std::collections::HashSet::new();
-    words
-        .into_iter()
-        .filter(|&w| w != 0 && seen.insert(w) && names_texture(w))
-        .take(MOST_SOURCES)
-        .collect()
-}
 
 /// Adds one bake's counts to [`BAKE_SOURCES`] and says them: every bake
 /// that found a source not up to date (the first 256), and the totals at
