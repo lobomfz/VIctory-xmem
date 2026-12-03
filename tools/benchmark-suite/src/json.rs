@@ -645,7 +645,7 @@ fn bench_to_json(b: &BenchmarkResult) -> JsonValue {
             "workload_version",
             JsonValue::Number(f64::from(b.workload_version)),
         ),
-        ("seed", JsonValue::Number(b.seed as f64)),
+        ("seed", JsonValue::String(b.seed.to_string())),
         ("is_gpu", JsonValue::Bool(b.is_gpu)),
         ("status", JsonValue::String(b.status.as_str().to_owned())),
         ("reason", JsonValue::opt_str(b.reason.as_deref())),
@@ -662,6 +662,16 @@ fn bench_to_json(b: &BenchmarkResult) -> JsonValue {
             "samples_ms",
             JsonValue::Array(
                 b.samples_ms
+                    .iter()
+                    .copied()
+                    .map(JsonValue::Number)
+                    .collect(),
+            ),
+        ),
+        (
+            "run_medians_ms",
+            JsonValue::Array(
+                b.run_medians_ms
                     .iter()
                     .copied()
                     .map(JsonValue::Number)
@@ -842,7 +852,11 @@ fn bench_from_json(v: &JsonValue) -> Result<BenchmarkResult> {
         suite: s("suite"),
         name: s("name"),
         workload_version: u("workload_version") as u32,
-        seed: u("seed"),
+        seed: o
+            .get("seed")
+            .and_then(JsonValue::as_str)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| u("seed")),
         is_gpu: o
             .get("is_gpu")
             .and_then(JsonValue::as_bool)
@@ -863,6 +877,11 @@ fn bench_from_json(v: &JsonValue) -> Result<BenchmarkResult> {
         measured_iters: u("measured_iters") as usize,
         samples_ms: o
             .get("samples_ms")
+            .and_then(JsonValue::as_arr)
+            .map(|a| a.iter().filter_map(JsonValue::as_f64).collect())
+            .unwrap_or_default(),
+        run_medians_ms: o
+            .get("run_medians_ms")
             .and_then(JsonValue::as_arr)
             .map(|a| a.iter().filter_map(JsonValue::as_f64).collect())
             .unwrap_or_default(),

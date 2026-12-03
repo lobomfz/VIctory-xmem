@@ -286,6 +286,22 @@ fn comparison_to_json(comp: &ComparisonReport) -> JsonValue {
                 ),
                 ("change_pct", JsonValue::opt_num(d.change_pct)),
                 ("p_value", JsonValue::opt_num(d.p_value)),
+                (
+                    "confidence",
+                    d.confidence.as_ref().map_or(JsonValue::Null, |c| {
+                        JsonValue::obj([
+                            ("blocks", JsonValue::Number(c.blocks as f64)),
+                            ("ci_low_pct", JsonValue::Number(c.ci_low_pct)),
+                            ("ci_high_pct", JsonValue::Number(c.ci_high_pct)),
+                            ("mde_pct", JsonValue::Number(c.mde_pct)),
+                            (
+                                "baseline_drift_pct",
+                                JsonValue::Number(c.baseline_drift_pct),
+                            ),
+                            ("outlier_blocks", JsonValue::Number(c.outlier_blocks as f64)),
+                        ])
+                    }),
+                ),
                 ("baseline_cv_pct", JsonValue::opt_num(d.baseline_cv_pct)),
                 ("candidate_cv_pct", JsonValue::opt_num(d.candidate_cv_pct)),
                 (

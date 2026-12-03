@@ -78,16 +78,11 @@
 - Strict comparison exit codes distinguish correctness failure (2), incompatibility (3), a regression beyond the requested threshold (4), and incomplete coverage (5).
 - Validation on macOS ARM64: eight library tests passed, including remote mapping and changed opt-in defaults. Live GitHub PR comparison is tracked in the validation matrix below.
 
-### Milestone 4 — Statistical Reliability & Expanded Sensitivity
-1. **Preserve per-run medians & aggregate secondary metrics (`src/protocol.rs`, `src/compare.rs`, `src/json.rs`):**
-   - Record `run_medians_ms: Vec<f64>` (1 median per round) inside `BenchmarkResult` during `merge_rounds`.
-   - Aggregate secondary `MicroMetrics` fields across ALL rounds (`mean` for `cpu_time_ms`/`gpu_time_ms`/`sync_time_ms`, `max` for `ram_peak_bytes`/`vram_peak_bytes`) instead of keeping round 0's values.
-2. **Paired A/B/B/A block inference & MDE (`src/stats.rs`, `src/compare.rs`, `src/report.rs`):**
-   - Implement `classify_paired_blocks`: when >= 2 A/B/B/A blocks exist (each block having `[A1, B1, B2, A2]`), treat block means `(A1+A2)/2` vs `(B1+B2)/2` as paired observations (fallback to per-run Welch/confidence if < 2 blocks). Compute paired % delta, 95% confidence interval (`ci_low_pct`, `ci_high_pct`), paired `p_value`, linear thermal drift warning, IQR outlier count, and **minimum detectable effect (`mde_pct` at 80% power)**.
-   - Classify underpowered insignificant comparisons (`mde_pct > practical_threshold` with `p >= alpha`) as `Inconclusive` with explicit MDE rather than `NoSignificantDifference`.
-   - Enforce strict compatibility checks in `compare_reports` (`protocol_version`, `workload_version`, `seed`, `profile`, `harness_hash`, `measured_iters`).
-3. **Expand sensitivity (`src/sensitivity.rs`, `tests/sensitivity.rs`):**
-   - Measure controlled ~2%, ~5%, ~10%, ~20% real `Layout::tile` -> `detile` changes plus A/A null; report measured MDE explicitly if ~2% is below host noise floor.
+### Milestone 4 — Statistical Reliability and Sensitivity
+
+- Comparison measurements retain run medians and aggregate secondary time and peak-memory metrics across runs. Reject mismatched harnesses, profiles, seeds, workloads, and iteration counts.
+- Each complete A/B/B/A block contributes one paired log duration ratio. Comparison artifacts include the estimate, two-sided 95% confidence interval, approximate 80% minimum detectable effect, and drift/outlier diagnostics. Quick's single block and standalone JSON comparisons give descriptive results.
+- Sensitivity runs A/A, 2%, 5%, 10%, and 20% changes in production tile/detile work, plus strong controls in both directions. Small effects can be inconclusive on a noisy host. The release sensitivity test passed on macOS ARM64.
 
 ### Milestone 5 — Large-Scale CPU Workloads, 8-PR CPU-Only Validation, Docs & Final PR #322 Delivery
 1. **Scale CPU workloads:** Increase `textures/layout_thousands` (`4096` Quick / `16384` Standard / `50000` Full `victory_formats::texture::Texture::for_gpu` descriptors, reporting allocation & throughput).

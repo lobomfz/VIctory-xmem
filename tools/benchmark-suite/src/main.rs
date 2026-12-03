@@ -83,7 +83,7 @@ struct Cli {
     #[arg(long, global = true)]
     warmup: Option<usize>,
 
-    /// Number of A/B/B/A blocks for comparisons (default: 1 in quick, 2 otherwise).
+    /// Number of A/B/B/A blocks for comparisons (default: 1 in quick, 4 otherwise).
     #[arg(long, global = true)]
     blocks: Option<usize>,
 
@@ -269,7 +269,7 @@ fn build_compare_opts(
     rounds_override: Option<usize>,
     keep_worktrees: bool,
 ) -> Result<CompareOptions> {
-    let default_blocks = if profile == Profile::Quick { 1 } else { 2 };
+    let default_blocks = if profile == Profile::Quick { 1 } else { 4 };
     let blocks = rounds_override
         .or(cli.blocks)
         .unwrap_or(default_blocks)
@@ -345,20 +345,22 @@ fn main() -> Result<()> {
         Some(Cmd::VerifySensitivity) => {
             let cases = run_sensitivity_suite()?;
             println!(
-                "{:<42} {:>10} {:>10} {:<26} Result",
-                "Sensitivity Case", "Change", "p-value", "Observed"
+                "{:<42} {:>10} {:>10} {:>10} {:<26} Result",
+                "Sensitivity Case", "Change", "p-value", "80% MDE", "Observed"
             );
             println!("{}", "-".repeat(100));
             let mut all_ok = true;
             for c in &cases {
                 all_ok &= c.passed;
                 println!(
-                    "{:<42} {:>9} {:>10} {:<26} {}",
+                    "{:<42} {:>9} {:>10} {:>10} {:<26} {}",
                     c.name,
                     c.change_pct
                         .map_or_else(|| "-".to_owned(), |v| format!("{v:+.2}%")),
                     c.p_value
                         .map_or_else(|| "-".to_owned(), |v| format!("{v:.4}")),
+                    c.mde_pct
+                        .map_or_else(|| "-".to_owned(), |v| format!("{v:.2}%")),
                     c.observed.as_str(),
                     if c.passed { "PASS" } else { "FAIL" }
                 );

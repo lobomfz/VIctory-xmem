@@ -760,6 +760,7 @@ mod tests {
                     compile_ms: 0.0,
                     warmup_iters: 1,
                     measured_iters: 3,
+                    run_medians_ms: Vec::new(),
                     samples_ms: vec![1.0, 1.0, 1.0],
                     frame_metrics: None,
                     micro_metrics: None,

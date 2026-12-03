@@ -1,6 +1,4 @@
-use crate::protocol::{
-    BenchStatus, ComparisonClass, FrameMetrics, FrameSample, MicroMetrics,
-};
+use crate::protocol::{BenchStatus, ComparisonClass, FrameMetrics, FrameSample, MicroMetrics};
 
 pub const SYNTHETIC_FPS_NOTE: &str = "CPU synthetic workload throughput (not gameplay FPS; GPU rendering unsupported when gpu_avg_ms=None). Percentile 1% low = 1000.0 / P99 frame time; Slowest-1% avg low = 1000.0 / mean(slowest 1% frames).";
 
@@ -474,5 +472,185 @@ mod tests {
             .0,
             ComparisonClass::Inconclusive
         );
+    }
+}
+
+pub struct TimingComparison {
+    pub class: ComparisonClass,
+    pub change_pct: Option<f64>,
+    pub p_value: Option<f64>,
+    pub confidence: Option<crate::protocol::ComparisonConfidence>,
+    pub note: String,
+}
+
+pub fn median(samples: &[f64]) -> Option<f64> {
+    if samples.is_empty() || samples.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    Some(f64::midpoint(
+        sorted[(sorted.len() - 1) / 2],
+        sorted[sorted.len() / 2],
+    ))
+}
+
+fn t_two_tailed(t: f64, df: f64) -> f64 {
+    regularized_incomplete_beta(0.5 * df, 0.5, df / (df + t * t)).clamp(0.0, 1.0)
+}
+
+fn t_critical_95(df: f64) -> f64 {
+    let (mut low, mut high) = (0.0, 16.0);
+    for _ in 0..40 {
+        let mid = f64::midpoint(low, high);
+        if t_two_tailed(mid, df) > 0.05 {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    f64::midpoint(low, high)
+}
+
+fn percent(log_ratio: f64) -> f64 {
+    log_ratio.exp_m1() * 100.0
+}
+
+/// Adjacent entries are the two run medians for that side in each ABBA block.
+/// Inner timings describe each run. Each complete block contributes one log ratio.
+pub fn classify_paired_blocks(base: &[f64], candidate: &[f64]) -> TimingComparison {
+    let mut result = TimingComparison {
+        class: ComparisonClass::Inconclusive,
+        change_pct: None,
+        p_value: None,
+        confidence: None,
+        note: "need at least two complete ABBA blocks for inference".to_owned(),
+    };
+    if base.len() != candidate.len()
+        || !base.len().is_multiple_of(2)
+        || base
+            .iter()
+            .chain(candidate)
+            .any(|x| !x.is_finite() || *x <= 0.0)
+    {
+        result.note = "missing or invalid ABBA run medians".to_owned();
+        return result;
+    }
+    let mut ratios = Vec::with_capacity(base.len() / 2);
+    let mut drift = Vec::with_capacity(ratios.capacity());
+    for (a, b) in base.chunks_exact(2).zip(candidate.chunks_exact(2)) {
+        let ratio = f64::midpoint(b[0], b[1]).ln() - f64::midpoint(a[0], a[1]).ln();
+        ratios.push(ratio);
+        drift.push(a[1].ln() - a[0].ln());
+    }
+    if ratios.is_empty() {
+        return result;
+    }
+    let delta = mean(&ratios);
+    result.change_pct = Some(percent(delta));
+    if ratios.len() < 2 {
+        return result;
+    }
+
+    let blocks = ratios.len();
+    let df = (blocks - 1) as f64;
+    let se = stddev(&ratios, delta) / (blocks as f64).sqrt();
+    let critical = t_critical_95(df);
+    let drift_pct = percent(mean(&drift));
+    let outlier_blocks = if blocks >= 4 {
+        let mut sorted = ratios.clone();
+        sorted.sort_by(f64::total_cmp);
+        let q1 = percentile_sorted(&sorted, 0.25);
+        let q3 = percentile_sorted(&sorted, 0.75);
+        let fence = 1.5 * (q3 - q1);
+        sorted
+            .iter()
+            .filter(|&&value| value < q1 - fence || value > q3 + fence)
+            .count()
+    } else {
+        0
+    };
+    // Two-sided alpha .05, approximate 80% power via the normal power quantile.
+    let mde_pct = percent((critical + 0.841_621_233_6) * se);
+    let ci_low_pct = percent(delta - critical * se);
+    let ci_high_pct = percent(delta + critical * se);
+    result.confidence = Some(crate::protocol::ComparisonConfidence {
+        blocks,
+        ci_low_pct,
+        ci_high_pct,
+        mde_pct,
+        baseline_drift_pct: drift_pct,
+        outlier_blocks,
+    });
+    let p = if se <= f64::EPSILON {
+        if delta.abs() <= f64::EPSILON {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        t_two_tailed(delta / se, df)
+    };
+    result.p_value = Some(p);
+    let change_pct = percent(delta);
+    let practical = 2.0;
+    result.class = if p < 0.05 && change_pct <= -practical {
+        ComparisonClass::Improvement
+    } else if p < 0.05 && change_pct >= practical {
+        ComparisonClass::Regression
+    } else if ci_low_pct >= -practical && ci_high_pct <= practical && mde_pct <= practical {
+        ComparisonClass::NoSignificantDifference
+    } else {
+        ComparisonClass::Inconclusive
+    };
+    result.note = format!(
+        "{blocks} paired blocks; 95% CI [{ci_low_pct:+.2}%, {ci_high_pct:+.2}%]; approximate 80% MDE {mde_pct:.2}%"
+    );
+    if drift_pct.abs() >= 5.0 {
+        result.note.push_str(&format!(
+            "; chronological baseline drift {drift_pct:+.1}% (possible thermal or host drift)"
+        ));
+    }
+    if outlier_blocks > 0 {
+        result
+            .note
+            .push_str(&format!("; {outlier_blocks} IQR outlier blocks retained"));
+    }
+    result
+}
+
+#[cfg(test)]
+mod paired_tests {
+    use super::*;
+
+    #[test]
+    fn one_block_is_descriptive_even_for_a_large_effect() {
+        let report = classify_paired_blocks(&[1., 1.], &[2., 2.]);
+        assert_eq!(report.class, ComparisonClass::Inconclusive);
+        assert!(report.p_value.is_none());
+        assert!(report.confidence.is_none());
+        assert!((report.change_pct.unwrap() - 100.).abs() < 1e-8);
+    }
+
+    #[test]
+    fn paired_blocks_remove_shared_noise_and_report_power() {
+        let report = classify_paired_blocks(
+            &[10., 10., 20., 20., 7., 7., 15., 15.],
+            &[9.01, 9.01, 18.1, 18.1, 6.29, 6.29, 13.45, 13.45],
+        );
+        assert_eq!(report.class, ComparisonClass::Improvement);
+        assert!(report.p_value.unwrap() < 0.05);
+        let confidence = report.confidence.unwrap();
+        assert_eq!(confidence.blocks, 4);
+        assert!(confidence.ci_high_pct < -8.0);
+        assert!(confidence.mde_pct < 2.0);
+    }
+
+    #[test]
+    fn imprecise_small_effect_cannot_establish_equivalence() {
+        let report = classify_paired_blocks(&[10.; 8], &[9., 9., 11., 11., 9., 9., 11., 11.]);
+        assert_eq!(report.class, ComparisonClass::Inconclusive);
+        assert!(report.confidence.unwrap().mde_pct > 2.0);
+        assert!((t_critical_95(1.0) - 12.706).abs() < 0.001);
     }
 }

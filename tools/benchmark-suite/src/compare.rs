@@ -7,10 +7,13 @@ use anyhow::{Context, Result, bail};
 use crate::pr::{self, analyze_coverage};
 use crate::protocol::{
     BenchStatus, BenchmarkDelta, BenchmarkResult, ComparisonClass, ComparisonReport,
-    FrameComparisonSummary, MetricPair, OutputEquivalence, PROTOCOL_VERSION, PrSummary, Profile,
-    RunReport, SuiteId,
+    FrameComparisonSummary, MetricPair, MicroMetrics, OutputEquivalence, PROTOCOL_VERSION,
+    PrSummary, Profile, RunReport, SuiteId,
 };
-use crate::stats::{classify_comparison, percentile_sorted, summarize_frames, summarize_micro};
+use crate::stats::{
+    TimingComparison, classify_comparison, classify_paired_blocks, mean, median, summarize_frames,
+    summarize_micro,
+};
 
 #[derive(Debug, Clone)]
 pub struct CompareOptions {
@@ -484,90 +487,169 @@ fn exec_round(
     RunReport::from_json_str(&raw)
 }
 
-pub fn merge_rounds(mut rounds: Vec<RunReport>) -> Result<RunReport> {
-    if rounds.is_empty() {
-        bail!("no benchmark rounds executed");
+pub fn merge_rounds(rounds: Vec<RunReport>) -> Result<RunReport> {
+    let runs = rounds.len();
+    let mut rounds = rounds.into_iter();
+    let mut first = rounds.next().context("no benchmark rounds executed")?;
+    let mut workloads = BTreeMap::new();
+    let mut secondary = vec![Vec::new(); first.benchmarks.len()];
+    for (index, bench) in first.benchmarks.iter_mut().enumerate() {
+        let key = (bench.suite.clone(), bench.name.clone());
+        if workloads
+            .insert(key, (index, bench.measured_iters))
+            .is_some()
+        {
+            bail!("duplicate benchmark {}", bench.name);
+        }
+        if bench.status == BenchStatus::Passed && bench.samples_ms.len() != bench.measured_iters {
+            bail!("inconsistent sample count for {}", bench.name);
+        }
+        bench.run_medians_ms = median(&bench.samples_ms).into_iter().collect();
+        secondary[index].extend(bench.micro_metrics.clone());
     }
-    if rounds.len() == 1 {
-        return Ok(rounds.remove(0));
-    }
-    let mut first = rounds.remove(0);
-    for (r_idx, other) in rounds.into_iter().enumerate() {
-        let round_num = r_idx + 1;
-        for b_other in other.benchmarks {
-            if let Some(b_first) = first
-                .benchmarks
-                .iter_mut()
-                .find(|b| b.suite == b_other.suite && b.name == b_other.name)
-            {
-                if b_other.status != BenchStatus::Passed {
-                    b_first.status = b_other.status;
-                    if b_first.reason.is_none() {
-                        b_first.reason = b_other.reason.clone();
-                    }
-                } else if b_first.status == BenchStatus::Passed {
-                    if !b_other.correctness_ok {
-                        b_first.correctness_ok = false;
-                        b_first.status = BenchStatus::FailedCorrectness;
-                        b_first.reason = b_other.reason.clone().or_else(|| {
-                            Some(format!("correctness failed in A/B/B/A round {round_num}"))
-                        });
-                    } else if b_other.correctness_digest != b_first.correctness_digest {
-                        b_first.correctness_ok = false;
-                        b_first.status = BenchStatus::FailedCorrectness;
-                        b_first.reason = Some(format!(
-                            "digest diverged in round {round_num}: {} vs {}",
-                            b_first.correctness_digest, b_other.correctness_digest
-                        ));
-                    } else if b_first.extra.contains_key("rejected_digest")
-                        && b_other.extra.get("rejected_digest")
-                            != b_first.extra.get("rejected_digest")
-                    {
-                        b_first.correctness_ok = false;
-                        b_first.status = BenchStatus::FailedCorrectness;
-                        b_first.reason = Some(format!(
-                            "rejected fallback digest diverged in round {round_num}"
-                        ));
-                    }
-                }
-                b_first.correctness_ok &= b_other.correctness_ok;
-                b_first.measured_iters += b_other.measured_iters;
-                b_first.samples_ms.extend(b_other.samples_ms);
-                b_first.frame_samples.extend(b_other.frame_samples);
+
+    for (number, round) in rounds.enumerate() {
+        if first.protocol_version != round.protocol_version
+            || first.profile != round.profile
+            || first.seed != round.seed
+            || first.harness_hash != round.harness_hash
+            || first.benchmarks.len() != round.benchmarks.len()
+        {
+            bail!("incompatible benchmark configuration in run {}", number + 2);
+        }
+        let mut seen = BTreeSet::new();
+        for other in round.benchmarks {
+            let key = (other.suite.clone(), other.name.clone());
+            let &(index, iterations) = workloads.get(&key).with_context(|| {
+                format!("unexpected benchmark {} in run {}", other.name, number + 2)
+            })?;
+            if !seen.insert(index) {
+                bail!("duplicate benchmark {} in run {}", other.name, number + 2);
             }
+            let bench = &mut first.benchmarks[index];
+            if bench.workload_version != other.workload_version
+                || bench.seed != other.seed
+                || bench.is_gpu != other.is_gpu
+                || bench.warmup_iters != other.warmup_iters
+                || (bench.status == BenchStatus::Passed
+                    && other.status == BenchStatus::Passed
+                    && (iterations != other.measured_iters || other.samples_ms.len() != iterations))
+            {
+                bail!("incompatible workload {} in run {}", other.name, number + 2);
+            }
+            if other.status == BenchStatus::FailedCorrectness
+                || (other.status == BenchStatus::Passed && !other.correctness_ok)
+            {
+                bench.status = BenchStatus::FailedCorrectness;
+                bench.reason = other
+                    .reason
+                    .or_else(|| Some(format!("correctness failed in run {}", number + 2)));
+            } else if bench.status != BenchStatus::FailedCorrectness && bench.status != other.status
+            {
+                bench.status = BenchStatus::Error;
+                bench.reason = Some(format!("execution status changed in run {}", number + 2));
+            } else if bench.status == BenchStatus::Passed
+                && (bench.correctness_digest != other.correctness_digest
+                    || bench.extra.get("rejected_digest") != other.extra.get("rejected_digest"))
+            {
+                bench.status = BenchStatus::FailedCorrectness;
+                bench.reason = Some(format!("digest diverged in round {}", number + 2));
+            }
+            bench.correctness_ok &= other.correctness_ok && bench.status == BenchStatus::Passed;
+            bench.run_medians_ms.extend(median(&other.samples_ms));
+            bench.measured_iters += other.measured_iters;
+            bench.samples_ms.extend(other.samples_ms);
+            bench.frame_samples.extend(other.frame_samples);
+            secondary[index].extend(other.micro_metrics);
         }
     }
-    for b in &mut first.benchmarks {
-        if b.status != BenchStatus::Passed {
+
+    for (bench, metrics) in first.benchmarks.iter_mut().zip(secondary) {
+        if bench.run_medians_ms.len() != runs {
+            bench.run_medians_ms.clear();
+        }
+        if bench.status != BenchStatus::Passed {
             continue;
         }
-        if !b.frame_samples.is_empty() {
-            b.frame_metrics = Some(summarize_frames(&b.frame_samples));
-        } else if let Some(prev) = &b.micro_metrics {
-            let ops_per_iter = (prev.ops_per_sec * (prev.latency_median_us / 1_000_000.0))
-                .round()
-                .max(1.0) as u64;
-            let bytes_per_iter = prev.throughput_mb_s.map(|mb| {
-                (mb * 1024.0 * 1024.0 * (prev.latency_median_us / 1_000_000.0)).round() as u64
-            });
-            let cpu_avg = b.samples_ms.iter().sum::<f64>() / b.samples_ms.len().max(1) as f64;
-            b.micro_metrics = Some(summarize_micro(
-                &b.samples_ms,
-                ops_per_iter,
-                bytes_per_iter,
-                cpu_avg,
-                prev.gpu_time_ms,
-                prev.sync_time_ms,
-                prev.compile_time_ms,
-                prev.bvh_build_ms,
-                prev.bvh_traverse_ms,
-                prev.queue_depth,
-                prev.ram_peak_bytes,
-                prev.vram_peak_bytes,
-            ));
+        if !bench.frame_samples.is_empty() {
+            bench.frame_metrics = Some(summarize_frames(&bench.frame_samples));
+        } else if let Some(first) = metrics.first() {
+            bench.micro_metrics = Some(merge_micro(&bench.samples_ms, first, &metrics));
         }
     }
     Ok(first)
+}
+
+fn merge_micro(samples: &[f64], first: &MicroMetrics, metrics: &[MicroMetrics]) -> MicroMetrics {
+    let ops = (first.ops_per_sec * (first.latency_median_us / 1_000_000.0))
+        .round()
+        .max(1.0) as u64;
+    let bytes = first
+        .throughput_mb_s
+        .map(|mb| (mb * 1024.0 * 1024.0 * (first.latency_median_us / 1_000_000.0)).round() as u64);
+    let average = |get: fn(&MicroMetrics) -> Option<f64>| {
+        let mut sum = 0.0;
+        for metric in metrics {
+            sum += get(metric)?;
+        }
+        Some(sum / metrics.len() as f64)
+    };
+    let peak = |get: fn(&MicroMetrics) -> Option<u64>| metrics.iter().filter_map(get).max();
+    summarize_micro(
+        samples,
+        ops,
+        bytes,
+        mean(&metrics.iter().map(|m| m.cpu_time_ms).collect::<Vec<_>>()),
+        average(|m| m.gpu_time_ms),
+        average(|m| m.sync_time_ms),
+        average(|m| m.compile_time_ms),
+        average(|m| m.bvh_build_ms),
+        average(|m| m.bvh_traverse_ms),
+        peak(|m| m.queue_depth),
+        peak(|m| m.ram_peak_bytes),
+        peak(|m| m.vram_peak_bytes),
+    )
+}
+
+fn compare_timings(
+    b: &BenchmarkResult,
+    c: &BenchmarkResult,
+    interleaved: bool,
+) -> TimingComparison {
+    if b.status != BenchStatus::Passed
+        || c.status != BenchStatus::Passed
+        || !b.correctness_ok
+        || !c.correctness_ok
+    {
+        let (class, change_pct, p_value, note) = classify_comparison(
+            b.status,
+            c.status,
+            b.correctness_ok,
+            c.correctness_ok,
+            &[],
+            &[],
+        );
+        return TimingComparison {
+            class,
+            change_pct,
+            p_value,
+            confidence: None,
+            note,
+        };
+    }
+    if interleaved {
+        classify_paired_blocks(&b.run_medians_ms, &c.run_medians_ms)
+    } else {
+        TimingComparison {
+            class: ComparisonClass::Inconclusive,
+            change_pct: median(&b.samples_ms)
+                .zip(median(&c.samples_ms))
+                .map(|(a, b)| (b - a) / a * 100.0),
+            p_value: None,
+            confidence: None,
+            note: "descriptive timing; independent paired blocks are unavailable".to_owned(),
+        }
+    }
 }
 
 pub fn check_equivalence(
@@ -711,6 +793,8 @@ pub fn compare_reports(
     for k in &keys {
         let (suite, name) = k;
         let Some(b) = base_map.get(k) else {
+            incompatibility_reason
+                .get_or_insert_with(|| format!("missing baseline workload {name}"));
             deltas.push(BenchmarkDelta {
                 suite: suite.clone(),
                 name: name.clone(),
@@ -721,6 +805,7 @@ pub fn compare_reports(
                 candidate_median_ms: None,
                 change_pct: None,
                 p_value: None,
+                confidence: None,
                 baseline_cv_pct: None,
                 candidate_cv_pct: None,
                 equivalence: OutputEquivalence::NotApplicable,
@@ -730,6 +815,8 @@ pub fn compare_reports(
             continue;
         };
         let Some(c) = cand_map.get(k) else {
+            incompatibility_reason
+                .get_or_insert_with(|| format!("missing candidate workload {name}"));
             deltas.push(BenchmarkDelta {
                 suite: suite.clone(),
                 name: name.clone(),
@@ -740,6 +827,7 @@ pub fn compare_reports(
                 candidate_median_ms: None,
                 change_pct: None,
                 p_value: None,
+                confidence: None,
                 baseline_cv_pct: None,
                 candidate_cv_pct: None,
                 equivalence: OutputEquivalence::NotApplicable,
@@ -766,6 +854,7 @@ pub fn compare_reports(
                 candidate_median_ms: None,
                 change_pct: None,
                 p_value: None,
+                confidence: None,
                 baseline_cv_pct: None,
                 candidate_cv_pct: None,
                 equivalence: OutputEquivalence::NotApplicable,
@@ -779,14 +868,23 @@ pub fn compare_reports(
         }
 
         let (equiv, equiv_note) = check_equivalence(b, c);
-        let (mut class, change_pct, p_val, mut note) = classify_comparison(
-            b.status,
-            c.status,
-            b.correctness_ok,
-            c.correctness_ok,
-            &b.samples_ms,
-            &c.samples_ms,
-        );
+        if b.status == BenchStatus::Passed
+            && c.status == BenchStatus::Passed
+            && (b.measured_iters != c.measured_iters
+                || b.warmup_iters != c.warmup_iters
+                || b.seed != c.seed
+                || b.is_gpu != c.is_gpu)
+        {
+            incompatibility_reason
+                .get_or_insert_with(|| format!("workload configuration mismatch for {name}"));
+        }
+        let TimingComparison {
+            mut class,
+            change_pct,
+            p_value,
+            confidence,
+            mut note,
+        } = compare_timings(b, c, interleaved);
 
         if equiv == OutputEquivalence::Diverged {
             class = ComparisonClass::FailedCorrectnessValidation;
@@ -797,14 +895,7 @@ pub fn compare_reports(
             note = format!("{note}; {en}");
         }
 
-        let med = |r: &BenchmarkResult| -> Option<f64> {
-            if r.samples_ms.is_empty() {
-                return None;
-            }
-            let mut s = r.samples_ms.clone();
-            s.sort_by(f64::total_cmp);
-            Some(percentile_sorted(&s, 0.50))
-        };
+        let med = |r: &BenchmarkResult| median(&r.samples_ms);
         let cv = |r: &BenchmarkResult| -> Option<f64> {
             r.frame_metrics
                 .as_ref()
@@ -821,7 +912,8 @@ pub fn compare_reports(
             baseline_median_ms: med(b),
             candidate_median_ms: med(c),
             change_pct,
-            p_value: p_val,
+            p_value,
+            confidence,
             baseline_cv_pct: cv(b),
             candidate_cv_pct: cv(c),
             equivalence: equiv,
@@ -830,7 +922,24 @@ pub fn compare_reports(
         });
     }
 
-    let frame_summary = build_frame_summary(&baseline, &candidate);
+    if let Some(reason) = &incompatibility_reason {
+        for delta in &mut deltas {
+            delta.change_pct = None;
+            delta.p_value = None;
+            delta.confidence = None;
+            if matches!(
+                delta.classification,
+                ComparisonClass::Improvement
+                    | ComparisonClass::Regression
+                    | ComparisonClass::NoSignificantDifference
+            ) {
+                delta.classification = ComparisonClass::Inconclusive;
+                delta.note = format!("incompatible comparison: {reason}");
+            }
+        }
+    }
+
+    let frame_summary = build_frame_summary(&baseline, &candidate, &deltas);
 
     ComparisonReport {
         protocol_version: PROTOCOL_VERSION,
@@ -850,7 +959,11 @@ pub fn compare_reports(
     }
 }
 
-fn build_frame_summary(base: &RunReport, cand: &RunReport) -> Option<FrameComparisonSummary> {
+fn build_frame_summary(
+    base: &RunReport,
+    cand: &RunReport,
+    deltas: &[BenchmarkDelta],
+) -> Option<FrameComparisonSummary> {
     let bf = base
         .benchmarks
         .iter()
@@ -862,14 +975,9 @@ fn build_frame_summary(base: &RunReport, cand: &RunReport) -> Option<FrameCompar
     let bm = bf.frame_metrics.as_ref()?;
     let cm = cf.frame_metrics.as_ref()?;
 
-    let (class, _, p_val, _) = classify_comparison(
-        bf.status,
-        cf.status,
-        bf.correctness_ok,
-        cf.correctness_ok,
-        &bf.samples_ms,
-        &cf.samples_ms,
-    );
+    let result = deltas
+        .iter()
+        .find(|delta| delta.suite == bf.suite && delta.name == bf.name)?;
 
     let pct = |a: f64, b: f64| -> String {
         if a.abs() <= 1e-12 {
@@ -947,8 +1055,8 @@ fn build_frame_summary(base: &RunReport, cand: &RunReport) -> Option<FrameCompar
 
     Some(FrameComparisonSummary {
         rows,
-        classification: class,
-        p_value: p_val,
+        classification: result.classification,
+        p_value: result.p_value,
     })
 }
 

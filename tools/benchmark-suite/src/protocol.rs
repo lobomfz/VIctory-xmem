@@ -268,6 +268,7 @@ pub struct BenchmarkResult {
     pub warmup_iters: usize,
     pub measured_iters: usize,
     pub samples_ms: Vec<f64>,
+    pub run_medians_ms: Vec<f64>,
     pub frame_metrics: Option<FrameMetrics>,
     pub micro_metrics: Option<MicroMetrics>,
     pub frame_samples: Vec<FrameSample>,
@@ -421,6 +422,7 @@ pub struct BenchmarkDelta {
     pub candidate_median_ms: Option<f64>,
     pub change_pct: Option<f64>,
     pub p_value: Option<f64>,
+    pub confidence: Option<ComparisonConfidence>,
     pub baseline_cv_pct: Option<f64>,
     pub candidate_cv_pct: Option<f64>,
     pub equivalence: OutputEquivalence,
@@ -459,4 +461,14 @@ pub struct ComparisonReport {
     pub candidate_env: Vec<(String, String)>,
     pub deltas: Vec<BenchmarkDelta>,
     pub frame_summary: Option<FrameComparisonSummary>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ComparisonConfidence {
+    pub blocks: usize,
+    pub ci_low_pct: f64,
+    pub ci_high_pct: f64,
+    pub mde_pct: f64,
+    pub baseline_drift_pct: f64,
+    pub outlier_blocks: usize,
 }

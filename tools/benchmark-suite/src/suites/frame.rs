@@ -8,7 +8,9 @@ use crate::fixtures::{
     build_synthetic_bvh_scene, synthetic_shader_corpus, synthetic_streaming_jobs,
     synthetic_texture_jobs,
 };
-use crate::protocol::{BenchStatus, BenchmarkResult, FrameSample, Profile, SuiteId, workload_version};
+use crate::protocol::{
+    BenchStatus, BenchmarkResult, FrameSample, Profile, SuiteId, workload_version,
+};
 use crate::stats::summarize_frames;
 use crate::suites::RunCtx;
 use crate::suites::raytracing::traverse_scene;
@@ -106,7 +108,8 @@ fn bench_synthetic_frame_workload(ctx: &RunCtx<'_>) -> BenchmarkResult {
         non_shader_ck ^= lay.checksum.wrapping_add(det.checksum);
 
         // 3. BVH build + ray traversal (explicit Unsupported vs Err check — never swallow errors)
-        let scene = build_synthetic_bvh_scene(ctx.seed ^ (frame_idx as u64 & 3), tri_count, ray_count);
+        let scene =
+            build_synthetic_bvh_scene(ctx.seed ^ (frame_idx as u64 & 3), tri_count, ray_count);
         match traverse_scene(ctx.adapter, &scene) {
             AdapterOutcome::Ok(Ok((tested, hits, _))) => {
                 non_shader_ck ^= tested.wrapping_add(hits << 16);
@@ -249,7 +252,10 @@ fn bench_synthetic_frame_workload(ctx: &RunCtx<'_>) -> BenchmarkResult {
 
     let mut extra = BTreeMap::new();
     extra.insert("active_stages".to_owned(), active_stages.join(","));
-    extra.insert("unsupported_stages".to_owned(), unsupported_stages.join(","));
+    extra.insert(
+        "unsupported_stages".to_owned(),
+        unsupported_stages.join(","),
+    );
     extra.insert(
         "non_shader_digest".to_owned(),
         format!("{non_shader_digest:016x}"),
@@ -273,7 +279,9 @@ fn bench_synthetic_frame_workload(ctx: &RunCtx<'_>) -> BenchmarkResult {
         },
         reason: (!shader_struct_valid)
             .then(|| "frame shader DXIL structural verification failed".to_owned())
-            .or_else(|| (!ctx.gpu.available).then(|| format!("CPU subsystems only ({})", ctx.gpu.reason))),
+            .or_else(|| {
+                (!ctx.gpu.available).then(|| format!("CPU subsystems only ({})", ctx.gpu.reason))
+            }),
         correctness_ok: shader_struct_valid,
         correctness_digest: format!("{running_digest:016x}"),
         init_ms,
@@ -281,6 +289,7 @@ fn bench_synthetic_frame_workload(ctx: &RunCtx<'_>) -> BenchmarkResult {
         warmup_iters: warmup_frames,
         measured_iters: measured_frames,
         samples_ms,
+        run_medians_ms: Vec::new(),
         frame_metrics: Some(frame_metrics),
         micro_metrics: None,
         frame_samples,

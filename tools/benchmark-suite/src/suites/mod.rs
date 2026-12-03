@@ -27,7 +27,12 @@ pub struct RunCtx<'a> {
 }
 
 impl<'a> RunCtx<'a> {
-    pub fn micro_counts(&self, quick_ops: usize, std_ops: usize, full_ops: usize) -> (usize, usize, usize) {
+    pub fn micro_counts(
+        &self,
+        quick_ops: usize,
+        std_ops: usize,
+        full_ops: usize,
+    ) -> (usize, usize, usize) {
         let (w, m) = self.profile.micro_iters();
         let warmup = self.warmup_override.unwrap_or(w);
         let work = match self.profile {
@@ -114,6 +119,7 @@ pub fn make_micro_result(
         warmup_iters,
         measured_iters: samples_ms.len(),
         samples_ms,
+        run_medians_ms: Vec::new(),
         frame_metrics: None,
         micro_metrics: Some(micro),
         frame_samples: Vec::new(),
@@ -143,6 +149,7 @@ pub fn make_unsupported_result(
         warmup_iters: 0,
         measured_iters: 0,
         samples_ms: Vec::new(),
+        run_medians_ms: Vec::new(),
         frame_metrics: None,
         micro_metrics: None,
         frame_samples: Vec::new(),
@@ -172,6 +179,7 @@ pub fn make_error_result(
         warmup_iters: 0,
         measured_iters: 0,
         samples_ms: Vec::new(),
+        run_medians_ms: Vec::new(),
         frame_metrics: None,
         micro_metrics: None,
         frame_samples: Vec::new(),
