@@ -57,6 +57,16 @@ jobs:
         run: cargo build --locked --release -p victory-benchmark-suite
       - name: Run quick CPU-only benchmark suite
         run: .\target\release\victory-bench.exe --repo-root . --quick --cpu-only --out local/benchmarks/ci-windows-smoke
+      - name: Record native hardware and software capability probes
+        run: |
+          $env:BENCH_GPU_MODE = 'hardware'
+          .\target\release\victory-bench.exe --repo-root . env | Out-File local/benchmarks/ci-windows-smoke/hardware.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:BENCH_GPU_MODE = 'software'
+          .\target\release\victory-bench.exe --repo-root . env | Out-File local/benchmarks/ci-windows-smoke/software.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build the native revision-bound GPU probe
+        run: .\tools\benchmark-suite\build-gpu.ps1
       - name: Upload Windows benchmark artifacts
         if: always()
         uses: actions/upload-artifact@v4
