@@ -92,6 +92,10 @@ struct Cli {
     #[arg(long, global = true)]
     blocks: Option<usize>,
 
+    /// Limit a comparison's build and execution time in seconds.
+    #[arg(long, global = true)]
+    time_limit: Option<std::num::NonZeroU64>,
+
     /// Extra environment variable (`KEY=VAL`) passed to baseline runs.
     #[arg(long = "base-env", global = true, value_name = "KEY=VAL")]
     base_env: Vec<String>,
@@ -275,6 +279,7 @@ fn build_compare_opts(
     profile: Profile,
     rounds_override: Option<usize>,
     keep_worktrees: bool,
+    out: &Path,
 ) -> Result<CompareOptions> {
     let default_blocks = if profile == Profile::Quick { 1 } else { 4 };
     let blocks = rounds_override
@@ -284,6 +289,15 @@ fn build_compare_opts(
     Ok(CompareOptions {
         suites,
         select_pr_suites: cli.pr.is_some() && cli.suite.is_none(),
+        deadline: cli
+            .time_limit
+            .map(|seconds| {
+                std::time::Instant::now()
+                    .checked_add(std::time::Duration::from_secs(seconds.get()))
+                    .ok_or_else(|| anyhow::anyhow!("--time-limit is too large"))
+            })
+            .transpose()?,
+        checkpoint_root: Some(std::path::absolute(out)?.join("checkpoints")),
         profile,
         cpu_only: cli.cpu_only,
         rounds: blocks,
@@ -313,13 +327,13 @@ fn main() -> Result<()> {
     let profile = resolve_profile(&cli)?;
 
     if let Some(pr_num) = cli.pr {
-        let copts = build_compare_opts(&cli, suites, profile, None, false)?;
-        let comp = compare_pr(&repo_root, pr_num, &cli.pr_repo, !cli.no_auto_flags, copts)?;
-        print_comparison_summary(&comp);
         let out_dir = cli
             .out
             .clone()
             .unwrap_or_else(|| default_out_dir(&repo_root, &format!("pr-{pr_num}")));
+        let copts = build_compare_opts(&cli, suites, profile, None, false, &out_dir)?;
+        let comp = compare_pr(&repo_root, pr_num, &cli.pr_repo, !cli.no_auto_flags, copts)?;
+        print_comparison_summary(&comp);
         write_comparison_artifacts(&out_dir, &comp)?;
         println!("\nArtifacts written to {}", out_dir.display());
         enforce_comparison_status(&comp, &cli);
@@ -421,7 +435,11 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Cmd::CompareFlags) => {
-            let copts = build_compare_opts(&cli, suites, profile, None, false)?;
+            let out_dir = cli
+                .out
+                .clone()
+                .unwrap_or_else(|| default_out_dir(&repo_root, "compare-flags"));
+            let copts = build_compare_opts(&cli, suites, profile, None, false, &out_dir)?;
             if copts.base_env == copts.cand_env && copts.base_features == copts.cand_features {
                 bail!(
                     "compare-flags requires --base-env/--cand-env or --base-features/--cand-features"
@@ -429,37 +447,39 @@ fn main() -> Result<()> {
             }
             let comp = compare_flags(&repo_root, &copts)?;
             print_comparison_summary(&comp);
-            let out_dir = cli
-                .out
-                .clone()
-                .unwrap_or_else(|| default_out_dir(&repo_root, "compare-flags"));
             write_comparison_artifacts(&out_dir, &comp)?;
             println!("\nArtifacts written to {}", out_dir.display());
             enforce_comparison_status(&comp, &cli);
             Ok(())
         }
         Some(Cmd::Compare(args)) => {
-            let copts =
-                build_compare_opts(&cli, suites, profile, args.rounds, args.keep_worktrees)?;
-            let comp = compare_revisions(&repo_root, &args.baseline, &args.candidate, &copts)?;
-            print_comparison_summary(&comp);
             let out_dir = cli
                 .out
                 .clone()
                 .unwrap_or_else(|| default_out_dir(&repo_root, "compare"));
+            let copts = build_compare_opts(
+                &cli,
+                suites,
+                profile,
+                args.rounds,
+                args.keep_worktrees,
+                &out_dir,
+            )?;
+            let comp = compare_revisions(&repo_root, &args.baseline, &args.candidate, &copts)?;
+            print_comparison_summary(&comp);
             write_comparison_artifacts(&out_dir, &comp)?;
             println!("\nArtifacts written to {}", out_dir.display());
             enforce_comparison_status(&comp, &cli);
             Ok(())
         }
         Some(Cmd::CompareForks(args)) => {
-            let copts = build_compare_opts(&cli, suites, profile, args.rounds, false)?;
-            let comp = compare_forks(&repo_root, &args.fork_a, &args.fork_b, &copts)?;
-            print_comparison_summary(&comp);
             let out_dir = cli
                 .out
                 .clone()
                 .unwrap_or_else(|| default_out_dir(&repo_root, "compare-forks"));
+            let copts = build_compare_opts(&cli, suites, profile, args.rounds, false, &out_dir)?;
+            let comp = compare_forks(&repo_root, &args.fork_a, &args.fork_b, &copts)?;
+            print_comparison_summary(&comp);
             write_comparison_artifacts(&out_dir, &comp)?;
             println!("\nArtifacts written to {}", out_dir.display());
             enforce_comparison_status(&comp, &cli);
@@ -492,10 +512,15 @@ fn main() -> Result<()> {
             };
             let report = run_all(&repo_root, &adapter, &opts);
             if let Some(json_path) = &cli.emit_json {
-                if let Some(parent) = json_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(json_path, report.to_json().to_pretty_string())?;
+                use std::io::Write;
+                let parent = json_path
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                std::fs::create_dir_all(parent)?;
+                let mut file = tempfile::NamedTempFile::new_in(parent)?;
+                file.write_all(report.to_json().to_pretty_string().as_bytes())?;
+                file.persist(json_path)?;
                 return Ok(());
             }
             print_run_summary(&report);

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -19,6 +20,8 @@ use crate::stats::{
 pub struct CompareOptions {
     pub suites: Vec<SuiteId>,
     pub select_pr_suites: bool,
+    pub deadline: Option<Instant>,
+    pub checkpoint_root: Option<PathBuf>,
     pub profile: Profile,
     pub cpu_only: bool,
     /// Number of A/B/B/A blocks (each block executes Baseline, Candidate, Candidate, Baseline).
@@ -197,7 +200,7 @@ pub fn compare_flags(repo_root: &Path, opts: &CompareOptions) -> Result<Comparis
         repo_root,
         &cache_root.join(format!("flags-base-{short_sha}")),
         &opts.base_features,
-        opts.offline,
+        opts,
     )?;
     let cand_bin = if opts.base_features == opts.cand_features {
         base_bin.clone()
@@ -206,7 +209,7 @@ pub fn compare_flags(repo_root: &Path, opts: &CompareOptions) -> Result<Comparis
             repo_root,
             &cache_root.join(format!("flags-cand-{short_sha}")),
             &opts.cand_features,
-            opts.offline,
+            opts,
         )?
     };
     run_abba_targets(repo_root, &base_bin, None, repo_root, &cand_bin, None, opts)
@@ -235,18 +238,8 @@ pub fn compare_forks(
         );
     }
     let cache_root = repo_root.join("target/bench-cache");
-    let bin_a = build_target_binary(
-        &a,
-        &cache_root.join("fork-a"),
-        &opts.base_features,
-        opts.offline,
-    )?;
-    let bin_b = build_target_binary(
-        &b,
-        &cache_root.join("fork-b"),
-        &opts.cand_features,
-        opts.offline,
-    )?;
+    let bin_a = build_target_binary(&a, &cache_root.join("fork-a"), &opts.base_features, opts)?;
+    let bin_b = build_target_binary(&b, &cache_root.join("fork-b"), &opts.cand_features, opts)?;
     run_abba_targets(&a, &bin_a, None, &b, &bin_b, None, opts)
 }
 
@@ -291,7 +284,7 @@ fn prepare_revision_target(
         let worktree = cached_cpu_snapshot(repo_root, sha, harness)?;
         let target_dir =
             target_dir.join(worktree.file_name().context("missing CPU snapshot name")?);
-        let binary = build_target_binary(&worktree, &target_dir, features, opts.offline)?;
+        let binary = build_target_binary(&worktree, &target_dir, features, opts)?;
         return Ok(PreparedTarget {
             worktree,
             binary,
@@ -330,7 +323,7 @@ fn prepare_revision_target(
     }
 
     overlay_harness(&wt_dir, harness)?;
-    let binary = build_target_binary(&wt_dir, &target_dir, features, opts.offline)?;
+    let binary = build_target_binary(&wt_dir, &target_dir, features, opts)?;
 
     Ok(PreparedTarget {
         worktree: wt_dir,
@@ -446,7 +439,7 @@ fn build_target_binary(
     repo_dir: &Path,
     target_dir: &Path,
     features: &[String],
-    offline: bool,
+    opts: &CompareOptions,
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(target_dir)?;
     let mut cmd = Command::new("cargo");
@@ -461,14 +454,13 @@ fn build_target_binary(
     .arg(repo_dir.join("Cargo.toml"))
     .env("CARGO_TARGET_DIR", target_dir);
     isolate_switches(&mut cmd);
-    if offline {
+    if opts.offline {
         cmd.env("CARGO_NET_OFFLINE", "true");
     }
     if !features.is_empty() {
         cmd.arg("--features").arg(features.join(","));
     }
-    let status = cmd
-        .status()
+    let status = run_bounded(&mut cmd, opts.deadline)
         .with_context(|| format!("building benchmark-suite in {}", repo_dir.display()))?;
     if !status.success() {
         bail!("cargo build --release failed in {}", repo_dir.display());
@@ -484,6 +476,45 @@ fn build_target_binary(
     bail!("built binary not found in {}", target_dir.display());
 }
 
+fn run_bounded(cmd: &mut Command, deadline: Option<Instant>) -> Result<std::process::ExitStatus> {
+    let Some(deadline) = deadline else {
+        return Ok(cmd.status()?);
+    };
+    if Instant::now() >= deadline {
+        bail!(
+            "comparison time limit reached before starting {}",
+            cmd.get_program().to_string_lossy()
+        );
+    }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let mut child = cmd.spawn()?;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            #[cfg(unix)]
+            {
+                let _ = Command::new("/bin/kill")
+                    .args(["-KILL", "--", &format!("-{}", child.id())])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "comparison time limit reached while running {}",
+                cmd.get_program().to_string_lossy()
+            );
+        }
+        std::thread::sleep(left.min(Duration::from_millis(20)));
+    }
+}
+
 /// Executes `blocks` of **A/B/B/A** (Baseline, Candidate, Candidate, Baseline)
 /// so thermal drift and host noise are symmetrically cancelled across pairs.
 fn run_abba_targets(
@@ -495,7 +526,19 @@ fn run_abba_targets(
     cand_git: Option<(&str, &str)>,
     opts: &CompareOptions,
 ) -> Result<ComparisonReport> {
-    let tmp = tempfile::tempdir()?;
+    let temporary;
+    let checkpoint = if let Some(root) = &opts.checkpoint_root {
+        std::fs::create_dir_all(root)?;
+        let path = tempfile::Builder::new()
+            .prefix("attempt-")
+            .tempdir_in(root)?
+            .keep();
+        eprintln!("Completed runs will be saved in {}", path.display());
+        path
+    } else {
+        temporary = tempfile::tempdir()?;
+        temporary.path().to_path_buf()
+    };
     let blocks = opts.rounds.max(1);
     let mut base_runs = Vec::with_capacity(blocks * 2);
     let mut cand_runs = Vec::with_capacity(blocks * 2);
@@ -507,7 +550,7 @@ fn run_abba_targets(
         let steps = [("A", true), ("B", false), ("B", false), ("A", true)];
         for (slot_idx, (label, is_base)) in steps.into_iter().enumerate() {
             schedule.push(label.to_owned());
-            let out_json = tmp.path().join(format!("b{b}_s{slot_idx}_{label}.json"));
+            let out_json = checkpoint.join(format!("b{b}_s{slot_idx}_{label}.json"));
             if is_base {
                 base_runs.push(exec_round(
                     base_bin,
@@ -586,15 +629,19 @@ fn exec_round(
         cmd.arg("--suite").arg(list.join(","));
     }
 
-    let out = cmd
-        .output()
-        .with_context(|| format!("executing {}", bin.display()))?;
-    if !out.status.success() {
+    let log_file = tempfile::NamedTempFile::new()?;
+    cmd.stdout(Stdio::null())
+        .stderr(Stdio::from(log_file.reopen()?));
+    let status = run_bounded(&mut cmd, opts.deadline)
+        .with_context(|| format!("executing round {round} with {}", bin.display()))?;
+    if !status.success() {
         bail!(
             "benchmark runner {} failed ({}): {}",
             bin.display(),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            status,
+            std::fs::read_to_string(log_file.path())
+                .unwrap_or_default()
+                .trim()
         );
     }
     let raw = std::fs::read_to_string(out_json)?;
@@ -1247,4 +1294,88 @@ fn same_frame_workload(a: &BenchmarkResult, b: &BenchmarkResult) -> bool {
                 .get(*key)
                 .is_some_and(|value| !value.is_empty() && Some(value) == b.extra.get(*key))
         })
+}
+
+#[cfg(all(test, unix))]
+mod execution_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn time_budget_terminates_an_active_subprocess() {
+        let start = Instant::now();
+        let result = run_bounded(
+            Command::new("/bin/sleep").arg("3"),
+            Some(start + Duration::from_millis(40)),
+        );
+        assert!(result.unwrap_err().to_string().contains("time limit"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_failed_round_preserves_completed_run_reports() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path();
+        let runner = directory.join("runner");
+        std::fs::write(
+            &runner,
+            r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --emit-json) dest="$2"; shift ;;
+        --round) round="$2"; shift ;;
+    esac
+    shift
+done
+[ "$round" = 0 ] || exit 13
+cp fixture.json "$dest"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fixture = crate::run_all(
+            directory,
+            &crate::adapters::xmem::XmemAdapter,
+            &crate::RunOptions {
+                suites: Vec::new(),
+                cpu_only: true,
+                ..crate::RunOptions::default()
+            },
+        );
+        std::fs::write(
+            directory.join("fixture.json"),
+            fixture.to_json().to_pretty_string(),
+        )
+        .unwrap();
+        let checkpoints = directory.join("checkpoints");
+        let opts = CompareOptions {
+            suites: vec![SuiteId::Memory],
+            select_pr_suites: false,
+            deadline: None,
+            checkpoint_root: Some(checkpoints.clone()),
+            profile: Profile::Quick,
+            cpu_only: true,
+            rounds: 1,
+            seed: 1,
+            warmup_override: None,
+            keep_worktrees: false,
+            offline: true,
+            base_env: Vec::new(),
+            cand_env: Vec::new(),
+            base_features: Vec::new(),
+            cand_features: Vec::new(),
+        };
+        assert!(
+            run_abba_targets(directory, &runner, None, directory, &runner, None, &opts).is_err()
+        );
+        let attempt = std::fs::read_dir(checkpoints)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let saved = std::fs::read_to_string(attempt.join("b0_s0_A.json")).unwrap();
+        assert!(RunReport::from_json_str(&saved).is_ok());
+        assert!(!attempt.join("b0_s1_B.json").exists());
+    }
 }

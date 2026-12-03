@@ -45,6 +45,8 @@ Online PR mode verifies both fetched object IDs against GitHub metadata and benc
 
 PR mode selects suites from changed runtime paths when `--suite` is omitted. For paths without a workload mapping, supply `--suite` explicitly. Documentation-only PRs resolve revisions and produce a coverage report without compiling historical workloads. CPU revision comparisons keep a content-addressed source cache under `target/bench-snapshots` so Cargo can reuse builds across attempts.
 
+Use `--time-limit <seconds>` to bound comparison builds and benchmark subprocesses. Every completed run is written atomically below the comparison output's `checkpoints/` directory. Interrupted and failed attempts retain their completed reports without assigning confidence to incomplete blocks.
+
 Comparison exit codes are `0` for success, `1` for execution errors, `2` for correctness failures, `3` for incompatible measurements, `4` for a significant regression beyond `--max-regression-pct` with `--strict` (default 5%), and `5` when `--require-coverage` or `--require-gpu` cannot be satisfied.
 
 ## Methodology & Metrics

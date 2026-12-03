@@ -124,6 +124,7 @@ These are synthetic macOS ARM64 measurements. The two shader comparisons use Sta
 - Added exact historical extraction for #310's decoration range and candidate collector. The pinned `842767a8e4a5` → `83cfa8a30916` run verified the changed collector on both sides, identical ordered candidates, and the candidate's overflow status. Four Quick blocks gave an inconclusive +7.52% collector-time estimate. Host binding discovery, memory reads and preparation remain uncovered. Artifacts are in `local/benchmarks/reliability-pr-310`.
 - Run reports and the JSON `capabilities` command now publish separate fingerprints for shared protocol, workloads, methodology, adapter, production revision, toolchain, target, and dependencies. Different adapters can compare when the shared contract and outputs agree. Cargo check, compatibility/roundtrip tests, and CPU smoke passed.
 - PR mode selects suites from changed runtime paths and reports documentation-only changes without benchmark builds. CPU comparisons reuse archived snapshots keyed by full revision and harness source content, with separate Cargo artifacts per snapshot and feature set. Explicit suite selection still takes precedence.
+- Comparisons support `--time-limit` for builds and execution and keep each completed raw run under `checkpoints/`, even if a later round fails. Incomplete blocks produce no comparison. Tests exercise deadline termination and checkpoint recovery after a failed subprocess.
 
 Run all Cargo / suite commands from the isolated worktree:
 
