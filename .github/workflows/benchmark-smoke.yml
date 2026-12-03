@@ -41,7 +41,8 @@ jobs:
   windows-cpu-smoke:
     name: Windows Native Benchmark Smoke
     runs-on: windows-latest
-    timeout-minutes: 20
+    # allow cold Windows builds and revision-bound GPU probe compilation
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
