@@ -73,15 +73,7 @@ fn detect_gpu(repo_root: &Path, cpu_only: bool) -> GpuCapability {
 
     #[cfg(target_os = "windows")]
     {
-        GpuCapability {
-            available: true,
-            backend: "D3D12 (Windows)".to_owned(),
-            device_name: "Windows D3D12 adapter (probed per test)".to_owned(),
-            vendor: "unknown".to_owned(),
-            driver_info: "native D3D12".to_owned(),
-            reason: "available".to_owned(),
-            has_dxc,
-        }
+        detect_windows_gpu(has_dxc)
     }
 
     #[cfg(target_os = "linux")]
@@ -135,6 +127,77 @@ fn detect_gpu(repo_root: &Path, cpu_only: bool) -> GpuCapability {
             ),
             has_dxc,
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_gpu(has_dxc: bool) -> GpuCapability {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE,
+        DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+    };
+
+    let mode = crate::gpu_bridge::gpu_mode();
+    let backend = format!("D3D12 (Windows {mode})");
+    let is_software = |desc: &DXGI_ADAPTER_DESC1| {
+        desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+            || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
+    };
+    let probe = || -> anyhow::Result<DXGI_ADAPTER_DESC1> {
+        // SAFETY: DXGI returns owned adapters, and device creation writes to an
+        // initialized COM output slot. The probe drops the temporary device.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            match mode.as_str() {
+                "hardware" => {
+                    let device = victory_shader::emit::host::create_preferred_device()?;
+                    let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(device.GetAdapterLuid())?;
+                    let desc = adapter.GetDesc1()?;
+                    anyhow::ensure!(!is_software(&desc), "D3D12 selected a software adapter");
+                    Ok(desc)
+                }
+                "software" => {
+                    let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter()?;
+                    let desc = adapter.GetDesc1()?;
+                    anyhow::ensure!(is_software(&desc), "DXGI did not return a software adapter");
+                    let mut device: Option<ID3D12Device> = None;
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+                    anyhow::ensure!(device.is_some(), "WARP device creation returned no device");
+                    Ok(desc)
+                }
+                _ => anyhow::bail!("unknown BENCH_GPU_MODE={mode:?}; use hardware or software"),
+            }
+        }
+    };
+    match probe() {
+        Ok(desc) => GpuCapability {
+            available: true,
+            backend,
+            device_name: String::from_utf16_lossy(&desc.Description)
+                .trim_end_matches('\0')
+                .to_owned(),
+            vendor: match desc.VendorId {
+                0x1002 => "AMD".to_owned(),
+                0x10de => "NVIDIA".to_owned(),
+                0x8086 => "Intel".to_owned(),
+                0x1414 => "Microsoft".to_owned(),
+                id => format!("{id:#06x}"),
+            },
+            driver_info: "native device creation verified".to_owned(),
+            reason: "available".to_owned(),
+            has_dxc,
+        },
+        Err(error) => GpuCapability {
+            available: false,
+            backend,
+            device_name: "none".to_owned(),
+            vendor: "none".to_owned(),
+            driver_info: "native device creation unavailable".to_owned(),
+            reason: error.to_string(),
+            has_dxc,
+        },
     }
 }
 
