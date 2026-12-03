@@ -424,14 +424,37 @@ fn bench_ranking_shadow(ctx: &RunCtx<'_>) -> BenchmarkResult {
                 ranking_mod::promotion_weight(hits, NOW, last) != hits
             })
             .count();
-        let (kept, deferred) = ranking_mod::diff_run_counts(&orig, &ranked);
-        let mut init_ok = orig.iter().map(|r| r.2).sum::<usize>() == limit
+        let expected = |ranked: bool| {
+            let mut sorted = cases.clone();
+            sorted.sort_unstable_by_key(|&(id, index, weight, last)| {
+                let score = if ranked {
+                    ranking_mod::promotion_weight(weight, NOW, last)
+                } else {
+                    weight
+                };
+                (std::cmp::Reverse(score), id, index)
+            });
+            sorted.truncate(limit);
+            sorted.into_iter().map(|(id, index, ..)| (id, index))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let expand = |runs: &[(usize, usize, usize)]| {
+            runs.iter().flat_map(|&(id, first, n)| (first..first + n).map(move |i| (id, i)))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let original_pages = expected(false);
+        let ranked_pages = expected(true);
+        let kept = original_pages.intersection(&ranked_pages).count();
+        let (added, deferred) = ranking_mod::diff_run_counts(&orig, &ranked);
+        let mut init_ok = expand(&orig) == original_pages
+            && expand(&ranked) == ranked_pages
+            && orig.iter().map(|r| r.2).sum::<usize>() == limit
             && ranked.iter().map(|r| r.2).sum::<usize>() == limit
             && all_fit.iter().map(|r| r.2).sum::<usize>() == count
-            && kept + deferred == count.min(orig.iter().map(|r| r.2).sum::<usize>());
+            && added == limit - kept
+            && deferred == limit - kept;
 
-        let init_ms_done = init.elapsed().as_secs_f64() * 1e3;
-        let _ = init_ms_done;
+        let init_ms = init.elapsed().as_secs_f64() * 1e3;
 
         let mut samples = Vec::with_capacity(measured);
         let mut dig = blake3::Hasher::new();
@@ -442,12 +465,12 @@ fn bench_ranking_shadow(ctx: &RunCtx<'_>) -> BenchmarkResult {
                 "shadow" => {
                     let base = ranking_mod::select_runs(black_box(&moves), limit, MAX_RUN);
                     let rnk = ranking_mod::select_ranked_runs(black_box(&moves), limit, MAX_RUN, NOW, last_cpu);
-                    let (k, d) = ranking_mod::diff_run_counts(&base, &rnk);
-                    init_ok &= k + d == limit;
+                    let (observed_added, observed_deferred) = ranking_mod::diff_run_counts(&base, &rnk);
+                    init_ok &= (observed_added, observed_deferred) == (added, deferred);
                     for &p in &warm_probes {
                         let _ = black_box(ranking_mod::runs_contain_page(&rnk, p));
                     }
-                    rnk
+                    base
                 }
                 _ => ranking_mod::select_runs(black_box(&moves), limit, MAX_RUN),
             };
@@ -455,6 +478,11 @@ fn bench_ranking_shadow(ctx: &RunCtx<'_>) -> BenchmarkResult {
             if pass >= warmup {
                 samples.push(elapsed);
                 dig.update(&(chosen.len() as u64).to_le_bytes());
+                for (id, index, pages) in chosen {
+                    for field in [id, index, pages] {
+                        dig.update(&(field as u64).to_le_bytes());
+                    }
+                }
             }
         }
         // Cold boundary (`last_cpu == 0`) always retains exact base hits.
@@ -471,7 +499,7 @@ fn bench_ranking_shadow(ctx: &RunCtx<'_>) -> BenchmarkResult {
             RANKING_SHADOW,
             ctx.seed,
             false,
-            init.elapsed().as_secs_f64() * 1e3,
+            init_ms,
             0.0,
             warmup,
             samples,
@@ -487,6 +515,7 @@ fn bench_ranking_shadow(ctx: &RunCtx<'_>) -> BenchmarkResult {
             current_rss_bytes(),
             None,
         );
+        res.workload_version = 2;
         res.extra.extend([
             ("ranking_mode".into(), raw_mode.into()),
             ("has_residency_ranking".into(), "true".into()),
@@ -494,25 +523,17 @@ fn bench_ranking_shadow(ctx: &RunCtx<'_>) -> BenchmarkResult {
             ("kept_count".into(), kept.to_string()),
             ("deferred_count".into(), deferred.to_string()),
             ("affected_scores".into(), if raw_mode == "off" { 0 } else { affected }.to_string()),
-            ("eligible_cases".into(), warm_probes.len().to_string()),
+            ("eligible_cases".into(), count.to_string()),
             ("rejected_cases".into(), "1".into()),
             ("rejected_digest".into(), rej.finalize().to_hex()[..16].to_owned()),
             ("decision_oracle".into(), "promotion_weight_and_shadow_diff".into()),
             (
                 "production_functions".into(),
-                if cfg!(has_residency_shadow) {
-                    "crates/victory-gpu/src/um/residency_ranking.rs::select_runs,\
-                     crates/victory-gpu/src/um/residency_ranking.rs::select_ranked_runs,\
-                     crates/victory-gpu/src/um/residency_ranking.rs::diff_run_counts,\
-                     crates/victory-gpu/src/um/residency_ranking.rs::runs_contain_page,\
-                     crates/victory-gpu/src/um/residency/shadow.rs::observe"
-                } else {
-                    "crates/victory-gpu/src/um/residency_ranking.rs::select_runs,\
-                     crates/victory-gpu/src/um/residency_ranking.rs::select_ranked_runs,\
-                     crates/victory-gpu/src/um/residency_ranking.rs::diff_run_counts,\
-                     crates/victory-gpu/src/um/residency_ranking.rs::runs_contain_page"
-                }
-                .into(),
+                "crates/victory-gpu/src/um/residency_ranking.rs::select_runs,\
+                 crates/victory-gpu/src/um/residency_ranking.rs::select_ranked_runs,\
+                 crates/victory-gpu/src/um/residency_ranking.rs::diff_run_counts,\
+                 crates/victory-gpu/src/um/residency_ranking.rs::runs_contain_page"
+                    .into(),
             ),
         ]);
         return res;
@@ -581,7 +602,7 @@ fn bench_ranking_shadow(ctx: &RunCtx<'_>) -> BenchmarkResult {
             ("decision_oracle".into(), "promotion_weight_and_shadow_diff".into()),
             (
                 "production_functions".into(),
-                "crates/victory-gpu/src/um/residency.rs::runs".into(),
+                "benchmark-local sorted selection (model)".into(),
             ),
         ]);
         res
