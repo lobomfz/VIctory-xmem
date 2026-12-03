@@ -80,7 +80,7 @@ installed, run the CPU suite directly through Cargo:
 
 ```powershell
 cargo run --locked --release -p victory-benchmark-suite -- --repo-root . --quick --cpu-only --out local/benchmarks/windows-cpu
-cargo run --locked --release -p victory-benchmark-suite -- --repo-root . compare main HEAD --cpu-only --time-limit 120
+cargo run --locked --release -p victory-benchmark-suite -- --repo-root . compare main HEAD --cpu-only --time-limit 600
 ```
 
 For GPU runs, build the revision-bound test executable from a clean production
