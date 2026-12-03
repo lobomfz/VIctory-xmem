@@ -6,7 +6,7 @@ use crate::suites::RunCtx;
 const BAKE: &str = "textures/bake_candidate_policy";
 const PREFETCH: &str = "residency/prefetch_admission_policy";
 
-#[cfg(not(has_texture_policy))]
+#[cfg(not(any(has_texture_policy, historical_bake_policy)))]
 pub fn bench_bake_sources(ctx: &RunCtx<'_>) -> BenchmarkResult {
     missing(ctx, SuiteId::Textures, BAKE)
 }
@@ -29,40 +29,76 @@ fn missing(ctx: &RunCtx<'_>, suite: SuiteId, name: &str) -> BenchmarkResult {
 
 #[cfg(has_texture_policy)]
 #[path = "../../../../crates/victory-gpu/src/texture_policy.rs"]
-mod production;
+mod portable;
 
 #[cfg(has_texture_policy)]
+mod production {
+    pub(super) use super::portable::bake_record_range;
+
+    pub(super) fn candidates(
+        words: Vec<u32>,
+        is_texture: impl Fn(u32) -> bool,
+    ) -> (Vec<u32>, Option<bool>) {
+        (super::portable::bake_candidates(words, is_texture), None)
+    }
+}
+
+#[cfg(historical_bake_policy)]
+mod production {
+    include!(concat!(env!("OUT_DIR"), "/historical_bake.rs"));
+}
+
+#[cfg(any(has_texture_policy, historical_bake_policy))]
 mod benches {
     use std::{collections::BTreeSet, hint::black_box, time::Instant};
 
-    use super::{BAKE, PREFETCH, production};
+    use super::{BAKE, production};
+    #[cfg(has_texture_policy)]
+    use super::{PREFETCH, portable};
     use crate::env::current_rss_bytes;
     use crate::protocol::{BenchmarkResult, SuiteId};
     use crate::suites::{RunCtx, make_micro_result};
 
     pub fn bench_bake_sources(ctx: &RunCtx<'_>) -> BenchmarkResult {
         let init = Instant::now();
-        let (warmup, measured, count) = ctx.micro_counts(4096, 16_384, 65_536);
-        let words: Vec<u32> = (0..count)
-            .map(|i| ((i as u32).wrapping_mul(4051).wrapping_add(ctx.seed as u32)) & 0x7ff)
-            .collect();
+        let (warmup, measured, count) = ctx.micro_counts(4096, 16_384, 50_000);
+        let words = [0xffu32, 0x7ff].map(|mask| {
+            (0..count)
+                .map(|i| {
+                    if i < count / 2 {
+                        0
+                    } else {
+                        ((i as u32).wrapping_mul(4051).wrapping_add(ctx.seed as u32)) & mask
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
         let is_texture = |slot: u32| slot & 3 != 1;
-        let expected = reference_candidates(&words, is_texture);
+        let expected = words
+            .each_ref()
+            .map(|input| reference_candidates(input, is_texture));
         let mut constants = [0; 32];
         constants[30..].copy_from_slice(&[21, 277]);
         let init_ms = init.elapsed().as_secs_f64() * 1e3;
         let mut samples = Vec::with_capacity(measured);
         let mut correct = true;
+        let mut observed_overflow = false;
         for i in 0..warmup + measured {
             let input = words.clone();
             let start = Instant::now();
             let range = production::bake_record_range(black_box(&constants));
-            let actual = production::bake_candidates(black_box(input), is_texture);
+            let actual =
+                input.map(|scenario| production::candidates(black_box(scenario), is_texture));
             let elapsed = start.elapsed().as_secs_f64() * 1e3;
             if i >= warmup {
                 samples.push(elapsed);
             }
-            correct &= range == Some((21, 277)) && actual == expected;
+            correct &= range == Some((21, 277));
+            for (index, (actual, overflow)) in actual.into_iter().enumerate() {
+                correct &=
+                    actual == expected[index] && overflow.is_none_or(|value| value == (index == 1));
+                observed_overflow |= overflow == Some(true);
+            }
         }
         let mut result = make_micro_result(
             SuiteId::Textures,
@@ -73,10 +109,12 @@ mod benches {
             0.0,
             warmup,
             samples,
-            1,
+            2,
             None,
             correct,
-            digest(expected.into_iter().map(u64::from)),
+            digest(expected.into_iter().flat_map(|slots| {
+                std::iter::once(slots.len() as u64).chain(slots.into_iter().map(u64::from))
+            })),
             (!correct).then(|| "bake ranges or candidate order differ from reference".to_owned()),
             None,
             None,
@@ -87,8 +125,21 @@ mod benches {
         );
         result.extra.insert("input_words".into(), count.to_string());
         result
+            .extra
+            .insert("overflow_reported".into(), observed_overflow.to_string());
+        let source = if cfg!(historical_bake_policy) {
+            "crates/victory-gpu/src/draw.rs"
+        } else {
+            "crates/victory-gpu/src/texture_policy.rs"
+        };
+        result.extra.insert(
+            "production_functions".into(),
+            format!("{source}::bake_candidates,{source}::bake_record_range"),
+        );
+        result
     }
 
+    #[cfg(has_texture_policy)]
     pub fn bench_prefetch_limit(ctx: &RunCtx<'_>) -> BenchmarkResult {
         let init = Instant::now();
         let (warmup, measured, count) = ctx.micro_counts(4096, 16_384, 65_536);
@@ -119,7 +170,7 @@ mod benches {
         for i in 0..warmup + measured {
             let start = Instant::now();
             for (output, &(bytes, limited, staging)) in actual.iter_mut().zip(black_box(&inputs)) {
-                *output = production::prefetch_limit(bytes, limited, staging);
+                *output = portable::prefetch_limit(bytes, limited, staging);
             }
             let elapsed = start.elapsed().as_secs_f64() * 1e3;
             if i >= warmup {
@@ -186,7 +237,7 @@ mod benches {
                 .collect();
             let valid = |word| word & 3 != 1;
             assert_eq!(
-                production::bake_candidates(words.clone(), valid),
+                production::candidates(words.clone(), valid).0,
                 reference_candidates(&words, valid)
             );
         }
@@ -204,5 +255,7 @@ mod benches {
     }
 }
 
+#[cfg(any(has_texture_policy, historical_bake_policy))]
+pub use benches::bench_bake_sources;
 #[cfg(has_texture_policy)]
-pub use benches::{bench_bake_sources, bench_prefetch_limit};
+pub use benches::bench_prefetch_limit;

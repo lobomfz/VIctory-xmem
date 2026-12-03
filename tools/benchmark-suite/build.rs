@@ -12,10 +12,14 @@ fn main() {
 
     println!("cargo::rustc-check-cfg=cfg(has_pub_bvh)");
     println!("cargo::rustc-check-cfg=cfg(has_texture_policy)");
+    println!("cargo::rustc-check-cfg=cfg(historical_bake_policy)");
     let texture_policy = Path::new("../../crates/victory-gpu/src/texture_policy.rs");
+    let out = std::env::var_os("OUT_DIR").expect("Cargo build output directory");
     println!("cargo:rerun-if-changed={}", texture_policy.display());
     if texture_policy.is_file() {
         println!("cargo::rustc-cfg=has_texture_policy");
+    } else if historical::bake_policy(Path::new(&out)) {
+        println!("cargo::rustc-cfg=historical_bake_policy");
     }
 
     println!("cargo::rustc-check-cfg=cfg(has_residency_policy)");
@@ -25,7 +29,6 @@ fn main() {
     if residency_policy.is_file() {
         println!("cargo::rustc-cfg=has_residency_policy");
     } else {
-        let out = std::env::var_os("OUT_DIR").expect("Cargo build output directory");
         if historical::residency_policy(Path::new(&out)) {
             println!("cargo::rustc-cfg=has_residency_policy");
             println!("cargo::rustc-cfg=historical_residency_policy");

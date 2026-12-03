@@ -18,6 +18,37 @@ pub fn residency_policy(out: &Path) -> bool {
     true
 }
 
+pub fn bake_policy(out: &Path) -> bool {
+    let path = Path::new("../../crates/victory-gpu/src/draw.rs");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let Some(source) = fs::read_to_string(path).ok() else {
+        return false;
+    };
+    let Some(range) = item(
+        &source,
+        "fn bake_record_range(constants: &[u32]) -> Option<(u32, u32)> {",
+    ) else {
+        return false;
+    };
+    let signature = "fn bake_candidates(words: Vec<u32>, names_texture: impl Fn(u32) -> bool) -> ";
+    let with_status = item(&source, &format!("{signature}(Vec<u32>, bool) {{"));
+    let (body, adapt) = if let Some(body) = with_status {
+        (
+            body,
+            "let (slots, overflow) = bake_candidates(words, names_texture); (slots, Some(overflow))",
+        )
+    } else if let Some(body) = item(&source, &format!("{signature}Vec<u32> {{")) {
+        (body, "(bake_candidates(words, names_texture), None)")
+    } else {
+        return false;
+    };
+    let generated = format!(
+        "pub(super) {range}\n{body}\npub(super) fn candidates(words: Vec<u32>, names_texture: impl Fn(u32) -> bool) -> (Vec<u32>, Option<bool>) {{ {adapt} }}\n"
+    );
+    fs::write(out.join("historical_bake.rs"), generated).expect("write historical bake items");
+    true
+}
+
 fn residency_items(source: &str) -> Option<String> {
     let limit = source
         .lines()

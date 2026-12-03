@@ -10,7 +10,7 @@ pub const WORKLOAD_VERSIONS: &[(&str, u32)] = &[
     ("shaders", 1),
     ("memory", 2),
     ("residency", 4),
-    ("textures", 2),
+    ("textures", 3),
     ("raytracing", 1),
     ("sync", 1),
     ("descriptors", 1),
