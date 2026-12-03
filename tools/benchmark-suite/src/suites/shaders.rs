@@ -1,7 +1,6 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use crate::adapter::AdapterOutcome;
 use crate::dxil_inspect::{DxilMetrics, inspect_dxil};
 use crate::env::current_rss_bytes;
 use crate::fixtures::{
@@ -137,8 +136,10 @@ fn bench_translate_corpus(ctx: &RunCtx<'_>) -> BenchmarkResult {
         current_rss_bytes(),
         None,
     );
-    res.extra
-        .insert("dxil_bytes".to_owned(), (total_dxil_bytes / repeats as u64).to_string());
+    res.extra.insert(
+        "dxil_bytes".to_owned(),
+        (total_dxil_bytes / repeats as u64).to_string(),
+    );
     res.extra
         .insert("dxil_instructions".to_owned(), corpus_insts.to_string());
     res.extra
@@ -202,8 +203,10 @@ fn record_dxil_extra(
         .insert("rejected_cases".to_owned(), rejected_cases.to_string());
     res.extra
         .insert("dxil_bytes".to_owned(), m.dxil_bytes.to_string());
-    res.extra
-        .insert("dxil_instructions".to_owned(), m.total_instructions.to_string());
+    res.extra.insert(
+        "dxil_instructions".to_owned(),
+        m.total_instructions.to_string(),
+    );
     res.extra
         .insert("basic_blocks".to_owned(), m.basic_blocks.to_string());
     res.extra.insert(
@@ -644,46 +647,11 @@ fn bench_node_probe_emit(ctx: &RunCtx<'_>) -> BenchmarkResult {
 }
 
 fn bench_gpu_execute(ctx: &RunCtx<'_>) -> BenchmarkResult {
-    if !ctx.gpu.available {
-        return make_unsupported_result(
-            SuiteId::Shaders,
-            "shaders/gpu_execute",
-            ctx.seed,
-            true,
-            &ctx.gpu.reason,
-        );
-    }
-    match ctx.adapter.run_gpu_node_probe(ctx.repo_root, ctx.gpu) {
-        AdapterOutcome::Unsupported(reason) => {
-            make_unsupported_result(SuiteId::Shaders, "shaders/gpu_execute", ctx.seed, true, reason)
-        }
-        AdapterOutcome::Ok(Ok((ms, info))) => make_micro_result(
-            SuiteId::Shaders,
-            "shaders/gpu_execute",
-            ctx.seed,
-            true,
-            0.0,
-            ms,
-            0,
-            vec![ms],
-            6,
-            None,
-            true,
-            "gpu-node-probe-ok".to_owned(),
-            Some(info),
-            None,
-            None,
-            None,
-            None,
-            current_rss_bytes(),
-            None,
-        ),
-        AdapterOutcome::Ok(Err(e)) => make_error_result(
-            SuiteId::Shaders,
-            "shaders/gpu_execute",
-            ctx.seed,
-            true,
-            format!("{e:#}"),
-        ),
-    }
+    make_unsupported_result(
+        SuiteId::Shaders,
+        "shaders/gpu_execute",
+        ctx.seed,
+        true,
+        "translated shader execution and output parity are not wired; the separate hardware node probe checks only its own shader",
+    )
 }

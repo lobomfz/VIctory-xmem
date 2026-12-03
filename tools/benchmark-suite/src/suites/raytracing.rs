@@ -10,7 +10,10 @@ use crate::suites::{RunCtx, make_error_result, make_micro_result, make_unsupport
 const BVH_NONE: u32 = 0xffff_ffff;
 
 pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
-    vec![bench_bvh_build_and_traverse(ctx), bench_gpu_hw_node_probe(ctx)]
+    vec![
+        bench_bvh_build_and_traverse(ctx),
+        bench_gpu_hw_node_probe(ctx),
+    ]
 }
 
 pub fn traverse_scene(
@@ -273,27 +276,34 @@ fn bench_gpu_hw_node_probe(ctx: &RunCtx<'_>) -> BenchmarkResult {
             true,
             reason,
         ),
-        AdapterOutcome::Ok(Ok((ms, info))) => make_micro_result(
-            SuiteId::Raytracing,
-            "raytracing/gpu_hw_node_probe",
-            ctx.seed,
-            true,
-            0.0,
-            0.0,
-            0,
-            vec![ms],
-            6,
-            None,
-            true,
-            "hw-node-probe-ok".to_owned(),
-            Some(info),
-            None,
-            None,
-            Some(ms),
-            None,
-            current_rss_bytes(),
-            None,
-        ),
+        AdapterOutcome::Ok(Ok((wall_ms, info))) => {
+            let mut probe = make_micro_result(
+                SuiteId::Raytracing,
+                "raytracing/gpu_hw_node_probe",
+                ctx.seed,
+                true,
+                0.0,
+                0.0,
+                0,
+                Vec::new(),
+                1,
+                None,
+                true,
+                "hw-node-probe-ok".to_owned(),
+                Some(info),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            probe.micro_metrics = None;
+            probe
+                .extra
+                .insert("process_wall_ms".into(), format!("{wall_ms:.3}"));
+            probe
+        }
         AdapterOutcome::Ok(Err(e)) => make_error_result(
             SuiteId::Raytracing,
             "raytracing/gpu_hw_node_probe",

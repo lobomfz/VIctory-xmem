@@ -63,6 +63,10 @@ struct Cli {
     #[arg(long, global = true)]
     cpu_only: bool,
 
+    /// Require at least one successful workload backed by GPU timestamps.
+    #[arg(long, global = true, conflicts_with = "cpu_only")]
+    require_gpu: bool,
+
     /// Fast smoke-sized profile.
     #[arg(long, global = true, conflicts_with = "full")]
     quick: bool,
@@ -468,6 +472,10 @@ fn main() -> Result<()> {
             if failed > 0 {
                 bail!("{failed} benchmark(s) failed execution or correctness validation");
             }
+            if cli.require_gpu && !has_gpu_samples(&report) {
+                eprintln!("no timestamped GPU workload completed");
+                std::process::exit(5);
+            }
             Ok(())
         }
     }
@@ -488,6 +496,10 @@ fn enforce_comparison_status(report: &ComparisonReport, cli: &Cli) {
                 .as_deref()
                 .unwrap_or("incompatible benchmark reports"),
         )
+    } else if report.deltas.iter().any(|d| {
+        d.baseline_status == BenchStatus::Error || d.candidate_status == BenchStatus::Error
+    }) {
+        (1, "benchmark execution failed")
     } else if cli.strict
         && report.deltas.iter().any(|d| {
             d.classification == ComparisonClass::Regression
@@ -495,6 +507,13 @@ fn enforce_comparison_status(report: &ComparisonReport, cli: &Cli) {
         })
     {
         (4, "significant regression exceeded --max-regression-pct")
+    } else if cli.require_gpu
+        && (!has_gpu_samples(&report.baseline) || !has_gpu_samples(&report.candidate))
+    {
+        (
+            5,
+            "a comparison side has no completed timestamped GPU workload",
+        )
     } else if cli.require_coverage
         && report.coverage.as_ref().is_none_or(|coverage| {
             matches!(
@@ -509,4 +528,14 @@ fn enforce_comparison_status(report: &ComparisonReport, cli: &Cli) {
     };
     eprintln!("{reason}");
     std::process::exit(status);
+}
+
+fn has_gpu_samples(report: &RunReport) -> bool {
+    report.benchmarks.iter().any(|b| {
+        b.is_gpu
+            && b.status == BenchStatus::Passed
+            && b.micro_metrics
+                .as_ref()
+                .is_some_and(|metrics| metrics.gpu_time_ms.is_some())
+    })
 }

@@ -16,7 +16,7 @@ Follow these 7 steps on every performance change:
 2. **Benchmark the baseline** before editing code (or compare directly with `./tools/benchmark-suite/run --pr <N>` / `./tools/benchmark-suite/run compare-flags ...`).
 3. **Implement the optimization** cleanly with minimal unrelated diffs.
 4. **Benchmark the candidate with identical settings** (use `./tools/benchmark-suite/run --pr <N>` or `./tools/benchmark-suite/run compare <baseline-ref> <candidate-ref>` for automated isolated worktree builds, auto-detected PR feature flags, and alternating **A/B/B/A** rounds).
-5. **Check correctness, output equivalence, and PR coverage** in `summary.md`, `results.json`, and `analysis.md` (no `Failed correctness validation` or `Diverged` output; explicitly report `Partial` or `Missing` PR coverage instead of claiming neutral performance).
+5. **Check correctness, equivalence, coverage, and confidence** in the generated reports. Describe partial or missing coverage and report inconclusive effects with their confidence interval and estimated detectable effect. A single block provides descriptive timing.
 6. **Include measured results in the PR description** (commit SHAs, hardware/OS environment, active flags, compact comparison table, coverage status, and explicit synthetic vs gameplay FPS distinction).
 7. **Extend benchmark coverage** inside `tools/benchmark-suite/` whenever the affected subsystem lacks a suitable synthetic workload.
 

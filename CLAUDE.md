@@ -18,7 +18,7 @@ cargo xtask policy --staged
 Always:
 1. Identify the relevant suite in `tools/benchmark-suite/` before changing performance-sensitive code.
 2. Benchmark baseline, implement optimization, and benchmark candidate with identical settings (`./tools/benchmark-suite/run compare ...`) without prompting.
-3. Verify correctness validation passes and check for regressions in `results.json` / `analysis.md`.
+3. Check correctness, coverage, confidence intervals, and minimum detectable effects in the generated reports. Use multiple A/B/B/A blocks for performance claims.
 4. Include measured benchmark tables and environment details in PR descriptions.
 5. Extend `tools/benchmark-suite/` if an affected subsystem lacks coverage.
 6. In CPU-only environments, run `--cpu-only` and explicitly report GPU benchmarks as skipped/unsupported.

@@ -89,15 +89,18 @@ fn detect_gpu(repo_root: &Path, cpu_only: bool) -> GpuCapability {
         let (vendor, device_name) = detect_linux_drm_gpu();
         let has_radv = repo_root.join("deps/mesa-inst").exists();
         let has_vkd3d = repo_root.join("deps/vkd3d-inst").exists();
-        let has_wine = find_wine_runner().is_some();
+        let has_wine = crate::gpu_bridge::wine_runner().is_some();
+        let requested_mode = crate::gpu_bridge::gpu_mode();
         let driver_info = format!(
             "radv_local={}, vkd3d_local={}, wine_runner={}",
             has_radv, has_vkd3d, has_wine
         );
-        if vendor != "none" && has_wine && (has_radv || has_vkd3d) {
+        if has_wine {
             return GpuCapability {
                 available: true,
-                backend: "Vulkan/RADV + Wine + vkd3d-proton".to_owned(),
+                backend: format!(
+                    "Wine D3D12 ({requested_mode} requested; see per-workload adapter)"
+                ),
                 device_name,
                 vendor,
                 driver_info,
@@ -105,13 +108,7 @@ fn detect_gpu(repo_root: &Path, cpu_only: bool) -> GpuCapability {
                 has_dxc,
             };
         }
-        let reason = if vendor == "none" {
-            "no compatible DRM/Vulkan GPU device detected".to_owned()
-        } else {
-            format!(
-                "GPU ({vendor}: {device_name}) found, but D3D12.X/vkd3d/Wine stack is not built ({driver_info})"
-            )
-        };
+        let reason = "no Wine runner; install Wine or set BENCH_GPU_RUNNER".to_owned();
         return GpuCapability {
             available: false,
             backend: "unavailable".to_owned(),
@@ -168,25 +165,6 @@ fn detect_linux_drm_gpu() -> (String, String) {
         return (vendor.to_owned(), format!("{name} ({device})"));
     }
     ("none".to_owned(), "none".to_owned())
-}
-
-#[cfg(target_os = "linux")]
-fn find_wine_runner() -> Option<String> {
-    if let Ok(p) = std::env::var("PROTON")
-        && !p.is_empty()
-    {
-        return Some(p);
-    }
-    for bin in ["wine64", "wine"] {
-        if Command::new("which")
-            .arg(bin)
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            return Some(bin.to_owned());
-        }
-    }
-    None
 }
 
 pub fn find_dxc(repo_root: &Path) -> Option<std::path::PathBuf> {
@@ -312,10 +290,28 @@ fn detect_git(repo_root: &Path) -> (String, String, bool) {
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
     };
-    let commit = run(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let commit = git_revision(repo_root);
     let branch = run(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "unknown".into());
     let dirty = run(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty());
     (commit, branch, dirty)
+}
+
+pub fn git_revision(repo_root: &Path) -> String {
+    if let Ok(commit) = std::env::var("BENCH_GIT_COMMIT")
+        && commit.len() == 40
+    {
+        return commit;
+    }
+    Command::new("git")
+        .args(["rev-parse", "--verify", "HEAD"])
+        .current_dir(repo_root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map_or_else(
+            || "unknown".to_owned(),
+            |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
+        )
 }
 
 pub fn timestamp_utc_now() -> String {

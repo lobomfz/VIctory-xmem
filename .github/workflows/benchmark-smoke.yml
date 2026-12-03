@@ -6,6 +6,16 @@ on:
       - main
       - tools/benchmark-suite
   pull_request:
+  workflow_dispatch:
+    inputs:
+      gpu_mode:
+        description: D3D12 backend for the self-hosted GPU runner
+        type: choice
+        options:
+          - none
+          - hardware
+          - software
+        default: none
 
 jobs:
   cpu-smoke:
@@ -17,7 +27,7 @@ jobs:
       - name: Check documented switches
         run: cargo test -p xtask -- switches
       - name: Run benchmark suite unit and smoke tests
-        run: cargo test -p victory-benchmark-suite --test smoke
+        run: cargo test -p victory-benchmark-suite --lib --test correctness --test smoke
       - name: Verify controlled benchmark sensitivity
         run: cargo test -p victory-benchmark-suite --release --test sensitivity
       - name: Run quick CPU-only benchmark suite
@@ -31,13 +41,22 @@ jobs:
   gpu-bench:
     name: Self-Hosted GPU Benchmarks
     runs-on: [self-hosted, linux, gpu]
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'gpu-bench')
+    if: github.event_name == 'workflow_dispatch' && inputs.gpu_mode != 'none'
+    env:
+      BENCH_GPU_MODE: ${{ inputs.gpu_mode }}
+      BENCH_LAVAPIPE_ICD: ${{ vars.BENCH_LAVAPIPE_ICD }}
+      BENCH_WINE_PREFIX: ${{ vars.BENCH_WINE_PREFIX }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run quick GPU-enabled benchmark suite
-        run: ./tools/benchmark-suite/run --quick --out local/benchmarks/ci-gpu
+      - name: Build revision-bound D3D12 test binary
+        run: ./tools/benchmark-suite/build-gpu.sh
+      - name: Run the timestamped GPU workload
+        run: |
+          export BENCH_GPU_RUNNER="$GITHUB_WORKSPACE/tools/benchmark-suite/wine-runner.sh"
+          ./tools/benchmark-suite/run --quick --suite memory --require-gpu --out local/benchmarks/ci-gpu
       - name: Upload GPU benchmark artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: benchmark-gpu-artifacts

@@ -2,6 +2,7 @@ use std::path::Path;
 
 use crate::env::GpuCapability;
 use crate::fixtures::TextureJob;
+use crate::gpu_bridge::RtbenchRun;
 use crate::protocol::AdapterInfo;
 
 #[derive(Debug, Clone)]
@@ -70,7 +71,12 @@ pub trait BenchmarkAdapter: Send + Sync {
         anyhow::bail!("adapter does not expose raw DXIL bytes for inspection")
     }
 
-    fn structurise_program(&self, isa_bytes: &[u8], wave64: bool, vgprs: u16) -> anyhow::Result<u64>;
+    fn structurise_program(
+        &self,
+        isa_bytes: &[u8],
+        wave64: bool,
+        vgprs: u16,
+    ) -> anyhow::Result<u64>;
 
     fn track_shader_descriptors(&self, container: &[u8]) -> anyhow::Result<u64>;
 
@@ -127,5 +133,5 @@ pub trait BenchmarkAdapter: Send + Sync {
         &self,
         repo_root: &Path,
         gpu: &GpuCapability,
-    ) -> AdapterOutcome<anyhow::Result<(f64, String)>>;
+    ) -> AdapterOutcome<anyhow::Result<RtbenchRun>>;
 }

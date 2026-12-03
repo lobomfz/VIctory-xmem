@@ -232,7 +232,7 @@ impl BenchmarkAdapter for BadBvhAdapter {
         &self,
         _: &std::path::Path,
         _: &GpuCapability,
-    ) -> AdapterOutcome<anyhow::Result<(f64, String)>> {
+    ) -> AdapterOutcome<anyhow::Result<victory_benchmark_suite::gpu_bridge::RtbenchRun>> {
         AdapterOutcome::Unsupported("no".into())
     }
 }

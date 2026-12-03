@@ -90,9 +90,12 @@
 3. **Run CPU-only PR matrix (`#305`, `#302` Standard profile; `#303`, `#313`, `#310`, `#248`, `#304`, `#308` `--quick --cpu-only --offline` if offline) and record all 8 required fields (Baseline, Candidate, Activation, Coverage, Performance, Correctness, Confidence, Limitations) in `PROGRESS.md` and PR #322.**
 4. **Update PR #322 (`gh pr edit 322 --repo lobomfz/VIctory-xmem --body-file ...`) — do NOT create a duplicate PR.**
 
-### Deferred Items (Post-Milestone 5 / Requires Windows/Linux GPU Stack)
-- Extracting pure-Rust policy algorithms out of Windows-gated `crates/victory-gpu/` (`PR #303` residency ranking, `Fork #3` adaptive budget controller, `PR #313` texture queue scheduling, `PR #310` bake candidate prep, `PR #248` GPU-written skip heuristics, `PR #304` `SpanIndex`, `PR #308` closed-list refresh summary, `PR #220` by-address refresh prefix, `PR #221` migration cadence) with differential verification against `./build.sh` Windows target.
-- `tools/benchmark-suite/src/gpu_bridge.rs` & `env.rs`: Linux/Bazzite Wine + vkd3d-proton + RADV execution, integrating `host::rtbench` under Wine, per-revision Windows binary + Mesa/vkd3d build checks, Lavapipe/WARP software rendering detection (explicitly separated from physical GPU performance), GPU timestamp queries, and standalone GPU workloads (`shaders/gpu_execute` running real guest shaders + output validation, `residency/um_page_migration`, `mapping/radv_um_alias`, `textures/gpu_upload`, `sync/gpu_barrier_and_fence`).
+### Linux, Bazzite and software GPU integration
+
+- The Windows `host::rtbench` test now emits eight D3D12 dispatch timestamp series, verifies eight output lanes per dispatch against a CPU reference, identifies the active DXGI device, and embeds its source revision. `build-gpu.sh` builds it before measurement. The suite validates the result stream and records the backend, adapter, shape, and digest; launches are bounded and `--require-gpu` fails if no timestamped workload completed.
+- The Linux wrapper supports Wine/Proton with the configured ICD and a caller-selected prefix. Lavapipe and native WARP use a separate smaller shape and are excluded from hardware comparisons. The hardware node probe remains a correctness check, with startup wall time stored as diagnostics.
+- Automated macOS ARM64 validation exercised the parser, incomplete/stale/mismatched report rejection, CPU smoke, and correctness cases. Windows cross-check was blocked by the missing MSVC headers and assembler. Actual Windows/WARP and Linux/Bazzite hardware/Lavapipe probe execution was **NOT RUN**.
+- Remaining coverage work includes measuring live RADV migration and aliasing, general translated-shader execution, texture upload, GPU barriers, and policies confined to historical PR branches such as residency ranking, queue scheduling, by-address indexing, and closed-list summaries. The suite returns explicit unsupported or missing coverage for these paths.
 
 ---
 

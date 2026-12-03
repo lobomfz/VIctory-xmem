@@ -274,7 +274,8 @@ mod win_runtime {
 
         let query_api_addr = find_hle_export("xgameruntime.dll", "QueryApiImpl")
             .ok_or_else(|| anyhow::anyhow!("missing xgameruntime.dll!QueryApiImpl"))?;
-        type QueryApiFn = extern "system" fn(*const Guid, *const Guid, *mut *const c_void) -> HRESULT;
+        type QueryApiFn =
+            extern "system" fn(*const Guid, *const Guid, *mut *const c_void) -> HRESULT;
         // SAFETY: HLE export address for QueryApiImpl.
         let query_api: QueryApiFn = unsafe { std::mem::transmute(query_api_addr) };
         const TASK_QUEUE_PROVIDER: Guid = Guid {
@@ -680,7 +681,7 @@ impl BenchmarkAdapter for XmemAdapter {
         &self,
         repo_root: &Path,
         gpu: &GpuCapability,
-    ) -> AdapterOutcome<Result<(f64, String)>> {
+    ) -> AdapterOutcome<Result<gpu_bridge::RtbenchRun>> {
         gpu_bridge::run_rtbench(repo_root, gpu)
     }
 }

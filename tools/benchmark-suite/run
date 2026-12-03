@@ -15,6 +15,12 @@ if [ ! -x "$BIN" ] && [ -x "$BIN.exe" ]; then
     BIN="$BIN.exe"
 fi
 
+for arg in "$@"; do
+    if [ "$arg" = "--offline" ]; then
+        export CARGO_NET_OFFLINE=true
+    fi
+done
+
 if [ "${BENCH_NO_BUILD:-0}" != "1" ]; then
     if [ "${BENCH_CARGO_QUIET:-0}" = "1" ]; then
         cargo build --quiet --release -p victory-benchmark-suite --manifest-path "$MANIFEST"

@@ -4,15 +4,17 @@ use std::time::Instant;
 use crate::adapter::AdapterOutcome;
 use crate::env::current_rss_bytes;
 use crate::fixtures::Rng;
+use crate::gpu_bridge::RTBENCH_CASES;
 use crate::protocol::{BenchmarkResult, SuiteId};
 use crate::suites::{RunCtx, make_error_result, make_micro_result, make_unsupported_result};
 
 pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
-    vec![
+    let mut results = vec![
         bench_bandwidth_and_pointer_chase(ctx),
         bench_pipeline_cache(ctx),
-        bench_gpu_guest_access(ctx),
-    ]
+    ];
+    results.extend(bench_gpu_guest_access(ctx));
+    results
 }
 
 fn bench_bandwidth_and_pointer_chase(ctx: &RunCtx<'_>) -> BenchmarkResult {
@@ -193,51 +195,81 @@ fn bench_pipeline_cache(ctx: &RunCtx<'_>) -> BenchmarkResult {
     )
 }
 
-fn bench_gpu_guest_access(ctx: &RunCtx<'_>) -> BenchmarkResult {
+fn bench_gpu_guest_access(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
+    let unavailable = |reason: &str| {
+        RTBENCH_CASES
+            .iter()
+            .map(|name| {
+                make_unsupported_result(
+                    SuiteId::Memory,
+                    &format!("memory/{name}"),
+                    ctx.seed,
+                    true,
+                    reason,
+                )
+            })
+            .collect()
+    };
     if !ctx.gpu.available {
-        return make_unsupported_result(
-            SuiteId::Memory,
-            "memory/gpu_guest_access_rtbench",
-            ctx.seed,
-            true,
-            &ctx.gpu.reason,
-        );
+        return unavailable(&ctx.gpu.reason);
     }
     match ctx.adapter.run_gpu_rtbench(ctx.repo_root, ctx.gpu) {
-        AdapterOutcome::Unsupported(reason) => make_unsupported_result(
-            SuiteId::Memory,
-            "memory/gpu_guest_access_rtbench",
-            ctx.seed,
-            true,
-            reason,
-        ),
-        AdapterOutcome::Ok(Ok((ms, info))) => make_micro_result(
-            SuiteId::Memory,
-            "memory/gpu_guest_access_rtbench",
-            ctx.seed,
-            true,
-            0.0,
-            0.0,
-            0,
-            vec![ms],
-            8,
-            None,
-            true,
-            "rtbench-ok".to_owned(),
-            Some(info),
-            None,
-            None,
-            None,
-            None,
-            current_rss_bytes(),
-            None,
-        ),
-        AdapterOutcome::Ok(Err(e)) => make_error_result(
-            SuiteId::Memory,
-            "memory/gpu_guest_access_rtbench",
-            ctx.seed,
-            true,
-            format!("{e:#}"),
-        ),
+        AdapterOutcome::Unsupported(reason) => unavailable(&reason),
+        AdapterOutcome::Ok(Ok(run)) => RTBENCH_CASES
+            .into_iter()
+            .zip(run.samples_ms)
+            .map(|(name, samples)| {
+                let gpu_avg = crate::stats::mean(&samples);
+                let mut result = make_micro_result(
+                    SuiteId::Memory,
+                    &format!("memory/{name}"),
+                    ctx.seed,
+                    true,
+                    0.0,
+                    0.0,
+                    1,
+                    samples,
+                    u64::from(run.threads) * u64::from(run.steps),
+                    None,
+                    true,
+                    run.digest.clone(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                if let Some(metrics) = &mut result.micro_metrics {
+                    metrics.gpu_time_ms = Some(gpu_avg);
+                    metrics.cpu_time_ms = 0.0;
+                }
+                result.extra.extend([
+                    ("gpu_mode".into(), run.mode.clone()),
+                    ("gpu_adapter".into(), run.adapter.clone()),
+                    ("gpu_device_id".into(), run.device_id.clone()),
+                    (
+                        "gpu_workload".into(),
+                        format!("{}x{}x{}", run.nodes, run.threads, run.steps),
+                    ),
+                    ("time_source".into(), "d3d12_queue_timestamps".into()),
+                    ("validated_lanes".into(), "8".into()),
+                ]);
+                result
+            })
+            .collect(),
+        AdapterOutcome::Ok(Err(e)) => RTBENCH_CASES
+            .iter()
+            .map(|name| {
+                make_error_result(
+                    SuiteId::Memory,
+                    &format!("memory/{name}"),
+                    ctx.seed,
+                    true,
+                    format!("{e:#}"),
+                )
+            })
+            .collect(),
     }
 }

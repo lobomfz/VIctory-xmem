@@ -443,13 +443,16 @@ fn exec_round(
 ) -> Result<RunReport> {
     let mut cmd = Command::new(bin);
     isolate_switches(&mut cmd);
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    for key in ["BENCH_GIT_COMMIT", "BENCH_GIT_BRANCH", "BENCH_GIT_DIRTY"] {
+        cmd.env_remove(key);
+    }
     if let Some((sha, branch)) = git_meta {
         cmd.env("BENCH_GIT_COMMIT", sha)
             .env("BENCH_GIT_BRANCH", branch)
             .env("BENCH_GIT_DIRTY", "0");
-    }
-    for (k, v) in extra_env {
-        cmd.env(k, v);
     }
     cmd.arg("--repo-root")
         .arg(repo_dir)
@@ -531,6 +534,7 @@ pub fn merge_rounds(rounds: Vec<RunReport>) -> Result<RunReport> {
                 || bench.seed != other.seed
                 || bench.is_gpu != other.is_gpu
                 || bench.warmup_iters != other.warmup_iters
+                || !same_gpu_workload(bench, &other)
                 || (bench.status == BenchStatus::Passed
                     && other.status == BenchStatus::Passed
                     && (iterations != other.measured_iters || other.samples_ms.len() != iterations))
@@ -873,7 +877,8 @@ pub fn compare_reports(
             && (b.measured_iters != c.measured_iters
                 || b.warmup_iters != c.warmup_iters
                 || b.seed != c.seed
-                || b.is_gpu != c.is_gpu)
+                || b.is_gpu != c.is_gpu
+                || !same_gpu_workload(b, c))
         {
             incompatibility_reason
                 .get_or_insert_with(|| format!("workload configuration mismatch for {name}"));
@@ -1070,4 +1075,10 @@ fn isolate_switches(cmd: &mut Command) {
             cmd.env_remove(name);
         }
     }
+}
+
+fn same_gpu_workload(a: &BenchmarkResult, b: &BenchmarkResult) -> bool {
+    ["gpu_mode", "gpu_device_id", "gpu_adapter", "gpu_workload"]
+        .iter()
+        .all(|key| a.extra.get(*key) == b.extra.get(*key))
 }

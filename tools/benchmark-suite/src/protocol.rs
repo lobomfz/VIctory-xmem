@@ -8,7 +8,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// differs across baseline and candidate is rejected as incompatible.
 pub const WORKLOAD_VERSIONS: &[(&str, u32)] = &[
     ("shaders", 1),
-    ("memory", 1),
+    ("memory", 2),
     ("residency", 2),
     ("textures", 2),
     ("raytracing", 1),
