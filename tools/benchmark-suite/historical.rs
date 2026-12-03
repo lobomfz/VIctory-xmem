@@ -244,6 +244,9 @@ pub fn texture_queue(out: &Path) -> bool {
     };
     let has_policy = stream_policy.is_file();
     let generated = if has_policy {
+        let Ok(policy_path) = stream_policy.canonicalize() else {
+            return false;
+        };
         let Some(next) = indented_item(
             &source,
             "    fn stream_next(&mut self, frame: u64, remaining: usize) -> (Option<(u32, u64, u64)>, usize) {",
@@ -253,7 +256,7 @@ pub fn texture_queue(out: &Path) -> bool {
         };
         let adapted_next = next.replace("crate::descriptor::stream_policy", "stream_policy");
         format!(
-            "#[path = \"../../../../crates/victory-gpu/src/descriptor/stream_policy.rs\"]\n\
+            "#[path = {policy_path:?}]\n\
              #[allow(dead_code)]\n\
              pub(super) mod stream_policy;\n\
              type Cursor = stream_policy::DueCursor;\n\
@@ -297,9 +300,19 @@ pub fn texture_queue(out: &Path) -> bool {
     } else {
         return false;
     };
+    let ready_index = if source.contains("stream_ready:") && has_policy {
+        "type ReadyIndex = stream_policy::ReadyIndex;
+         fn update_ready(ready: &mut ReadyIndex, slot: u32, due: u64, written: u64, add: bool) {
+             ready.update(slot, due, written, add);
+         }"
+    } else {
+        "type ReadyIndex = ();
+         fn update_ready(_: &mut ReadyIndex, _: u32, _: u64, _: u64, _: bool) {}"
+    };
     let wrapper = include_str!("historical_queue_fixture.rs");
+    let indexed_scan = scan.contains(".by_due.range(");
     let output = format!(
-        "type Due = [Vec<(u64, u32, u64)>; 2];\n#[allow(dead_code)]\n{waiting}\nimpl TextureQueue {{ {scan}\n{order} }}\n{generated}\n{wrapper}"
+        "type Due = [Vec<(u64, u32, u64)>; 2];\nconst INDEXED_SCAN: bool = {indexed_scan};\n#[allow(dead_code)]\n{waiting}\nimpl TextureQueue {{ {scan}\n{order} }}\n{generated}\n{ready_index}\n{wrapper}"
     );
     fs::write(out.join("historical_queue.rs"), output).expect("write historical texture queue");
     true

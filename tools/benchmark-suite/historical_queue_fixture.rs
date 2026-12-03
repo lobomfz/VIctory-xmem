@@ -7,6 +7,7 @@ pub(super) struct TextureQueue {
     held: BTreeMap<u32, u64>,
     #[allow(dead_code)] // Older revisions have no cursor.
     stream_cursor: Cursor,
+    stream_ready: ReadyIndex,
     #[allow(dead_code)]
     by_due: BTreeSet<(u64, u32)>,
     #[allow(dead_code)]
@@ -19,6 +20,7 @@ impl TextureQueue {
     pub(super) fn set(&mut self, slot: u32, due: u64, written: u64, write: u64, state: u32) {
         if let Some(old) = self.slots.get(&slot) {
             self.by_due.remove(&(old.due, slot));
+            update_ready(&mut self.stream_ready, slot, old.due, old.written, false);
         }
         let looks = (state % 3) as u8;
         self.slots.insert(
@@ -36,6 +38,7 @@ impl TextureQueue {
             },
         );
         self.by_due.insert((due, slot));
+        update_ready(&mut self.stream_ready, slot, due, written, true);
         self.kinds[0] = self.slots.len() as u64;
         if state.is_multiple_of(17) {
             self.active.insert(slot);
@@ -52,6 +55,7 @@ impl TextureQueue {
         self.by_due.clear();
         self.kinds = [0; 4];
         self.stream_cursor = Default::default();
+        self.stream_ready = Default::default();
     }
 
     pub(super) fn indexed_cursor(&self) -> bool {
@@ -77,12 +81,17 @@ impl TextureQueue {
         already_spent: u64,
     ) -> (Selections, usize, Option<u64>) {
         if !budgeted {
-            let (due, _) = self.scan(frame, true);
-            let mut selected = Self::in_order(due, self.slots.len(), frame);
+            let (due, census) = self.scan(frame, true);
+            let mut selected = Self::in_order(due, 4096, frame);
             selected
                 .retain(|(slot, _)| !self.active.contains(slot) && !self.held.contains_key(slot));
             selected.truncate(max);
-            return (selected, self.slots.len(), None);
+            let visited = if INDEXED_SCAN {
+                census[1] as usize
+            } else {
+                self.slots.len()
+            };
+            return (selected, visited, None);
         }
         let (due_pending, _, _) = self.sample_due_backlog(frame);
         let limit = texture_stream_micros(interval, due_pending, room);
@@ -101,8 +110,12 @@ impl TextureQueue {
             }
             visited += used;
             if let Some((slot, write, _)) = item {
+                self.active.insert(slot);
                 selected.push((slot, write));
             }
+        }
+        for &(slot, _) in &selected {
+            self.active.remove(&slot);
         }
         (selected, visited, Some(limit))
     }

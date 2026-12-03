@@ -163,6 +163,7 @@ pub fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
         current_rss_bytes(),
         None,
     );
+    result.workload_version = 2;
     result.extra.extend([
         ("resources".into(), count.to_string()),
         ("passes_per_sample".into(), PASSES_PER_SAMPLE.to_string()),
