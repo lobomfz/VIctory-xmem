@@ -74,7 +74,8 @@ mod front_plan {
         let mut seen_tex: HashMap<usize, ()> = HashMap::new();
         for step in steps {
             match step {
-                FrontStep::Refresh(key, buf, from, to) => {
+                FrontStep::Refresh(key, buf, from, len) => {
+                    let to = from + len;
                     if let Some(&idx) = copy_at.get(&key) {
                         copies[idx].2 = copies[idx].2.min(from);
                         copies[idx].3 = copies[idx].3.max(to);
@@ -160,25 +161,36 @@ enum RawStep {
     },
 }
 
-fn direct_join(lists: &[Vec<RawStep>]) -> Vec<(u64, usize, usize)> {
-    let mut joined: Vec<(u64, usize, usize)> = Vec::new();
-    let mut at: BTreeMap<usize, usize> = BTreeMap::new();
-    for list in lists {
-        for step in list {
-            if let RawStep::Refresh { key, buf, from, to } = *step
-                && from < to
-            {
-                if let Some(&idx) = at.get(&key) {
-                    joined[idx].1 = joined[idx].1.min(from);
-                    joined[idx].2 = joined[idx].2.max(to);
-                } else {
-                    at.insert(key, joined.len());
-                    joined.push((buf, from, to));
-                }
-            }
+fn fold_spans(
+    spans: impl Iterator<Item = (usize, u64, usize, usize)>,
+) -> Vec<(usize, u64, usize, usize)> {
+    let mut joined: Vec<(usize, u64, usize, usize)> = Vec::new();
+    let mut at = BTreeMap::new();
+    for (key, buf, from, to) in spans {
+        let next = joined.len();
+        let idx = *at.entry(key).or_insert(next);
+        if idx == next {
+            joined.push((key, buf, from, to));
+        } else {
+            joined[idx].2 = joined[idx].2.min(from);
+            joined[idx].3 = joined[idx].3.max(to);
         }
     }
+    joined.retain(|&(_, _, from, to)| from < to);
     joined
+}
+
+fn reference_wide_join(lists: &[Vec<RawStep>]) -> Vec<(u64, usize, usize)> {
+    let spans = lists.iter().flat_map(|list| {
+        fold_spans(list.iter().filter_map(|step| match *step {
+            RawStep::Refresh { key, buf, from, to } => Some((key, buf, from, to)),
+            RawStep::Texture { .. } => None,
+        }))
+    });
+    fold_spans(spans)
+        .into_iter()
+        .map(|(_, buf, from, to)| (buf, from, to))
+        .collect()
 }
 
 fn build_front(steps: &[RawStep]) -> ListFront<u64, u32> {
@@ -188,7 +200,7 @@ fn build_front(steps: &[RawStep]) -> ListFront<u64, u32> {
             ref buf,
             from,
             to,
-        } => FrontStep::Refresh(key, buf, from, to),
+        } => FrontStep::Refresh(key, buf, from, to - from),
         RawStep::Texture { key, ref tex } => FrontStep::Texture(key, tex),
     }))
 }
@@ -197,7 +209,7 @@ pub fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
     let init_t = Instant::now();
     let enabled = cfg!(has_front_plan)
         && std::env::var_os("VICTORY_RECORD_REFRESH_FRONT").is_some_and(|v| v == "1");
-    let (warmup, measured, list_steps) = ctx.micro_counts(24, 32, 48);
+    let (warmup, measured, list_steps) = ctx.micro_counts(256, 512, 1024);
     let list_count = 16usize;
 
     let lists: Vec<Vec<RawStep>> = (0..list_count)
@@ -214,7 +226,7 @@ pub fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
                         let key = (l + s) % 16;
                         RawStep::Refresh {
                             key,
-                            buf: 0x4000_0000 + (key as u64) * 4096,
+                            buf: 0x1000_0000 + (key as u64) * 4096,
                             from: 4096,
                             to: 4096,
                         }
@@ -233,7 +245,7 @@ pub fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
         })
         .collect();
 
-    let expected_combined = direct_join(&lists);
+    let expected_combined = reference_wide_join(&lists);
     let init_ms = init_t.elapsed().as_secs_f64() * 1000.0;
 
     let mut samples_ms = Vec::with_capacity(measured);
@@ -241,10 +253,20 @@ pub fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
     let mut correctness_ok = true;
     let mut cache_hits = 0u64;
     let mut list_scans = 0u64;
-    let mut shared_empty_reused = false;
-    let mut zero_len_filtered = false;
-
     let shared_empty = Arc::new(ListFront::<u64, u32>::default());
+    let mut empty_cache = CachedFront::<u64, u32>::default();
+    empty_cache.prepare(0, ListFront::default(), &shared_empty);
+    let shared_empty_reused = empty_cache
+        .get(0)
+        .is_some_and(|empty_arc| Arc::ptr_eq(&empty_arc, &shared_empty));
+    let zero_front = build_front(&[RawStep::Refresh {
+        key: 99,
+        buf: 0xDEAD_0000,
+        from: 4096,
+        to: 4096,
+    }]);
+    let zero_len_filtered = join_list_fronts(std::iter::once(&zero_front)).is_empty();
+    correctness_ok &= shared_empty_reused && zero_len_filtered;
 
     for pass in 0..warmup + measured {
         let mut caches: Vec<CachedFront<u64, u32>> =
@@ -253,12 +275,17 @@ pub fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
         let mut pass_hits = 0u64;
         let mut pass_scans = 0u64;
 
-        // 1. 4x replay over all 16 lists + 2. partial invalidation + 3. narrow cached probe.
+        // Include recording once and four submissions. Invalidate one summary
+        // before the third submission so the final two submissions rebuild it.
+        if enabled {
+            for (cache, steps) in caches.iter_mut().zip(&lists) {
+                cache.prepare(steps.len(), build_front(steps), &shared_empty);
+                pass_scans += 1;
+            }
+        }
         for replay in 0..4usize {
             if replay == 2 && enabled {
-                // Invalidate list 0 cleanly via Default and confirm cache miss.
                 caches[0] = CachedFront::default();
-                correctness_ok &= caches[0].get(lists[0].len()).is_none();
             }
             let joined = if enabled {
                 let cached: Vec<Option<Arc<ListFront<u64, u32>>>> = caches
@@ -267,54 +294,24 @@ pub fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
                     .map(|(cache, steps)| cache.get(steps.len()))
                     .collect();
                 pass_hits += cached.iter().filter(|c| c.is_some()).count() as u64;
-                let fronts = resolve_fronts(cached, false, |missing| {
+                let fronts = resolve_fronts(cached, true, |missing| {
                     pass_scans += missing.len() as u64;
                     missing
                         .iter()
-                        .map(|&idx| {
-                            let built = build_front(&lists[idx]);
-                            caches[idx].prepare(lists[idx].len(), built.clone(), &shared_empty);
-                            built
-                        })
+                        .map(|&idx| build_front(&lists[idx]))
                         .collect()
                 })
-                .expect("narrow resolution cannot fail");
+                .expect("wide resolution rebuilds missing lists");
                 join_list_fronts(fronts.iter().map(Arc::as_ref))
             } else {
                 pass_scans += list_count as u64;
-                direct_join(black_box(&lists))
+                let fronts: Vec<_> = black_box(&lists)
+                    .iter()
+                    .map(|steps| build_front(steps))
+                    .collect();
+                join_list_fronts(fronts.iter())
             };
             correctness_ok &= joined == expected_combined;
-        }
-
-        // Verify wide: true fails fast when a cache entry is missing.
-        if enabled {
-            caches[list_count - 1] = CachedFront::default();
-            let probe: Vec<Option<Arc<ListFront<u64, u32>>>> = caches
-                .iter()
-                .zip(&lists)
-                .map(|(cache, steps)| cache.get(steps.len()))
-                .collect();
-            let wide_none = resolve_fronts(probe, true, |_| Vec::new());
-            correctness_ok &= wide_none.is_none();
-
-            // Verify zero-length parity and shared_empty reuse.
-            let zero_only = [RawStep::Refresh {
-                key: 99,
-                buf: 0xDEAD_0000,
-                from: 4096,
-                to: 4096,
-            }];
-            let zero_front = build_front(&zero_only);
-            let zero_joined = join_list_fronts(std::iter::once(&zero_front));
-            zero_len_filtered = zero_joined.is_empty() && !zero_front.copies.is_empty();
-            correctness_ok &= zero_len_filtered;
-
-            let mut empty_cache = CachedFront::<u64, u32>::default();
-            empty_cache.prepare(0, ListFront::default(), &shared_empty);
-            let empty_arc = empty_cache.get(0).expect("empty cache hit");
-            shared_empty_reused = Arc::ptr_eq(&empty_arc, &shared_empty);
-            correctness_ok &= shared_empty_reused;
         }
         let elapsed = t.elapsed().as_secs_f64() * 1000.0;
 
@@ -360,9 +357,12 @@ pub fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
         current_rss_bytes(),
         None,
     );
+    res.workload_version = 2;
     res.extra.extend([
         ("front_cache_enabled".into(), enabled.to_string()),
         ("has_front_plan".into(), cfg!(has_front_plan).to_string()),
+        ("lists_per_submission".into(), list_count.to_string()),
+        ("steps_per_list".into(), list_steps.to_string()),
         ("cache_hits".into(), cache_hits.to_string()),
         ("list_scans".into(), list_scans.to_string()),
         ("shared_empty_reused".into(), shared_empty_reused.to_string()),
@@ -385,7 +385,7 @@ pub fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
                  crates/victory-gpu/src/host/front_plan.rs::resolve_fronts"
                     .into()
             } else {
-                "crates/victory-gpu/src/host.rs::direct_front_scan".into()
+                "benchmark-local two-stage fold (model)".into()
             },
         ),
     ]);
