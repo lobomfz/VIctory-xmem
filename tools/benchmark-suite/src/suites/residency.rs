@@ -1,11 +1,17 @@
 use crate::protocol::{BenchmarkResult, SuiteId};
 use crate::suites::{RunCtx, make_unsupported_result};
 
-#[cfg(has_residency_policy)]
+#[cfg(all(has_residency_policy, not(historical_residency_policy)))]
 #[path = "../../../../crates/victory-gpu/src/um/residency_policy.rs"]
 mod production;
 
+#[cfg(historical_residency_policy)]
+mod production {
+    include!(concat!(env!("OUT_DIR"), "/historical_residency.rs"));
+}
+
 const PLAN: &str = "residency/migration_planning";
+const ALL_FIT: &str = "residency/migration_planning_all_fit";
 
 /// Residency migration and eviction live in `victory-gpu/src/um/residency.rs`
 /// (`#[cfg(windows)]` + patched RADV unified memory). Rather than substituting
@@ -14,16 +20,17 @@ const PLAN: &str = "residency/migration_planning";
 pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
     vec![
         super::texture_policy::bench_prefetch_limit(ctx),
-        bench_plan(ctx),
+        bench_plan(ctx, PLAN, false),
+        bench_plan(ctx, ALL_FIT, true),
         bench_um_page_migration(ctx),
     ]
 }
 
 #[cfg(not(has_residency_policy))]
-fn bench_plan(ctx: &RunCtx<'_>) -> BenchmarkResult {
+fn bench_plan(ctx: &RunCtx<'_>, name: &str, _: bool) -> BenchmarkResult {
     make_unsupported_result(
         SuiteId::Residency,
-        PLAN,
+        name,
         ctx.seed,
         false,
         "revision has no portable production residency planner",
@@ -31,7 +38,7 @@ fn bench_plan(ctx: &RunCtx<'_>) -> BenchmarkResult {
 }
 
 #[cfg(has_residency_policy)]
-fn bench_plan(ctx: &RunCtx<'_>) -> BenchmarkResult {
+fn bench_plan(ctx: &RunCtx<'_>, name: &str, all_fit: bool) -> BenchmarkResult {
     use std::{hint::black_box, time::Instant};
 
     use crate::{env::current_rss_bytes, suites::make_micro_result};
@@ -53,7 +60,7 @@ fn bench_plan(ctx: &RunCtx<'_>) -> BenchmarkResult {
         })
         .collect();
     let expected: Vec<_> = (0..count)
-        .filter(|page| (page / 16) % 4 == 3)
+        .filter(|page| all_fit || (page / 16) % 4 == 3)
         .map(|page| (page / 2048, page % 2048))
         .collect();
     let max = expected.len();
@@ -78,7 +85,7 @@ fn bench_plan(ctx: &RunCtx<'_>) -> BenchmarkResult {
     }
     let mut result = make_micro_result(
         SuiteId::Residency,
-        PLAN,
+        name,
         ctx.seed,
         false,
         init_ms,
@@ -103,6 +110,15 @@ fn bench_plan(ctx: &RunCtx<'_>) -> BenchmarkResult {
     result
         .extra
         .insert("selected_pages".into(), max.to_string());
+    let source = if cfg!(historical_residency_policy) {
+        "crates/victory-gpu/src/um/residency.rs"
+    } else {
+        "crates/victory-gpu/src/um/residency_policy.rs"
+    };
+    result.extra.insert(
+        "production_functions".into(),
+        format!("{source}::runs,{source}::next_budget"),
+    );
     result
 }
 

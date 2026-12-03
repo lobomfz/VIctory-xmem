@@ -1,9 +1,11 @@
 use std::path::Path;
 use std::process::Command;
 
+mod historical;
+
 fn main() {
     let mut hash = 0xcbf2_9ce4_8422_2325;
-    for path in ["Cargo.toml", "build.rs", "src"] {
+    for path in ["Cargo.toml", "build.rs", "historical.rs", "src"] {
         hash_tree(Path::new(path), &mut hash);
     }
     println!("cargo:rustc-env=BENCH_HARNESS_HASH=fnv1a64-{hash:016x}");
@@ -17,10 +19,17 @@ fn main() {
     }
 
     println!("cargo::rustc-check-cfg=cfg(has_residency_policy)");
+    println!("cargo::rustc-check-cfg=cfg(historical_residency_policy)");
     let residency_policy = Path::new("../../crates/victory-gpu/src/um/residency_policy.rs");
     println!("cargo:rerun-if-changed={}", residency_policy.display());
     if residency_policy.is_file() {
         println!("cargo::rustc-cfg=has_residency_policy");
+    } else {
+        let out = std::env::var_os("OUT_DIR").expect("Cargo build output directory");
+        if historical::residency_policy(Path::new(&out)) {
+            println!("cargo::rustc-cfg=has_residency_policy");
+            println!("cargo::rustc-cfg=historical_residency_policy");
+        }
     }
 
     let shader_lib = Path::new("../../crates/victory-shader/src/lib.rs");

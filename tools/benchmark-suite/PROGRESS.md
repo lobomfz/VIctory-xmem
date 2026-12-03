@@ -115,6 +115,11 @@ These are synthetic macOS ARM64 measurements. The two shader comparisons use Sta
 
 ## 4. Exact Commands to Resume & Test
 
+### Reliability pass
+
+- Historical residency snapshots now compile the revision's own `Move`, `RUN`, `runs`, and `next_budget` items. The extraction adjusts visibility and adds fixture-only traits to `Move`. It keeps both algorithm bodies byte-for-byte. The existing capped workload and a new all-candidates-fit workload validate the selected pages and bounded runs independently.
+- This covers the portable sort/coalescing portion of #221. Live candidate construction inside the residency tick remains a separate coverage gap. On macOS ARM64, Cargo check and the planner boundary test passed. The pinned #221 comparison is running into `local/benchmarks/reliability-pr-221`.
+
 Run all Cargo / suite commands from the isolated worktree:
 
 ```sh
