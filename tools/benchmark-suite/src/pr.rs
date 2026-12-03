@@ -681,7 +681,9 @@ pub fn analyze_coverage(
                         .get("production_functions")
                         .is_some_and(|names| names.split(',').any(|name| name == qualified))
                 };
-                if exercised(base) && exercised(cand) {
+                if exercised(cand)
+                    && (exercised(base) || matched_variant(file, function, base, cand))
+                {
                     if !exercised_by.contains(&cand.name) {
                         exercised_by.push(cand.name.clone());
                     }
@@ -726,7 +728,10 @@ pub fn analyze_coverage(
         CoverageStatus::DocumentationOnly
     } else if code_files_covered == 0 {
         CoverageStatus::Missing
-    } else if code_files_covered < code_files_total || partial_functions {
+    } else if code_files_covered < code_files_total
+        || partial_functions
+        || (code_files_verified > 0 && code_files_verified < code_files_total)
+    {
         CoverageStatus::Partial
     } else if code_files_verified == code_files_total {
         CoverageStatus::Verified
@@ -777,6 +782,61 @@ pub fn analyze_coverage(
         files,
         summary,
     }
+}
+
+fn matched_variant(
+    file: &str,
+    function: &str,
+    base: &crate::protocol::BenchmarkResult,
+    cand: &crate::protocol::BenchmarkResult,
+) -> bool {
+    const DRAW: &str = "crates/victory-gpu/src/draw.rs";
+    const DESCRIPTORS: &str = "crates/victory-gpu/src/descriptor/host.rs";
+    const RESIDENCY: &str = "crates/victory-gpu/src/um/residency.rs";
+    const TEXTURE: &str = "crates/victory-gpu/src/texture.rs";
+    let (active, prior, confirmed) = match (base.name.as_str(), file, function) {
+        ("descriptors/copy_span_index", DRAW, "replace" | "ordered" | "remember_buffer_range") => (
+            "indexed",
+            "crates/victory-gpu/src/draw.rs::ranges",
+            base.correctness_digest == cand.correctness_digest,
+        ),
+        ("residency/promotion_ranking", RESIDENCY, "promotion_weight") => (
+            "ranking_enabled",
+            "crates/victory-gpu/src/um/residency.rs::runs",
+            parse_u64_extra(&cand.extra, "affected_scores").is_some_and(|count| count > 0)
+                && base
+                    .extra
+                    .get("rejected_digest")
+                    .is_some_and(|value| Some(value) == cand.extra.get("rejected_digest")),
+        ),
+        (
+            "textures/gpu_written_staging_policy",
+            TEXTURE,
+            "needs_refresh" | "before_upload" | "all_parts_spared",
+        ) => (
+            "staging_precheck",
+            "crates/victory-gpu/src/texture.rs::submitted_of",
+            parse_u64_extra(&cand.extra, "refreshes_avoided").is_some_and(|count| count > 0),
+        ),
+        ("textures/stream_queue_policy", DESCRIPTORS, "stream_next")
+        | (
+            "textures/stream_queue_policy",
+            DRAW,
+            "texture_stream_micros" | "texture_stream_spent",
+        ) => (
+            "budgeted",
+            "crates/victory-gpu/src/descriptor/host.rs::scan",
+            parse_u64_extra(&cand.extra, "spent_budget_passes").is_some_and(|count| count > 0),
+        ),
+        _ => return false,
+    };
+    confirmed
+        && base.extra.get(active).is_some_and(|value| value == "false")
+        && cand.extra.get(active).is_some_and(|value| value == "true")
+        && base
+            .extra
+            .get("production_functions")
+            .is_some_and(|paths| paths.split(',').any(|path| path == prior))
 }
 
 fn is_non_runtime_file(path: &str) -> bool {

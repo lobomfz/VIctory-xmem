@@ -11,6 +11,8 @@ fn main() {
             "build.rs",
             "historical.rs",
             "historical_gpu_written_fixture.rs",
+            "historical_span_fixture.rs",
+            "historical_queue_fixture.rs",
             "src",
         ],
     );
@@ -36,6 +38,8 @@ fn main() {
             "src/adapters",
             "historical.rs",
             "historical_gpu_written_fixture.rs",
+            "historical_span_fixture.rs",
+            "historical_queue_fixture.rs",
         ],
     );
     fingerprint(
@@ -56,7 +60,15 @@ fn main() {
     if historical::gpu_written_policy(Path::new(&out)) {
         println!("cargo::rustc-cfg=has_gpu_written_policy");
     }
-    println!("cargo:rerun-if-changed={}", texture_policy.display());
+    println!("cargo::rustc-check-cfg=cfg(has_span_policy)");
+    if historical::span_policy(Path::new(&out)) {
+        println!("cargo::rustc-cfg=has_span_policy");
+    }
+    println!("cargo::rustc-check-cfg=cfg(has_texture_queue)");
+    if historical::texture_queue(Path::new(&out)) {
+        println!("cargo::rustc-cfg=has_texture_queue");
+    }
+    track_optional_source(texture_policy);
     if texture_policy.is_file() {
         println!("cargo::rustc-cfg=has_texture_policy");
     } else if historical::bake_policy(Path::new(&out)) {
@@ -70,7 +82,7 @@ fn main() {
         println!("cargo::rustc-cfg=has_promotion_ranking");
     }
     let residency_policy = Path::new("../../crates/victory-gpu/src/um/residency_policy.rs");
-    println!("cargo:rerun-if-changed={}", residency_policy.display());
+    track_optional_source(residency_policy);
     if residency_policy.is_file() {
         println!("cargo::rustc-cfg=has_residency_policy");
     } else {
@@ -98,6 +110,15 @@ fn main() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_owned());
     println!("cargo:rustc-env=BENCH_RUSTC_VERSION={rustc_version}");
+}
+
+fn track_optional_source(path: &Path) {
+    let watched = if path.exists() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    println!("cargo:rerun-if-changed={}", watched.display());
 }
 
 fn fingerprint(name: &str, paths: &[&str]) {

@@ -127,6 +127,149 @@ pub fn gpu_written_policy(out: &Path) -> bool {
     true
 }
 
+pub fn span_policy(out: &Path) -> bool {
+    let draw = Path::new("../../crates/victory-gpu/src/draw.rs");
+    let host = Path::new("../../crates/victory-gpu/src/host.rs");
+    for path in [draw, host] {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    let (Ok(draw), Ok(host)) = (fs::read_to_string(draw), fs::read_to_string(host)) else {
+        return false;
+    };
+    let Some(by_copy) = host
+        .split("\npub(crate) type ByCopy<T> =")
+        .nth(1)
+        .and_then(|tail| tail.split_once(';').map(|(alias, _)| alias))
+    else {
+        return false;
+    };
+    let Some(hasher) = item(&host, "impl std::hash::Hasher for AddressHash {") else {
+        return false;
+    };
+    if by_copy.trim()
+        != "std::collections::HashMap<usize, T, std::hash::BuildHasherDefault<AddressHash>>"
+        || !host.contains("\npub(crate) struct AddressHash(u64);")
+        || !draw.contains("\nstruct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);")
+    {
+        return false;
+    }
+    let Some(ranges) = item(&draw, "impl<T> HeapRanges<T> {") else {
+        return false;
+    };
+    let Some(fold) = ["    ", "        "].into_iter().find_map(|indent| {
+        indented_item(
+            &draw,
+            &format!("{indent}for (shadow, from, to) in ranges.ranges() {{"),
+            &format!("{indent}}}"),
+        )
+    }) else {
+        return false;
+    };
+    let generated = if let (Some(copy), Some(index), Some(remember), Some(publish)) = (
+        item(&draw, "struct CopySpan {"),
+        item(&draw, "impl SpanIndex {"),
+        item(&draw, "fn remember_buffer_range("),
+        indented_item(
+            &draw,
+            "        let valid = index.ordered().into_iter().all(|(slot, (key, from, to), members)| {",
+            "        });",
+        ),
+    ) {
+        let index = index.replace("crate::host::", "host::");
+        let remember = remember.replace("std::sync::Arc<crate::shadow::Shadow>", "Shadow");
+        format!(
+            "#[derive(Default)]\n{copy}\ntype CopyRange = (usize, u64, u64);\n#[derive(Default)]\nstruct SpanIndex(host::ByCopy<CopySpan>);\n{index}\n{remember}\n\
+             fn apply(ranges: &mut HeapRanges<Shadow>, index: &mut Option<SpanIndex>, slot: u32, range: Option<ShadowRange>) {{ remember_buffer_range(ranges, index, slot, range); }}\n\
+             fn start_index() -> Option<SpanIndex> {{ std::env::var_os(\"VICTORY_HEAP_SPAN_INDEX\").is_some_and(|v| v == \"1\").then(SpanIndex::default) }}\n\
+             fn publish_index(ranges: &HeapRanges<Shadow>, index: &mut SpanIndex) -> Option<Plan> {{
+                 let mut spans = host::ByCopy::default(); let mut views = 0u32;
+                 {publish}
+                 valid.then_some(Plan(spans, views))
+             }}\n"
+        )
+    } else if !draw.contains("struct SpanIndex(") {
+        "type SpanIndex = ();
+         fn start_index() -> Option<SpanIndex> { None }
+         fn apply(ranges: &mut HeapRanges<Shadow>, _: &mut Option<SpanIndex>, slot: u32, range: Option<ShadowRange>) { ranges.set(slot, range); }
+         fn publish_index(_: &HeapRanges<Shadow>, _: &mut SpanIndex) -> Option<Plan> { None }".to_owned()
+    } else {
+        return false;
+    };
+    let wrapper = include_str!("historical_span_fixture.rs");
+    let generated = format!(
+        "mod host {{ #[derive(Default)] pub(crate) struct AddressHash(u64); pub(crate) type ByCopy<T> = {by_copy}; {hasher} }}
+         #[derive(Default)] struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
+         #[allow(dead_code)] {ranges}
+         fn full_fold(ranges: &HeapRanges<Shadow>) -> Plan {{
+             let mut spans = host::ByCopy::default(); let mut views = 0u32;
+             {fold} Plan(spans, views)
+         }}
+         {generated}
+         {wrapper}
+        "
+    );
+    fs::write(out.join("historical_span.rs"), generated).expect("write descriptor span fixture");
+    true
+}
+
+pub fn texture_queue(out: &Path) -> bool {
+    let descriptors = Path::new("../../crates/victory-gpu/src/descriptor/host.rs");
+    let draw = Path::new("../../crates/victory-gpu/src/draw.rs");
+    for path in [descriptors, draw] {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    let (Ok(source), Ok(draw)) = (fs::read_to_string(descriptors), fs::read_to_string(draw)) else {
+        return false;
+    };
+    let (Some(waiting), Some(scan), Some(order)) = (
+        item(&source, "struct Waiting {"),
+        indented_item(
+            &source,
+            "    fn scan(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {",
+            "    }",
+        ),
+        indented_item(
+            &source,
+            "    fn in_order([mut again, mut fresh]: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {",
+            "    }",
+        ),
+    ) else {
+        return false;
+    };
+    let generated = if let (Some(next), Some(budget), Some(spent)) = (
+        indented_item(
+            &source,
+            "    fn stream_next(&mut self, frame: u64, remaining: usize) -> (Option<(u32, u64, u64)>, usize) {",
+            "    }",
+        ),
+        item(
+            &draw,
+            "fn texture_stream_micros(interval: u64, pending: usize, room: bool) -> u64 {",
+        ),
+        item(
+            &draw,
+            "fn texture_stream_spent(frame: u64, previous: (u64, u64), limit: u64) -> Option<u64> {",
+        ),
+    ) {
+        format!("impl TextureQueue {{ {next} }}\n{budget}\n{spent}\nconst BUDGETED: bool = true;")
+    } else if !source.contains("fn stream_next(") {
+        // Adapts the old scan/sort path to the common fixture; the dummy
+        // methods are compile-only for the unreachable budgeted branch.
+        "impl TextureQueue { fn stream_next(&mut self, _: u64, _: usize) -> (Option<(u32, u64, u64)>, usize) { unreachable!() } }
+         fn texture_stream_micros(_: u64, _: usize, _: bool) -> u64 { unreachable!() }
+         fn texture_stream_spent(_: u64, _: (u64, u64), _: u64) -> Option<u64> { unreachable!() }
+         const BUDGETED: bool = false;".to_owned()
+    } else {
+        return false;
+    };
+    let wrapper = include_str!("historical_queue_fixture.rs");
+    let output = format!(
+        "type Due = [Vec<(u64, u32, u64)>; 2];\n#[allow(dead_code)]\n{waiting}\nimpl TextureQueue {{ {scan}\n{order} }}\n{generated}\n{wrapper}"
+    );
+    fs::write(out.join("historical_queue.rs"), output).expect("write historical texture queue");
+    true
+}
+
 fn residency_items(source: &str) -> Option<String> {
     let limit = source
         .lines()

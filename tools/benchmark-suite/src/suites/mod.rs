@@ -7,6 +7,7 @@ use crate::protocol::{BenchStatus, BenchmarkResult, Profile, SuiteId, workload_v
 use crate::stats::summarize_micro;
 
 pub mod descriptors;
+mod descriptor_spans;
 pub mod frame;
 mod gpu_written_policy;
 pub mod mapping;
@@ -17,6 +18,7 @@ pub mod shaders;
 pub mod sync;
 pub mod textures;
 mod texture_policy;
+mod texture_queue;
 
 pub struct RunCtx<'a> {
     pub repo_root: &'a Path,

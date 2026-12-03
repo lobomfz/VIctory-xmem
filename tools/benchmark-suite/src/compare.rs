@@ -383,6 +383,8 @@ fn cached_cpu_snapshot(repo: &Path, revision: &str, harness: &Path) -> Result<Pa
         "build.rs",
         "historical.rs",
         "historical_gpu_written_fixture.rs",
+        "historical_span_fixture.rs",
+        "historical_queue_fixture.rs",
         "src",
     ] {
         hash_snapshot_inputs(harness, &harness.join(path), &mut hash)?;
@@ -859,6 +861,7 @@ pub fn check_equivalence(
     let decision_oracle = match b.name.as_str() {
         "residency/promotion_ranking" => Some("promotion_weight_and_budget"),
         "textures/gpu_written_staging_policy" => Some("staging_coverage_and_refresh"),
+        "textures/stream_queue_policy" => Some("due_queue_membership_and_budget"),
         _ => None,
     };
     if let Some(oracle) = decision_oracle

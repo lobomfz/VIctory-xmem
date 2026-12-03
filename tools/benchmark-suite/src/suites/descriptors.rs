@@ -11,6 +11,7 @@ pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
     vec![
         bench_shader_resource_tracking(ctx),
         bench_d3d12x_heap_and_copy(ctx),
+        super::descriptor_spans::bench(ctx),
     ]
 }
 

@@ -157,6 +157,26 @@ fn differing_dxil_digest_is_never_marked_semantically_verified() {
 }
 
 #[test]
+fn deliberately_changed_policy_decisions_require_two_validated_oracles() {
+    let mut baseline = dummy_result("residency/promotion_ranking", "residency", "old plan", true);
+    baseline.extra.insert(
+        "decision_oracle".into(),
+        "promotion_weight_and_budget".into(),
+    );
+    let mut candidate = baseline.clone();
+    candidate.correctness_digest = "new plan".into();
+    assert_eq!(
+        check_equivalence(&baseline, &candidate).0,
+        OutputEquivalence::StructurallyValidUnverified
+    );
+    candidate.extra.remove("decision_oracle");
+    assert_eq!(
+        check_equivalence(&baseline, &candidate).0,
+        OutputEquivalence::Diverged
+    );
+}
+
+#[test]
 fn changed_rejected_fallback_triggers_diverged_failure() {
     let mut b = dummy_result("shaders/guest_load_clusters", "shaders", "aaa", true);
     b.extra.insert("structural_valid".into(), "true".into());
