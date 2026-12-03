@@ -180,6 +180,23 @@ log is made. The game restarts with your settings; a crash also writes results
 and restarts. Uploading to the [PortWatch](https://portwatch-vi.xyz/lab/#report)
 form is manual.
 
+### Synthetic benchmark suite (no game files required)
+
+For rapid performance iteration without launching or owning the game, use the
+standalone Rust benchmark suite in [tools/benchmark-suite/](tools/benchmark-suite/README.md):
+
+```sh
+./tools/benchmark-suite/run
+./tools/benchmark-suite/run compare main HEAD
+./tools/benchmark-suite/run --suite shaders --cpu-only --quick
+```
+
+It exercises real production implementations (shader translation, texture
+layout/detile streaming, BVH traversal, D3D12.X descriptor heaps, `XTaskQueue`
+and fences, residency/mapping policies, and a multi-subsystem synthetic frame
+workload), validates correctness, and generates `summary.md`, `results.json`,
+`frametimes.csv`, `analysis.md`, and `report.html`.
+
 ## Diagnostics and development
 
 Build the diagnostics profile with `PROFILE=diag ./build.sh`. Page sampling, RT

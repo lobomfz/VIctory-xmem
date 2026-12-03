@@ -1,0 +1,42 @@
+name: Benchmark Smoke
+
+on:
+  push:
+    branches:
+      - main
+      - tools/benchmark-suite
+  pull_request:
+
+jobs:
+  cpu-smoke:
+    name: CPU Benchmark Smoke & Policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check documented switches
+        run: cargo test -p xtask -- switches
+      - name: Run benchmark suite unit and smoke tests
+        run: cargo test -p victory-benchmark-suite
+      - name: Run quick CPU-only benchmark suite
+        run: ./tools/benchmark-suite/run --quick --cpu-only --out local/benchmarks/ci-smoke
+      - name: Upload benchmark artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-smoke-artifacts
+          path: local/benchmarks/ci-smoke/
+
+  gpu-bench:
+    name: Self-Hosted GPU Benchmarks
+    runs-on: [self-hosted, linux, gpu]
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'gpu-bench')
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run quick GPU-enabled benchmark suite
+        run: ./tools/benchmark-suite/run --quick --out local/benchmarks/ci-gpu
+      - name: Upload GPU benchmark artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-gpu-artifacts
+          path: local/benchmarks/ci-gpu/

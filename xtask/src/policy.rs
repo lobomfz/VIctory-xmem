@@ -27,6 +27,7 @@ const ALLOWED_NAMES: &[&str] = &[
     "LICENSE",
     "LICENSE-MIT",
     "LICENSE-APACHE",
+    "run",
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
@@ -236,6 +237,7 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+        assert!(check("tools/benchmark-suite/run", b"#!/usr/bin/env sh\n").is_empty());
     }
 
     #[test]
