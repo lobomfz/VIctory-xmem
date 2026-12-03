@@ -563,6 +563,18 @@ fn measure_activation(
             ("guest_raw_buffer_loads", "guest_raw_loads"),
             ("dxil_instructions", "dxil_insts"),
             ("dxil_bytes", "dxil_bytes"),
+            ("affected_scores", "affected_scores"),
+            ("shadow_diffs", "shadow_diffs"),
+            ("controller_adjustments", "budget_adjustments"),
+            ("cache_hits", "front_cache_hits"),
+            ("list_scans", "front_list_scans"),
+            ("zero_due_visits", "zero_due_visits"),
+            ("false_backlog_avoided", "false_backlog_avoided"),
+            ("slots_inspected", "slots_inspected"),
+            ("disjoint_blocks", "disjoint_blocks"),
+            ("tree_lookups", "tree_lookups"),
+            ("sorts_executed", "sorts_executed"),
+            ("sorts_skipped", "sorts_skipped"),
         ] {
             if let (Some(bv), Some(cv)) = (
                 parse_u64_extra(&base_r.extra, key),
@@ -584,11 +596,15 @@ fn measure_activation(
                 .is_some_and(|(cand, base)| cand > base)
         };
         let signature = match cand_r.name.as_str() {
-            "shaders/guest_load_clusters" => {
+            "shaders/guest_load_clusters" | "shaders/guest_load_clusters_extended" => {
                 less("directory_loads") && less("guest_raw_buffer_loads")
             }
             "shaders/uniform_guest_loads" => {
                 more("handle_from_heap_uniform") && less("handle_from_heap_nonuniform")
+            }
+            "shaders/uniform_smem_and_wide_loads" => {
+                (more("handle_from_heap_uniform") && less("handle_from_heap_nonuniform"))
+                    || (less("directory_loads") && less("handle_from_heap_total"))
             }
             "residency/promotion_ranking" => {
                 base_r
@@ -601,6 +617,80 @@ fn measure_activation(
                         .is_some_and(|value| value == "true")
                     && more("affected_scores")
             }
+            "residency/promotion_ranking_shadow" => {
+                base_r
+                    .extra
+                    .get("ranking_mode")
+                    .is_some_and(|value| value == "off")
+                    && cand_r
+                        .extra
+                        .get("ranking_mode")
+                        .is_some_and(|value| value == "on" || value == "shadow")
+                    && (more("affected_scores") || more("shadow_diffs"))
+            }
+            "residency/vram_pressure_budget" => {
+                base_r
+                    .extra
+                    .get("pressure_budget_enabled")
+                    .is_some_and(|value| value == "false")
+                    && cand_r
+                        .extra
+                        .get("pressure_budget_enabled")
+                        .is_some_and(|value| value == "true")
+                    && more("controller_adjustments")
+            }
+            "memory/submission_front_plan" => {
+                base_r
+                    .extra
+                    .get("front_cache_enabled")
+                    .is_some_and(|value| value == "false")
+                    && cand_r
+                        .extra
+                        .get("front_cache_enabled")
+                        .is_some_and(|value| value == "true")
+                    && (more("cache_hits") || less("list_scans"))
+            }
+            "textures/stream_queue_policy" => {
+                let budget_act = base_r
+                    .extra
+                    .get("budgeted")
+                    .is_some_and(|value| value == "false")
+                    && cand_r
+                        .extra
+                        .get("budgeted")
+                        .is_some_and(|value| value == "true")
+                    && (more("spent_budget_passes") || less("slots_inspected"));
+                let cursor_act = cand_r
+                    .extra
+                    .get("indexed_due_cursor")
+                    .is_some_and(|value| value == "true")
+                    && (less("zero_due_visits")
+                        || more("false_backlog_avoided")
+                        || less("slots_inspected"));
+                budget_act || cursor_act
+            }
+            "sync/write_watch_asking_ranges" => {
+                let added = base_r
+                    .extra
+                    .get("has_asking_ranges")
+                    .is_some_and(|value| value == "false")
+                    && cand_r
+                        .extra
+                        .get("has_asking_ranges")
+                        .is_some_and(|value| value == "true");
+                let scoped = base_r
+                    .extra
+                    .get("scoped_ahead_enabled")
+                    .is_some_and(|value| value == "false")
+                    && cand_r
+                        .extra
+                        .get("scoped_ahead_enabled")
+                        .is_some_and(|value| value == "true")
+                    && less("disjoint_blocks");
+                added || scoped
+            }
+            "mapping/radv_shown_cursor_model" => less("tree_lookups"),
+            "mapping/radv_dirty_range_sort_model" => more("sorts_skipped") && less("sorts_executed"),
             _ => false,
         };
         if rejects_match && signature {
@@ -694,9 +784,24 @@ pub fn analyze_coverage(
             }
         }
         let covered = !exercised_by.is_empty();
+        let cpu_patch_model_only = exercised_by.iter().any(|name| {
+            pairs.iter().any(|(_, cand)| {
+                cand.name == *name
+                    && cand
+                        .extra
+                        .get("coverage_scope")
+                        .is_some_and(|scope| scope == "cpu_patch_model_only")
+            })
+        });
         let all_verified = !functions.is_empty() && functions == verified_functions;
         let verification = if !covered {
             "uncovered".to_owned()
+        } else if cpu_patch_model_only {
+            partial_functions = true;
+            gap.get_or_insert_with(|| {
+                "CPU patch model only; Linux AMDGPU/RADV hardware execution was not run".to_owned()
+            });
+            "partial".to_owned()
         } else if all_verified {
             code_files_verified += 1;
             "verified".to_owned()
@@ -707,7 +812,7 @@ pub fn analyze_coverage(
         } else {
             "inferred".to_owned()
         };
-        if all_verified {
+        if all_verified && !cpu_patch_model_only {
             gap = None;
         }
         if covered {
@@ -792,7 +897,13 @@ fn matched_variant(
 ) -> bool {
     const DRAW: &str = "crates/victory-gpu/src/draw.rs";
     const DESCRIPTORS: &str = "crates/victory-gpu/src/descriptor/host.rs";
+    const STREAM_POLICY: &str = "crates/victory-gpu/src/descriptor/stream_policy.rs";
     const RESIDENCY: &str = "crates/victory-gpu/src/um/residency.rs";
+    const RESIDENCY_RANKING: &str = "crates/victory-gpu/src/um/residency_ranking.rs";
+    const RESIDENCY_SHADOW: &str = "crates/victory-gpu/src/um/residency/shadow.rs";
+    const PRESSURE_BUDGET: &str = "crates/victory-gpu/src/um/pressure_budget.rs";
+    const FRONT_PLAN: &str = "crates/victory-gpu/src/host/front_plan.rs";
+    const ASKING_RANGES: &str = "crates/victory-gpu/src/watch/asking_ranges.rs";
     const TEXTURE: &str = "crates/victory-gpu/src/texture.rs";
     let (active, prior, confirmed) = match (base.name.as_str(), file, function) {
         ("descriptors/copy_span_index", DRAW, "replace" | "ordered" | "remember_buffer_range") => (
@@ -808,6 +919,34 @@ fn matched_variant(
                     .extra
                     .get("rejected_digest")
                     .is_some_and(|value| Some(value) == cand.extra.get("rejected_digest")),
+        ),
+        (
+            "residency/promotion_ranking_shadow",
+            RESIDENCY_RANKING | RESIDENCY_SHADOW,
+            "select_runs" | "select_ranked_runs" | "diff_run_counts" | "runs_contain_page" | "observe",
+        ) => (
+            "has_residency_ranking",
+            "crates/victory-gpu/src/um/residency.rs::runs",
+            base.correctness_digest == cand.correctness_digest,
+        ),
+        (
+            "residency/vram_pressure_budget",
+            PRESSURE_BUDGET,
+            "update" | "effective_free",
+        ) => (
+            "pressure_budget_enabled",
+            "crates/victory-gpu/src/um/residency.rs::room_baseline",
+            parse_u64_extra(&cand.extra, "controller_adjustments").is_some_and(|c| c > 0),
+        ),
+        (
+            "memory/submission_front_plan",
+            FRONT_PLAN,
+            "build_list_front" | "join_list_fronts" | "resolve_fronts",
+        ) => (
+            "front_cache_enabled",
+            "crates/victory-gpu/src/host.rs::direct_front_scan",
+            parse_u64_extra(&cand.extra, "cache_hits").is_some_and(|c| c > 0)
+                && base.correctness_digest == cand.correctness_digest,
         ),
         (
             "textures/gpu_written_staging_policy",
@@ -827,6 +966,33 @@ fn matched_variant(
             "budgeted",
             "crates/victory-gpu/src/descriptor/host.rs::scan",
             parse_u64_extra(&cand.extra, "spent_budget_passes").is_some_and(|count| count > 0),
+        ),
+        (
+            "textures/stream_queue_policy",
+            STREAM_POLICY,
+            "next_due" | "sample_due" | "texture_stream_micros" | "texture_stream_spent",
+        ) => (
+            "indexed_due_cursor",
+            "crates/victory-gpu/src/descriptor/host.rs::scan",
+            parse_u64_extra(&cand.extra, "zero_due_visits")
+                .zip(parse_u64_extra(&base.extra, "zero_due_visits"))
+                .is_some_and(|(c, b)| c < b || c == 0),
+        ),
+        (
+            "sync/write_watch_asking_ranges",
+            ASKING_RANGES,
+            "overlaps_range"
+            | "insert_range"
+            | "remove_range"
+            | "normalize_batch"
+            | "overlaps_batch"
+            | "insert_batch"
+            | "remove_batch"
+            | "build_ahead_runs",
+        ) => (
+            "has_asking_ranges",
+            "crates/victory-gpu/src/watch.rs::hold",
+            base.correctness_digest == cand.correctness_digest,
         ),
         _ => return false,
     };
@@ -860,12 +1026,16 @@ pub fn select_suites(files: &[String], functions: &BTreeMap<String, Vec<String>>
                 .get(path)
                 .is_some_and(|names| names.iter().any(|name| name.contains(needle)))
         };
-        let add: &[SuiteId] = if path.starts_with("crates/victory-shader/src/bvh") {
+        let add: &[SuiteId] = if path == "patches/mesa.patch" {
+            &[Mapping]
+        } else if path.starts_with("crates/victory-shader/src/bvh") {
             &[Raytracing]
         } else if path.contains("victory-shader/") || path.ends_with("/shader_cache.rs") {
             &[Shaders]
         } else if path.contains("/um/residency")
             || path.ends_with("/residency.rs")
+            || path.ends_with("/residency_ranking.rs")
+            || path.ends_with("/pressure_budget.rs")
             || path.ends_with("/pull.rs")
         {
             &[Residency]
@@ -881,6 +1051,9 @@ pub fn select_suites(files: &[String], functions: &BTreeMap<String, Vec<String>>
             }
         } else if path.contains("victory-formats/src/texture")
             || path.contains("/texture")
+            || path.ends_with("/stream_policy.rs")
+            || (path.ends_with("/descriptor/host.rs")
+                && (has("stream") || has("due") || has("scan")))
             || (path.ends_with("/host.rs") && (has("texture") || has("present_clock")))
         {
             &[Textures]
@@ -888,13 +1061,16 @@ pub fn select_suites(files: &[String], functions: &BTreeMap<String, Vec<String>>
             &[Descriptors]
         } else if path.contains("victory-pipeline/")
             || path.ends_with("/memory.rs")
+            || path.ends_with("/front_plan.rs")
             || path.contains("/rtbench")
             || path.ends_with("/shadow.rs")
         {
             &[Memory]
         } else if path.ends_with("/host.rs") && (has("refresh") || has("front")) {
             &[Memory, Sync]
-        } else if path.ends_with("/list.rs")
+        } else if path.ends_with("/asking_ranges.rs")
+            || path.ends_with("/watch.rs")
+            || path.ends_with("/list.rs")
             || path.ends_with("/queue.rs")
             || path.ends_with("/fence.rs")
             || path.contains("xasync")
@@ -931,7 +1107,9 @@ fn classify_file_coverage(file: &str, passed: &BTreeSet<&str>) -> (Vec<String>, 
         for name in [
             "shaders/translate_corpus",
             "shaders/guest_load_clusters",
+            "shaders/guest_load_clusters_extended",
             "shaders/uniform_guest_loads",
+            "shaders/uniform_smem_and_wide_loads",
             "shaders/structurise_guard_runs",
             "shaders/node_probe_emit",
             "descriptors/shader_resource_tracking",
@@ -962,6 +1140,133 @@ fn classify_file_coverage(file: &str, passed: &BTreeSet<&str>) -> (Vec<String>, 
         let gap = ex.is_empty().then(|| {
             "portable residency planning was unavailable on at least one revision".to_owned()
         });
+        return (ex, gap);
+    }
+
+    if file == "crates/victory-gpu/src/um/residency_ranking.rs" {
+        let ex: Vec<_> = ["residency/promotion_ranking_shadow"]
+            .into_iter()
+            .filter(|name| has(name))
+            .map(str::to_owned)
+            .collect();
+        let gap = ex.is_empty().then(|| {
+            "residency_ranking module was unavailable on at least one revision".to_owned()
+        });
+        return (ex, gap);
+    }
+
+    if file == "crates/victory-gpu/src/um/residency/shadow.rs" {
+        let ex: Vec<_> = ["residency/promotion_ranking_shadow"]
+            .into_iter()
+            .filter(|name| has(name))
+            .map(str::to_owned)
+            .collect();
+        let gap = Some(
+            "shadow cohort tracking is exercised on synthetic waves; live D3D12/RADV eviction timing not run on this host"
+                .to_owned(),
+        );
+        return (ex, gap);
+    }
+
+    if file == "crates/victory-gpu/src/um/pressure_budget.rs" {
+        let ex: Vec<_> = ["residency/vram_pressure_budget"]
+            .into_iter()
+            .filter(|name| has(name))
+            .map(str::to_owned)
+            .collect();
+        let gap = ex.is_empty().then(|| {
+            "pressure_budget module was unavailable on at least one revision".to_owned()
+        });
+        return (ex, gap);
+    }
+
+    if file == "crates/victory-gpu/src/host/front_plan.rs" {
+        let ex: Vec<_> = ["memory/submission_front_plan"]
+            .into_iter()
+            .filter(|name| has(name))
+            .map(str::to_owned)
+            .collect();
+        let gap = ex.is_empty().then(|| {
+            "front_plan module was unavailable on at least one revision".to_owned()
+        });
+        return (ex, gap);
+    }
+
+    if file == "crates/victory-gpu/src/host.rs" {
+        let mut ex = Vec::new();
+        if has("memory/submission_front_plan") {
+            ex.push("memory/submission_front_plan".to_owned());
+        }
+        let gap = Some(
+            "submission front-plan caching is exercised on CPU; Windows D3D12 command submission paths were not run"
+                .to_owned(),
+        );
+        return (ex, gap);
+    }
+
+    if file == "crates/victory-gpu/src/descriptor/stream_policy.rs" {
+        let ex: Vec<_> = ["textures/stream_queue_policy"]
+            .into_iter()
+            .filter(|name| has(name))
+            .map(str::to_owned)
+            .collect();
+        let gap = ex.is_empty().then(|| {
+            "stream_policy module was unavailable on at least one revision".to_owned()
+        });
+        return (ex, gap);
+    }
+
+    if file == "crates/victory-gpu/src/descriptor/host.rs" {
+        let mut ex = Vec::new();
+        for name in ["textures/stream_queue_policy", "descriptors/d3d12x_heap_and_copy"] {
+            if has(name) {
+                ex.push(name.to_owned());
+            }
+        }
+        let gap = (!has("descriptors/d3d12x_heap_and_copy")).then(|| {
+            "TextureQueue streaming paths are exercised on CPU; Windows D3D12 descriptor heap COM paths were not run"
+                .to_owned()
+        });
+        return (ex, gap);
+    }
+
+    if file == "crates/victory-gpu/src/watch/asking_ranges.rs" {
+        let ex: Vec<_> = ["sync/write_watch_asking_ranges"]
+            .into_iter()
+            .filter(|name| has(name))
+            .map(str::to_owned)
+            .collect();
+        let gap = ex.is_empty().then(|| {
+            "asking_ranges module was unavailable on at least one revision".to_owned()
+        });
+        return (ex, gap);
+    }
+
+    if file == "crates/victory-gpu/src/watch.rs" {
+        let ex: Vec<_> = ["sync/write_watch_asking_ranges"]
+            .into_iter()
+            .filter(|name| has(name))
+            .map(str::to_owned)
+            .collect();
+        let gap = Some(
+            "synthetic AskingRanges model exercises hold/drop/batch logic; Windows GetWriteWatch kernel calls were not run"
+                .to_owned(),
+        );
+        return (ex, gap);
+    }
+
+    if file == "patches/mesa.patch" {
+        let mut ex = Vec::new();
+        for name in [
+            "mapping/radv_shown_cursor_model",
+            "mapping/radv_dirty_range_sort_model",
+            "mapping/radv_um_alias",
+        ] {
+            if has(name) {
+                ex.push(name.to_owned());
+            }
+        }
+        let gap = Some("CPU patch model only; Linux AMDGPU/RADV hardware execution was not run".to_owned());
         return (ex, gap);
     }
 
@@ -1304,5 +1609,123 @@ mod revision_tests {
                 ("VICTORY_FLAG".into(), "1".into())
             ]
         );
+    }
+
+    #[test]
+    fn suite_selection_and_coverage_cover_all_optimization_prs() {
+        assert_eq!(
+            select_suites(&["patches/mesa.patch".into()], &BTreeMap::new()),
+            [SuiteId::Mapping]
+        );
+        assert_eq!(
+            select_suites(
+                &[
+                    "crates/victory-gpu/src/um/residency_ranking.rs".into(),
+                    "crates/victory-gpu/src/um/residency/shadow.rs".into(),
+                    "crates/victory-gpu/src/um/pressure_budget.rs".into(),
+                ],
+                &BTreeMap::new()
+            ),
+            [SuiteId::Residency]
+        );
+        assert_eq!(
+            select_suites(
+                &["crates/victory-gpu/src/host/front_plan.rs".into()],
+                &BTreeMap::new()
+            ),
+            [SuiteId::Memory]
+        );
+        assert_eq!(
+            select_suites(
+                &["crates/victory-gpu/src/descriptor/stream_policy.rs".into()],
+                &BTreeMap::new()
+            ),
+            [SuiteId::Textures]
+        );
+        assert_eq!(
+            select_suites(
+                &["crates/victory-gpu/src/watch/asking_ranges.rs".into()],
+                &BTreeMap::new()
+            ),
+            [SuiteId::Sync]
+        );
+
+        let patch_funcs = BTreeMap::from([(
+            "patches/mesa.patch".to_owned(),
+            vec!["radv_amdgpu_um_show".to_owned()],
+        )]);
+        let mk_rep = |scope: &str, func: &str| -> RunReport {
+            use crate::protocol::{AdapterInfo, BenchmarkResult, EnvInfo, PROTOCOL_VERSION};
+            RunReport {
+                harness_hash: env!("BENCH_HARNESS_HASH").into(),
+                fingerprints: None,
+                protocol_version: PROTOCOL_VERSION,
+                adapter: AdapterInfo {
+                    name: "xmem".into(),
+                    fork: "VIctory-xmem".into(),
+                    protocol_version: PROTOCOL_VERSION,
+                    capabilities: vec![],
+                },
+                environment: EnvInfo {
+                    os: "macos".into(),
+                    arch: "aarch64".into(),
+                    cpu_model: "m5".into(),
+                    cpu_cores: 10,
+                    total_ram_bytes: None,
+                    gpu_available: false,
+                    gpu_backend: "none".into(),
+                    gpu_device: "none".into(),
+                    gpu_vendor: "none".into(),
+                    driver_info: "none".into(),
+                    rustc_version: "rustc".into(),
+                    build_profile: "release".into(),
+                    feature_flags: vec![],
+                    git_commit: "abc".into(),
+                    git_branch: "main".into(),
+                    git_dirty: false,
+                    cpu_only_flag: true,
+                },
+                profile: "quick".into(),
+                seed: 1,
+                timestamp_utc: "unix-0".into(),
+                benchmarks: vec![BenchmarkResult {
+                    suite: "mapping".into(),
+                    name: "mapping/radv_shown_cursor_model".into(),
+                    workload_version: 1,
+                    seed: 1,
+                    is_gpu: false,
+                    status: BenchStatus::Passed,
+                    reason: None,
+                    correctness_ok: true,
+                    correctness_digest: "ok".into(),
+                    init_ms: 0.0,
+                    compile_ms: 0.0,
+                    warmup_iters: 1,
+                    measured_iters: 3,
+                    run_medians_ms: Vec::new(),
+                    samples_ms: vec![1.0, 1.0, 1.0],
+                    frame_metrics: None,
+                    micro_metrics: None,
+                    frame_samples: vec![],
+                    extra: BTreeMap::from([
+                        ("coverage_scope".into(), scope.into()),
+                        (
+                            "production_functions".into(),
+                            format!("patches/mesa.patch::{func}"),
+                        ),
+                    ]),
+                }],
+            }
+        };
+        let base_r = mk_rep("cpu_patch_model_only", "radv_amdgpu_um_show");
+        let cand_r = mk_rep("cpu_patch_model_only", "radv_amdgpu_um_show");
+        let patch_cov = analyze_coverage(
+            &["patches/mesa.patch".into()],
+            &patch_funcs,
+            Some(&base_r),
+            &cand_r,
+        );
+        assert_eq!(patch_cov.status, CoverageStatus::Partial);
+        assert_eq!(patch_cov.files[0].verification, "partial");
     }
 }

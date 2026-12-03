@@ -79,6 +79,14 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_residency_policy)");
     println!("cargo::rustc-check-cfg=cfg(historical_residency_policy)");
     println!("cargo::rustc-check-cfg=cfg(has_promotion_ranking)");
+    println!("cargo::rustc-check-cfg=cfg(has_residency_ranking)");
+    println!("cargo::rustc-check-cfg=cfg(has_residency_shadow)");
+    println!("cargo::rustc-check-cfg=cfg(has_pressure_budget)");
+    println!("cargo::rustc-check-cfg=cfg(has_front_plan)");
+    println!("cargo::rustc-check-cfg=cfg(has_stream_policy)");
+    println!("cargo::rustc-check-cfg=cfg(has_asking_ranges)");
+    println!("cargo::rustc-check-cfg=cfg(has_mesa_patch)");
+
     if historical::promotion_ranking(Path::new(&out)) {
         println!("cargo::rustc-cfg=has_promotion_ranking");
     }
@@ -86,10 +94,42 @@ fn main() {
     track_optional_source(residency_policy);
     if residency_policy.is_file() {
         println!("cargo::rustc-cfg=has_residency_policy");
-    } else {
-        if historical::residency_policy(Path::new(&out)) {
-            println!("cargo::rustc-cfg=has_residency_policy");
-            println!("cargo::rustc-cfg=historical_residency_policy");
+    } else if historical::residency_policy(Path::new(&out)) {
+        println!("cargo::rustc-cfg=has_residency_policy");
+        println!("cargo::rustc-cfg=historical_residency_policy");
+    }
+
+    for (cfg_name, rel_path) in [
+        (
+            "has_residency_ranking",
+            "../../crates/victory-gpu/src/um/residency_ranking.rs",
+        ),
+        (
+            "has_residency_shadow",
+            "../../crates/victory-gpu/src/um/residency/shadow.rs",
+        ),
+        (
+            "has_pressure_budget",
+            "../../crates/victory-gpu/src/um/pressure_budget.rs",
+        ),
+        (
+            "has_front_plan",
+            "../../crates/victory-gpu/src/host/front_plan.rs",
+        ),
+        (
+            "has_stream_policy",
+            "../../crates/victory-gpu/src/descriptor/stream_policy.rs",
+        ),
+        (
+            "has_asking_ranges",
+            "../../crates/victory-gpu/src/watch/asking_ranges.rs",
+        ),
+        ("has_mesa_patch", "../../patches/mesa.patch"),
+    ] {
+        let p = Path::new(rel_path);
+        track_optional_source(p);
+        if p.is_file() {
+            println!("cargo::rustc-cfg={cfg_name}");
         }
     }
 

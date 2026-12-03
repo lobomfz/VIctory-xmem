@@ -12,6 +12,7 @@ pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
     vec![
         bench_worker_pool_and_fences(ctx),
         bench_xasync_and_d3d12x_fence(ctx),
+        super::asking_ranges_bench::bench(ctx),
         bench_gpu_barrier_and_fence(ctx),
     ]
 }

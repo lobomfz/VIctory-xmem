@@ -15,9 +15,21 @@ mod ranking {
     include!(concat!(env!("OUT_DIR"), "/historical_ranking.rs"));
 }
 
+#[cfg(has_residency_ranking)]
+#[path = "../../../../crates/victory-gpu/src/um/residency_ranking.rs"]
+#[allow(dead_code)]
+mod ranking_mod;
+
+#[cfg(has_pressure_budget)]
+#[path = "../../../../crates/victory-gpu/src/um/pressure_budget.rs"]
+#[allow(dead_code)]
+mod pressure_mod;
+
 const PLAN: &str = "residency/migration_planning";
 const ALL_FIT: &str = "residency/migration_planning_all_fit";
 const RANKING: &str = "residency/promotion_ranking";
+const RANKING_SHADOW: &str = "residency/promotion_ranking_shadow";
+const PRESSURE_BUDGET: &str = "residency/vram_pressure_budget";
 
 /// Residency migration and eviction live in `victory-gpu/src/um/residency.rs`
 /// (`#[cfg(windows)]` + patched RADV unified memory). Rather than substituting
@@ -29,6 +41,8 @@ pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
         bench_plan(ctx, PLAN, false),
         bench_plan(ctx, ALL_FIT, true),
         bench_ranking(ctx),
+        bench_ranking_shadow(ctx),
+        bench_pressure_budget(ctx),
         bench_um_page_migration(ctx),
     ]
 }
@@ -357,6 +371,410 @@ mod tests {
             assert_eq!(next_budget(pages, maximum, move_us, interval), expected);
         }
     }
+}
+
+fn bench_ranking_shadow(ctx: &RunCtx<'_>) -> BenchmarkResult {
+    #[cfg(has_residency_ranking)]
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use crate::{env::current_rss_bytes, suites::make_micro_result};
+    const NOW: u64 = 10_000;
+    const MAX_RUN: usize = 16;
+
+    let init = Instant::now();
+    let (warmup, measured, count) = ctx.micro_counts(2048, 8192, 16_384);
+    let limit = count / 4;
+    let raw_mode = if cfg!(has_residency_ranking) {
+        match std::env::var("VICTORY_POOL_ACCESS_RANK").as_deref() {
+            Ok("1") => "on",
+            Ok("shadow") => "shadow",
+            _ => "off",
+        }
+    } else {
+        "off"
+    };
+
+    let cases: Vec<(usize, usize, u8, u64)> = (0..count)
+        .map(|i| {
+            let hits = 8 + ((i * 37 + ctx.seed as usize) % 240) as u8;
+            let age = [0, 400, 1200, 3000, 6000, NOW][i % 6];
+            (i / 2048, i % 2048, hits, NOW - age)
+        })
+        .collect();
+    let warm_probes: Vec<(usize, usize)> = (0..count.min(1024))
+        .step_by(4)
+        .map(|i| (cases[i].0, cases[i].1))
+        .collect();
+
+    #[cfg(has_residency_ranking)]
+    {
+        let moves: Vec<ranking_mod::Move> = cases
+            .iter()
+            .map(|&(id, index, weight, _)| ranking_mod::Move { id, index, weight })
+            .collect();
+        let last_cpu = |id: usize, index: usize| -> u64 { cases[id * 2048 + index].3 };
+        let orig = ranking_mod::select_runs(&moves, limit, MAX_RUN);
+        let ranked = ranking_mod::select_ranked_runs(&moves, limit, MAX_RUN, NOW, last_cpu);
+        let all_fit = ranking_mod::select_ranked_runs(&moves, count, MAX_RUN, NOW, last_cpu);
+
+        let affected = cases
+            .iter()
+            .filter(|&&(_, _, hits, last)| {
+                ranking_mod::promotion_weight(hits, NOW, last) != hits
+            })
+            .count();
+        let (kept, deferred) = ranking_mod::diff_run_counts(&orig, &ranked);
+        let mut init_ok = orig.iter().map(|r| r.2).sum::<usize>() == limit
+            && ranked.iter().map(|r| r.2).sum::<usize>() == limit
+            && all_fit.iter().map(|r| r.2).sum::<usize>() == count
+            && kept + deferred == count.min(orig.iter().map(|r| r.2).sum::<usize>());
+
+        let init_ms_done = init.elapsed().as_secs_f64() * 1e3;
+        let _ = init_ms_done;
+
+        let mut samples = Vec::with_capacity(measured);
+        let mut dig = blake3::Hasher::new();
+        for pass in 0..warmup + measured {
+            let t = Instant::now();
+            let chosen = match raw_mode {
+                "on" => ranking_mod::select_ranked_runs(black_box(&moves), limit, MAX_RUN, NOW, last_cpu),
+                "shadow" => {
+                    let base = ranking_mod::select_runs(black_box(&moves), limit, MAX_RUN);
+                    let rnk = ranking_mod::select_ranked_runs(black_box(&moves), limit, MAX_RUN, NOW, last_cpu);
+                    let (k, d) = ranking_mod::diff_run_counts(&base, &rnk);
+                    init_ok &= k + d == limit;
+                    for &p in &warm_probes {
+                        let _ = black_box(ranking_mod::runs_contain_page(&rnk, p));
+                    }
+                    rnk
+                }
+                _ => ranking_mod::select_runs(black_box(&moves), limit, MAX_RUN),
+            };
+            let elapsed = t.elapsed().as_secs_f64() * 1e3;
+            if pass >= warmup {
+                samples.push(elapsed);
+                dig.update(&(chosen.len() as u64).to_le_bytes());
+            }
+        }
+        // Cold boundary (`last_cpu == 0`) always retains exact base hits.
+        let cold_invariant = cases
+            .iter()
+            .filter(|&&(_, _, _, last)| last == 0)
+            .all(|&(_, _, hits, last)| ranking_mod::promotion_weight(hits, NOW, last) == hits);
+        init_ok &= cold_invariant;
+        let mut rej = blake3::Hasher::new();
+        rej.update(&[u8::from(cold_invariant)]);
+
+        let mut res = make_micro_result(
+            SuiteId::Residency,
+            RANKING_SHADOW,
+            ctx.seed,
+            false,
+            init.elapsed().as_secs_f64() * 1e3,
+            0.0,
+            warmup,
+            samples,
+            count as u64,
+            None,
+            init_ok,
+            dig.finalize().to_hex()[..16].to_owned(),
+            (!init_ok).then(|| "promotion_ranking_shadow invariant failed".to_owned()),
+            None,
+            None,
+            None,
+            None,
+            current_rss_bytes(),
+            None,
+        );
+        res.extra.extend([
+            ("ranking_mode".into(), raw_mode.into()),
+            ("has_residency_ranking".into(), "true".into()),
+            ("shadow_diffs".into(), if raw_mode == "off" { 0 } else { deferred }.to_string()),
+            ("kept_count".into(), kept.to_string()),
+            ("deferred_count".into(), deferred.to_string()),
+            ("affected_scores".into(), if raw_mode == "off" { 0 } else { affected }.to_string()),
+            ("eligible_cases".into(), warm_probes.len().to_string()),
+            ("rejected_cases".into(), "1".into()),
+            ("rejected_digest".into(), rej.finalize().to_hex()[..16].to_owned()),
+            ("decision_oracle".into(), "promotion_weight_and_shadow_diff".into()),
+            (
+                "production_functions".into(),
+                if cfg!(has_residency_shadow) {
+                    "crates/victory-gpu/src/um/residency_ranking.rs::select_runs,\
+                     crates/victory-gpu/src/um/residency_ranking.rs::select_ranked_runs,\
+                     crates/victory-gpu/src/um/residency_ranking.rs::diff_run_counts,\
+                     crates/victory-gpu/src/um/residency_ranking.rs::runs_contain_page,\
+                     crates/victory-gpu/src/um/residency/shadow.rs::observe"
+                } else {
+                    "crates/victory-gpu/src/um/residency_ranking.rs::select_runs,\
+                     crates/victory-gpu/src/um/residency_ranking.rs::select_ranked_runs,\
+                     crates/victory-gpu/src/um/residency_ranking.rs::diff_run_counts,\
+                     crates/victory-gpu/src/um/residency_ranking.rs::runs_contain_page"
+                }
+                .into(),
+            ),
+        ]);
+        return res;
+    };
+
+    #[cfg(not(has_residency_ranking))]
+    {
+        // Legacy baseline on revisions without `residency_ranking.rs`: run unsorted linear scan check.
+        let _ = (MAX_RUN, NOW);
+        let init_ms = init.elapsed().as_secs_f64() * 1e3;
+        let mut samples = Vec::with_capacity(measured);
+        let mut dig = blake3::Hasher::new();
+        let mut ok = true;
+        for pass in 0..warmup + measured {
+            let t = Instant::now();
+            let mut local: Vec<(usize, usize, u8)> = cases
+                .iter()
+                .map(|&(id, idx, weight, _)| (id, idx, weight))
+                .collect();
+            local.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| (a.0, a.1).cmp(&(b.0, b.1))));
+            local.truncate(limit);
+            let hits = warm_probes
+                .iter()
+                .filter(|&&(pid, pidx)| local.iter().any(|&(id, idx, _)| id == pid && idx == pidx))
+                .count();
+            let elapsed = t.elapsed().as_secs_f64() * 1e3;
+            ok &= local.len() == limit && hits <= warm_probes.len();
+            if pass >= warmup {
+                samples.push(elapsed);
+                dig.update(&(local.len() as u64).to_le_bytes());
+            }
+        }
+        let mut rej = blake3::Hasher::new();
+        rej.update(&[1u8]);
+        let mut res = make_micro_result(
+            SuiteId::Residency,
+            RANKING_SHADOW,
+            ctx.seed,
+            false,
+            init_ms,
+            0.0,
+            warmup,
+            samples,
+            count as u64,
+            None,
+            ok,
+            dig.finalize().to_hex()[..16].to_owned(),
+            (!ok).then(|| "promotion_ranking_shadow baseline failed".to_owned()),
+            None,
+            None,
+            None,
+            None,
+            current_rss_bytes(),
+            None,
+        );
+        res.extra.extend([
+            ("ranking_mode".into(), raw_mode.into()),
+            ("has_residency_ranking".into(), "false".into()),
+            ("shadow_diffs".into(), "0".into()),
+            ("kept_count".into(), limit.to_string()),
+            ("deferred_count".into(), "0".into()),
+            ("affected_scores".into(), "0".into()),
+            ("eligible_cases".into(), warm_probes.len().to_string()),
+            ("rejected_cases".into(), "1".into()),
+            ("rejected_digest".into(), rej.finalize().to_hex()[..16].to_owned()),
+            ("decision_oracle".into(), "promotion_weight_and_shadow_diff".into()),
+            (
+                "production_functions".into(),
+                "crates/victory-gpu/src/um/residency.rs::runs".into(),
+            ),
+        ]);
+        res
+    }
+}
+
+fn bench_pressure_budget(ctx: &RunCtx<'_>) -> BenchmarkResult {
+    use std::{hint::black_box, time::Instant};
+
+    use crate::{env::current_rss_bytes, suites::make_micro_result};
+
+    const MIB: u64 = 1 << 20;
+    let init = Instant::now();
+    let (warmup, measured, waves) = ctx.micro_counts(512, 2048, 4096);
+    let enabled = cfg!(has_pressure_budget)
+        && std::env::var_os("VICTORY_POOL_PRESSURE_BUDGET").is_some_and(|v| v == "1");
+    let vram_tiers = [8u64, 12, 16, 24];
+    let init_ms = init.elapsed().as_secs_f64() * 1e3;
+
+    let mut samples = Vec::with_capacity(measured);
+    let mut dig = blake3::Hasher::new();
+    let mut correct = true;
+    let mut adjustments = 0u64;
+    let mut cut_events = 0u64;
+    let mut grow_events = 0u64;
+    let mut damped_waves = 0u64;
+
+    for pass in 0..warmup + measured {
+        let t = Instant::now();
+        #[allow(unused_mut)]
+        let mut pass_adj = 0u64;
+        #[allow(unused_mut)]
+        let mut pass_cuts = 0u64;
+        #[allow(unused_mut)]
+        let mut pass_grows = 0u64;
+        #[allow(unused_mut)]
+        let mut pass_damped = 0u64;
+        let mut pass_checksum = 0u64;
+
+        for &gib in &vram_tiers {
+            let total = gib * 1024 * MIB;
+            let baseline = total.saturating_sub(12 * 1024 * MIB).max(1024 * MIB);
+            #[cfg(has_pressure_budget)]
+            let mut ctrl = pressure_mod::PressureController::default();
+
+            let mut prev_room = baseline;
+            let mut prev_live = baseline.saturating_sub(256 * MIB);
+
+            for wave in 0..waves {
+                let phase = wave % 12;
+                let (live, phys_free, proc_free, valid_sample) = match phase {
+                    // Sustained healthy headroom -> grows after GROW_STREAK.
+                    0..=4 => (baseline.saturating_sub(64 * MIB), total / 2, total / 2, true),
+                    // Brief pressure spike -> triggers bounded cut.
+                    5 => (prev_room, 128 * MIB, 128 * MIB, true),
+                    // Delayed-release wave (`live` fell by >= 64 MiB while free >= LOW).
+                    6 => (prev_live.saturating_sub(128 * MIB), 512 * MIB, 512 * MIB, true),
+                    // Missing telemetry reset check.
+                    11 => (baseline / 2, 0, 0, false),
+                    _ => (baseline / 2, 1536 * MIB, 1536 * MIB, true),
+                };
+
+                #[cfg(has_pressure_budget)]
+                let room = if enabled {
+                    let sample = valid_sample.then_some(pressure_mod::PressureSample {
+                        total_vram: total,
+                        physical_used: total.saturating_sub(phys_free),
+                        process_budget: total,
+                        process_usage: total.saturating_sub(proc_free),
+                    });
+                    let (next, eff) = ctrl.update(black_box(baseline), black_box(live), sample);
+                    let floor = baseline
+                        .saturating_sub(pressure_mod::CUT_ROOM)
+                        .max(baseline.min(pressure_mod::MIN_FLOOR));
+                    let ceiling = baseline.saturating_add(pressure_mod::LIFT_ROOM);
+                    correct &= next >= floor && next <= ceiling;
+                    if !valid_sample {
+                        correct &= next == baseline && eff.is_none();
+                    } else if next < prev_room {
+                        correct &= prev_room.saturating_sub(next) <= pressure_mod::MAX_CUT_STEP;
+                        pass_cuts += 1;
+                    } else if next > prev_room {
+                        pass_grows += 1;
+                    } else if phase == 6 {
+                        pass_damped += 1;
+                    }
+                    if next != baseline {
+                        pass_adj += 1;
+                    }
+                    next
+                } else {
+                    black_box(baseline)
+                };
+                #[cfg(not(has_pressure_budget))]
+                let room = {
+                    let _ = (live, phys_free, proc_free, valid_sample);
+                    black_box(baseline)
+                };
+
+                prev_room = room;
+                prev_live = live;
+                pass_checksum = pass_checksum.wrapping_add(room >> 20);
+            }
+        }
+        let elapsed = t.elapsed().as_secs_f64() * 1e3;
+        if pass >= warmup {
+            samples.push(elapsed);
+            adjustments += pass_adj;
+            cut_events += pass_cuts;
+            grow_events += pass_grows;
+            damped_waves += pass_damped;
+            dig.update(&pass_checksum.to_le_bytes());
+        }
+    }
+
+    // Rejected check: missing/zeroed telemetry leaves baseline cap untouched.
+    #[cfg(has_pressure_budget)]
+    let reset_ok = {
+        let mut ctrl = pressure_mod::PressureController::default();
+        let (r, eff) = ctrl.update(
+            1024 * MIB,
+            512 * MIB,
+            Some(pressure_mod::PressureSample {
+                total_vram: 0,
+                physical_used: 0,
+                process_budget: 0,
+                process_usage: 0,
+            }),
+        );
+        r == 1024 * MIB && eff.is_none()
+    };
+    #[cfg(not(has_pressure_budget))]
+    let reset_ok = true;
+    correct &= reset_ok;
+    let mut rej = blake3::Hasher::new();
+    rej.update(&[u8::from(reset_ok)]);
+
+    let mut res = make_micro_result(
+        SuiteId::Residency,
+        PRESSURE_BUDGET,
+        ctx.seed,
+        false,
+        init_ms,
+        0.0,
+        warmup,
+        samples,
+        (vram_tiers.len() * waves) as u64,
+        None,
+        correct,
+        dig.finalize().to_hex()[..16].to_owned(),
+        (!correct).then(|| "pressure_budget invariants or reset parity failed".to_owned()),
+        None,
+        None,
+        None,
+        None,
+        current_rss_bytes(),
+        None,
+    );
+    res.extra.extend([
+        ("pressure_budget_enabled".into(), enabled.to_string()),
+        (
+            "has_pressure_budget".into(),
+            cfg!(has_pressure_budget).to_string(),
+        ),
+        ("controller_adjustments".into(), adjustments.to_string()),
+        ("cut_events".into(), cut_events.to_string()),
+        ("grow_events".into(), grow_events.to_string()),
+        ("damped_waves".into(), damped_waves.to_string()),
+        (
+            "eligible_cases".into(),
+            (vram_tiers.len() * waves).to_string(),
+        ),
+        ("rejected_cases".into(), "1".into()),
+        (
+            "rejected_digest".into(),
+            rej.finalize().to_hex()[..16].to_owned(),
+        ),
+        (
+            "decision_oracle".into(),
+            "vram_pressure_hysteresis_bounds".into(),
+        ),
+        (
+            "production_functions".into(),
+            if cfg!(has_pressure_budget) {
+                "crates/victory-gpu/src/um/pressure_budget.rs::PressureController::update,\
+                 crates/victory-gpu/src/um/pressure_budget.rs::PressureSample::effective_free"
+            } else {
+                "crates/victory-gpu/src/um/residency.rs::room_baseline"
+            }
+            .into(),
+        ),
+    ]);
+    res
 }
 
 fn bench_um_page_migration(ctx: &RunCtx<'_>) -> BenchmarkResult {

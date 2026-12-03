@@ -12,6 +12,7 @@ pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
     let mut results = vec![
         bench_bandwidth_and_pointer_chase(ctx),
         bench_pipeline_cache(ctx),
+        super::front_plan_bench::bench(ctx),
     ];
     results.extend(bench_gpu_guest_access(ctx));
     results

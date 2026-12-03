@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Default)]
 pub(super) struct TextureQueue {
@@ -6,20 +6,28 @@ pub(super) struct TextureQueue {
     active: HashSet<u32>,
     held: BTreeMap<u32, u64>,
     #[allow(dead_code)] // Older revisions have no cursor.
-    stream_cursor: Option<u32>,
+    stream_cursor: Cursor,
+    #[allow(dead_code)]
+    by_due: BTreeSet<(u64, u32)>,
+    #[allow(dead_code)]
+    kinds: [u64; 4],
 }
 
 pub(super) type Selections = Vec<(u32, u64)>;
 
 impl TextureQueue {
     pub(super) fn set(&mut self, slot: u32, due: u64, written: u64, write: u64, state: u32) {
+        if let Some(old) = self.slots.get(&slot) {
+            self.by_due.remove(&(old.due, slot));
+        }
+        let looks = (state % 3) as u8;
         self.slots.insert(
             slot,
             Waiting {
                 due,
                 written,
                 write,
-                looks: (state % 3) as u8,
+                looks,
                 mapped: 0,
                 checked: (0, 0, 0, 0, 0, None),
                 since: 0,
@@ -27,6 +35,8 @@ impl TextureQueue {
                 away: 0,
             },
         );
+        self.by_due.insert((due, slot));
+        self.kinds[0] = self.slots.len() as u64;
         if state.is_multiple_of(17) {
             self.active.insert(slot);
         }
@@ -35,9 +45,26 @@ impl TextureQueue {
         }
     }
 
+    pub(super) fn clear_state(&mut self) {
+        self.slots.clear();
+        self.active.clear();
+        self.held.clear();
+        self.by_due.clear();
+        self.kinds = [0; 4];
+        self.stream_cursor = Default::default();
+    }
+
+    pub(super) fn indexed_cursor(&self) -> bool {
+        INDEXED_DUE_CURSOR
+    }
+
     pub(super) fn budgeted(&self) -> bool {
         BUDGETED
             && std::env::var_os("VICTORY_TEXTURE_STREAM_FRAME").is_some_and(|value| value == "1")
+    }
+
+    pub(super) fn sample_due_backlog(&self, frame: u64) -> (usize, bool, usize) {
+        sample_due(&self.by_due, self.slots.len(), frame)
     }
 
     pub(super) fn select(
@@ -57,7 +84,8 @@ impl TextureQueue {
             selected.truncate(max);
             return (selected, self.slots.len(), None);
         }
-        let limit = texture_stream_micros(interval, self.slots.len(), room);
+        let (due_pending, _, _) = self.sample_due_backlog(frame);
+        let limit = texture_stream_micros(interval, due_pending, room);
         if texture_stream_spent(frame, (frame, already_spent), limit).is_none() {
             return (Vec::new(), 0, Some(limit));
         }

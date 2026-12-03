@@ -215,8 +215,14 @@ pub fn span_policy(out: &Path) -> bool {
 pub fn texture_queue(out: &Path) -> bool {
     let descriptors = Path::new("../../crates/victory-gpu/src/descriptor/host.rs");
     let draw = Path::new("../../crates/victory-gpu/src/draw.rs");
-    for path in [descriptors, draw] {
-        println!("cargo:rerun-if-changed={}", path.display());
+    let stream_policy = Path::new("../../crates/victory-gpu/src/descriptor/stream_policy.rs");
+    for path in [descriptors, draw, stream_policy] {
+        let watched = if path.exists() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        println!("cargo:rerun-if-changed={}", watched.display());
     }
     let (Ok(source), Ok(draw)) = (fs::read_to_string(descriptors), fs::read_to_string(draw)) else {
         return false;
@@ -236,12 +242,27 @@ pub fn texture_queue(out: &Path) -> bool {
     ) else {
         return false;
     };
-    // The pinned historical fixture supplies the ordinary slot map.
-    // Revisions with the newer due index need an adapter for that state.
-    if scan.contains("self.by_due") || scan.contains("self.kinds") {
-        return false;
-    }
-    let generated = if let (Some(next), Some(budget), Some(spent)) = (
+    let has_policy = stream_policy.is_file();
+    let generated = if has_policy {
+        let Some(next) = indented_item(
+            &source,
+            "    fn stream_next(&mut self, frame: u64, remaining: usize) -> (Option<(u32, u64, u64)>, usize) {",
+            "    }",
+        ) else {
+            return false;
+        };
+        let adapted_next = next.replace("crate::descriptor::stream_policy", "stream_policy");
+        format!(
+            "#[path = \"../../../../crates/victory-gpu/src/descriptor/stream_policy.rs\"]\n\
+             #[allow(dead_code)]\n\
+             pub(super) mod stream_policy;\n\
+             type Cursor = stream_policy::DueCursor;\n\
+             use stream_policy::{{sample_due, texture_stream_micros, texture_stream_spent}};\n\
+             impl TextureQueue {{ {adapted_next} }}\n\
+             const BUDGETED: bool = true;\n\
+             const INDEXED_DUE_CURSOR: bool = true;\n"
+        )
+    } else if let (Some(next), Some(budget), Some(spent)) = (
         indented_item(
             &source,
             "    fn stream_next(&mut self, frame: u64, remaining: usize) -> (Option<(u32, u64, u64)>, usize) {",
@@ -256,14 +277,23 @@ pub fn texture_queue(out: &Path) -> bool {
             "fn texture_stream_spent(frame: u64, previous: (u64, u64), limit: u64) -> Option<u64> {",
         ),
     ) {
-        format!("impl TextureQueue {{ {next} }}\n{budget}\n{spent}\nconst BUDGETED: bool = true;")
+        format!(
+            "type Cursor = Option<u32>;\n\
+             fn sample_due(_: &std::collections::BTreeSet<(u64, u32)>, total_slots: usize, _: u64) -> (usize, bool, usize) {{ (total_slots, total_slots >= 1024, total_slots) }}\n\
+             impl TextureQueue {{ {next} }}\n{budget}\n{spent}\n\
+             const BUDGETED: bool = true;\n\
+             const INDEXED_DUE_CURSOR: bool = false;\n"
+        )
     } else if !source.contains("fn stream_next(") {
-        // Adapts the old scan/sort path to the common fixture; the dummy
-        // methods are compile-only for the unreachable budgeted branch.
-        "impl TextureQueue { fn stream_next(&mut self, _: u64, _: usize) -> (Option<(u32, u64, u64)>, usize) { unreachable!() } }
-         fn texture_stream_micros(_: u64, _: usize, _: bool) -> u64 { unreachable!() }
-         fn texture_stream_spent(_: u64, _: (u64, u64), _: u64) -> Option<u64> { unreachable!() }
-         const BUDGETED: bool = false;".to_owned()
+        // Adapts the old scan/sort path (including `#295` `by_due`) to the common fixture;
+        // the dummy methods are compile-only for the unreachable budgeted branch.
+        "type Cursor = Option<u32>;\n\
+         fn sample_due(_: &std::collections::BTreeSet<(u64, u32)>, total_slots: usize, _: u64) -> (usize, bool, usize) { (total_slots, total_slots >= 1024, total_slots) }\n\
+         impl TextureQueue { fn stream_next(&mut self, _: u64, _: usize) -> (Option<(u32, u64, u64)>, usize) { unreachable!() } }\n\
+         fn texture_stream_micros(_: u64, _: usize, _: bool) -> u64 { unreachable!() }\n\
+         fn texture_stream_spent(_: u64, _: (u64, u64), _: u64) -> Option<u64> { unreachable!() }\n\
+         const BUDGETED: bool = false;\n\
+         const INDEXED_DUE_CURSOR: bool = false;\n".to_owned()
     } else {
         return false;
     };

@@ -6,9 +6,11 @@ use crate::env::GpuCapability;
 use crate::protocol::{BenchStatus, BenchmarkResult, Profile, SuiteId, workload_version};
 use crate::stats::summarize_micro;
 
+mod asking_ranges_bench;
 pub mod descriptors;
 mod descriptor_spans;
 pub mod frame;
+mod front_plan_bench;
 mod gpu_written_policy;
 pub mod mapping;
 pub mod memory;

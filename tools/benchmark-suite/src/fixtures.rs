@@ -461,6 +461,303 @@ pub fn uniform_guest_load_rejected_containers() -> Vec<(&'static str, Vec<u8>)> 
     vec![("rejected_dynamic_smem_guest", dynamic)]
 }
 
+fn build_cluster_load_test_shader(
+    preamble: &[u32],
+    loads: &[(u32, u32, Option<u8>)],
+    user_data: bool,
+) -> Vec<u8> {
+    let mut words = vec![
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (root UAV)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    words.extend_from_slice(preamble);
+    for &(dst, offset, saddr_sgpr) in loads {
+        let saddr_bits = saddr_sgpr.map_or(0x007D_0000, |s| u32::from(s) << 16);
+        words.extend([0xDC30_8000 | offset, (dst << 24) | saddr_bits | 2]);
+    }
+    words.push(0xBF8C_0070); // s_waitcnt vmcnt(0) lgkmcnt(0)
+    let first_dst = loads.first().map_or(8, |&(d, _, _)| d);
+    if first_dst != 12 {
+        words.push(0x7E00_0300 | (12 << 17) | first_dst); // v_mov_b32 v12, v[first_dst]
+    }
+    for &(dst, _, _) in loads.iter().skip(1) {
+        if dst != 12 {
+            // v_add_nc_u32 v12, v[dst], v12
+            words.push(0x4A00_0100 | (12 << 17) | (12 << 9) | dst);
+        }
+    }
+    words.extend([
+        0x3428_0082, // v_lshlrev_b32 v20, 2, v0
+        0xE070_1000,
+        0x8002_0C14, // buffer_store_dword v12, v20, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ]);
+    if user_data {
+        build_fspx_compute_container_full(
+            &words,
+            4,
+            false,
+            Some(0),
+            None,
+            Some(0),
+            None,
+            Some((2, 2)),
+        )
+    } else {
+        build_fspx_compute_container(&words, 2, false, Some(0), None, Some(0), None)
+    }
+}
+
+/// Qualifying synthetic FSPX compute containers matching PR #351 (`v_lshlrev+v_add`,
+/// `v_mul_lo` strided addressing, and GFX10 `saddr` aligned SGPR base + VGPR offset).
+pub fn guest_load_cluster_extended_qualifying_containers() -> Vec<(&'static str, Vec<u8>)> {
+    let loads_4: Vec<(u32, u32, Option<u8>)> = (0..4u32).map(|k| (12 + k, 4 * k, None)).collect();
+    let saddr_4: Vec<(u32, u32, Option<u8>)> = (0..4u32).map(|k| (12 + k, 4 * k, Some(4))).collect();
+    let shifted = build_cluster_load_test_shader(
+        &[
+            0x3404_0084, // v_lshlrev_b32 v2, 4, v0
+            0x7E08_02FF,
+            0x0000_1000, // v_mov_b32 v4, 0x1000
+            0x7E06_0284, // v_mov_b32 v3, 4
+            0x4A04_0504, // v_add_nc_u32 v2, v4, v2
+        ],
+        &loads_4,
+        false,
+    );
+    let mul_strided = build_cluster_load_test_shader(
+        &[
+            0xD569_0002,
+            0x0001_2100, // v_mul_lo_u32 v2, v0, 16
+            0x7E06_0284, // v_mov_b32 v3, 4
+        ],
+        &loads_4,
+        false,
+    );
+    let saddr_aligned = build_cluster_load_test_shader(
+        &[
+            0x8704_FF02,
+            0xFFFF_FF80, // s_and_b32 s4, s2, 0xffff_ff80 (user-data SGPR aligned)
+            0xBE85_0303, // s_mov_b32 s5, s3
+            0x3404_0084, // v_lshlrev_b32 v2, 4, v0
+        ],
+        &saddr_4,
+        true,
+    );
+    vec![
+        ("cluster_4_shifted_add", shifted),
+        ("cluster_4_mul_stride", mul_strided),
+        ("cluster_4_saddr", saddr_aligned),
+    ]
+}
+
+/// Rejected PR #351 `saddr` boundary cases (stride-crossing base, page-crossing base)
+/// that must remain byte-identical with guest-load clustering enabled.
+pub fn guest_load_cluster_extended_rejected_containers() -> Vec<(&'static str, Vec<u8>)> {
+    let saddr_2 = [(12, 0, Some(4)), (13, 4, Some(4))];
+    let stride_cross = build_cluster_load_test_shader(
+        &[
+            0x8704_FF02,
+            0xFFFF_FF00, // s_and_b32 s4, s2, 0xffff_ff00
+            0x8804_FF04,
+            60,          // s_or_b32 s4, s4, 60 (crosses 16-byte stride with v0 << 4)
+            0xBE85_0303, // s_mov_b32 s5, s3
+            0x3404_0084, // v_lshlrev_b32 v2, 4, v0
+        ],
+        &saddr_2,
+        true,
+    );
+    let page_cross = build_cluster_load_test_shader(
+        &[
+            0x8704_FF02,
+            0xFFFF_0000, // s_and_b32 s4, s2, 0xffff_0000
+            0x8804_FF04,
+            65532,       // s_or_b32 s4, s4, 65532 (crosses 64 KiB guest page)
+            0xBE85_0303, // s_mov_b32 s5, s3
+            0x3404_0084, // v_lshlrev_b32 v2, 4, v0
+        ],
+        &saddr_2,
+        true,
+    );
+    vec![
+        ("rejected_saddr_stride_cross", stride_cross),
+        ("rejected_saddr_page_cross", page_cross),
+    ]
+}
+
+/// Qualifying synthetic FSPX compute containers matching PR #352 (shifted dispatch-uniform
+/// user-data SMEM guest loads and aligned `s_load_dwordx8`/`x16` page-shared SMEM loads).
+pub fn uniform_smem_wide_qualifying_containers() -> Vec<(&'static str, Vec<u8>)> {
+    // user_sgprs = 4: s0 = root UAV table, s[2:3] = user-data 64-bit base / constants.
+    let shifted_uniform_words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (root UAV)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBE84_0302, // s_mov_b32 s4, s2
+        0xBE85_0303, // s_mov_b32 s5, s3
+        0x8F06_8402, // s_lshl_b32 s6, s2, 4 (s2 = user-data root constant)
+        0xF400_0302,
+        0x0C00_0000, // s_load_dword s12, s[4:5], s6
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E04_020C, // v_mov_b32 v2, s12
+        0x3428_0082, // v_lshlrev_b32 v20, 2, v0
+        0xE070_1000,
+        0x8002_0214, // buffer_store_dword v2, v20, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let shifted_uniform = build_fspx_compute_container_full(
+        &shifted_uniform_words,
+        4,
+        false,
+        Some(0),
+        None,
+        Some(0),
+        None,
+        Some((2, 2)),
+    );
+
+    let x8_aligned_words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (root UAV)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8704_FF02,
+        0xFFFF_FF80, // s_and_b32 s4, s2, 0xffff_ff80 (64 KiB-safe aligned user-data base)
+        0xBE85_0303, // s_mov_b32 s5, s3
+        0xF40C_0302,
+        0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E04_020C, // v_mov_b32 v2, s12
+        0x4A04_0410, // v_add_nc_u32 v2, s16, v2
+        0x3428_0082, // v_lshlrev_b32 v20, 2, v0
+        0xE070_1000,
+        0x8002_0214, // buffer_store_dword v2, v20, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let x8_aligned = build_fspx_compute_container_full(
+        &x8_aligned_words,
+        4,
+        false,
+        Some(0),
+        None,
+        Some(0),
+        None,
+        Some((2, 2)),
+    );
+
+    let x16_aligned_words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0602,
+        0xFA00_0000, // s_load_dwordx4 s[24:27], s[4:5], 0x0 (root UAV)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8704_FF02,
+        0xFFFF_FF80, // s_and_b32 s4, s2, 0xffff_ff80
+        0xBE85_0303, // s_mov_b32 s5, s3
+        0xF410_0202,
+        0xFA00_0000, // s_load_dwordx16 s[8:23], s[4:5], 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E04_0208, // v_mov_b32 v2, s8
+        0x4A04_0414, // v_add_nc_u32 v2, s20, v2
+        0x3428_0082, // v_lshlrev_b32 v20, 2, v0
+        0xE070_1000,
+        0x8006_0214, // buffer_store_dword v2, v20, s[24:27], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let x16_aligned = build_fspx_compute_container_full(
+        &x16_aligned_words,
+        4,
+        false,
+        Some(0),
+        None,
+        Some(0),
+        None,
+        Some((2, 2)),
+    );
+
+    vec![
+        ("shifted_uniform_user_data_smem", shifted_uniform),
+        ("wide_smem_x8_aligned", x8_aligned),
+        ("wide_smem_x16_aligned", x16_aligned),
+    ]
+}
+
+/// Rejected PR #352 cases (shifted SMEM fed by `v_readfirstlane_b32`, and page-crossing
+/// `s_load_dwordx8`) that must remain byte-identical.
+pub fn uniform_smem_wide_rejected_containers() -> Vec<(&'static str, Vec<u8>)> {
+    let shifted_nonuniform_words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (root UAV)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBE84_0302, // s_mov_b32 s4, s2
+        0xBE85_0303, // s_mov_b32 s5, s3
+        0x7E0C_0500, // v_readfirstlane_b32 s6, v0
+        0x8F06_8406, // s_lshl_b32 s6, s6, 4
+        0xF400_0302,
+        0x0C00_0000, // s_load_dword s12, s[4:5], s6
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E04_020C, // v_mov_b32 v2, s12
+        0x3428_0082, // v_lshlrev_b32 v20, 2, v0
+        0xE070_1000,
+        0x8002_0214, // buffer_store_dword v2, v20, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let shifted_nonuniform = build_fspx_compute_container_full(
+        &shifted_nonuniform_words,
+        4,
+        false,
+        Some(0),
+        None,
+        Some(0),
+        None,
+        Some((2, 2)),
+    );
+
+    let x8_cross_words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (root UAV)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8704_FF02,
+        0xFFFF_0000, // s_and_b32 s4, s2, 0xffff_0000
+        0x8804_FF04,
+        65520,       // s_or_b32 s4, s4, 65520 (65520 + 32 > 65536 crosses guest page)
+        0xBE85_0303, // s_mov_b32 s5, s3
+        0xF40C_0302,
+        0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E04_020C, // v_mov_b32 v2, s12
+        0x4A04_0410, // v_add_nc_u32 v2, s16, v2
+        0x3428_0082, // v_lshlrev_b32 v20, 2, v0
+        0xE070_1000,
+        0x8002_0214, // buffer_store_dword v2, v20, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let x8_cross = build_fspx_compute_container_full(
+        &x8_cross_words,
+        4,
+        false,
+        Some(0),
+        None,
+        Some(0),
+        None,
+        Some((2, 2)),
+    );
+
+    vec![
+        ("rejected_shifted_nonuniform_smem", shifted_nonuniform),
+        ("rejected_wide_smem_x8_page_cross", x8_cross),
+    ]
+}
+
 /// Generates synthetic GFX10 ISA bytes matching `guard_runs.rs` for structurisation microbenchmarks.
 pub fn guard_run_isa(masks: u32, run: usize) -> Vec<u8> {
     let mut words = Vec::with_capacity(masks.max(1) as usize * (run + 1) + 1);

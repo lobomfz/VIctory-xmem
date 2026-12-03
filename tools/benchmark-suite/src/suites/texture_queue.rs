@@ -27,6 +27,10 @@ pub fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
 
     let start = Instant::now();
     let (warmup, measured, count) = ctx.micro_counts(4096, 16_384, 50_000);
+    let mut probe = production::TextureQueue::default();
+    probe.set(0, 1, 0, 1, 1);
+    probe.clear_state();
+
     let mut queue = production::TextureQueue::default();
     let inputs: Vec<_> = (0..count as u32)
         .map(|slot| {
@@ -43,37 +47,61 @@ pub fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
         })
         .collect();
     let enabled = queue.budgeted();
+    let indexed = queue.indexed_cursor();
     let init_ms = start.elapsed().as_secs_f64() * 1e3;
     let mut samples = Vec::with_capacity(measured);
     let mut digest = blake3::Hasher::new();
     let mut visits = 0usize;
     let mut exhausted = 0usize;
+    let mut zero_due_visits = 0usize;
+    let mut false_backlog_avoided = 0usize;
+    let mut last_due_sampled = 0usize;
+    let mut zero_due_empty_ok = true;
     let mut correct = true;
     const PASSES_PER_SAMPLE: usize = 4;
     let mut batch_elapsed = 0.0;
     for pass in 0..(warmup + measured) * PASSES_PER_SAMPLE {
-        let frame = 10 + pass as u64 * 2;
-        let (interval, room, spent, expected_limit) = match pass % 4 {
-            0 => (16_667, true, 0, 4_000),
-            1 => (36_000, true, 3_000, 3_000),
-            2 => (16_667, false, 999, 1_000),
-            _ => (16_667, false, 1_000, 1_000),
+        let round = pass / PASSES_PER_SAMPLE;
+        let (frame, interval, room, spent) = match pass % 4 {
+            // Pass 0: sparse due (~1-3% due, testing false backlog avoidance on large slot counts).
+            0 => (10 + (round as u64 % 8) * 2, 16_667, true, 0),
+            // Pass 1: backlogged queue (>1024 due), exhausted microsecond budget -> early reject.
+            1 => (2_000, 36_000, true, 3_000),
+            // Pass 2: backlogged queue under tight room (`1_000 us` limit, `999` spent) -> admitted.
+            2 => (2_000, 16_667, false, 999),
+            // Pass 3: zero-due frame (`frame == 0`, 0 entries due; `DueCursor` visits 0).
+            _ => (0, 16_667, true, 0),
+        };
+        let (due_sampled, _, _) = queue.sample_due_backlog(frame);
+        let expected_limit = if !room {
+            1_000
+        } else if (1..=18_000).contains(&interval) && due_sampled >= 1024 {
+            4_000
+        } else if due_sampled >= 1024 || interval < 25_000 {
+            3_000
+        } else {
+            2_000
         };
         let capacity = 64;
         let now = Instant::now();
         let (selected, scanned, limit) =
             queue.select(black_box(frame), capacity, enabled, interval, room, spent);
         let elapsed = now.elapsed().as_secs_f64() * 1e3;
-        let eligible = inputs
-            .iter()
-            .filter(|(due, _, available)| *due <= frame && *available)
-            .count();
+        let eligible = if frame == 0 {
+            0
+        } else {
+            inputs
+                .iter()
+                .filter(|(due, _, available)| *due <= frame && *available)
+                .count()
+        };
         let blocked = enabled && spent >= expected_limit;
         correct &= limit == enabled.then_some(expected_limit)
             && selected.len() == if blocked { 0 } else { capacity.min(eligible) }
             && scanned <= count
             && scanned >= selected.len()
-            && (!blocked || scanned == 0);
+            && (!blocked || scanned == 0)
+            && (!(frame == 0 && indexed && enabled) || scanned == 0);
         let mut distinct = BTreeSet::new();
         for &(slot, stamp) in &selected {
             correct &= distinct.insert(slot)
@@ -96,11 +124,23 @@ pub fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
             }
             visits += scanned;
             exhausted += usize::from(blocked);
+            if frame == 0 {
+                zero_due_visits += scanned;
+                zero_due_empty_ok &= eligible == 0;
+            }
+            if pass % 4 == 0 {
+                last_due_sampled = due_sampled;
+                if indexed && enabled && count >= 1024 && due_sampled < 1024 {
+                    false_backlog_avoided += 1;
+                }
+            }
         }
         if (pass + 1).is_multiple_of(PASSES_PER_SAMPLE) {
             batch_elapsed = 0.0;
         }
     }
+    let mut rej_hash = blake3::Hasher::new();
+    rej_hash.update(&[u8::from(zero_due_empty_ok)]);
     let mut result = make_micro_result(
         SuiteId::Textures,
         WORKLOAD,
@@ -128,13 +168,42 @@ pub fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
         ("passes_per_sample".into(), PASSES_PER_SAMPLE.to_string()),
         ("slots_inspected".into(), visits.to_string()),
         ("budgeted".into(), enabled.to_string()),
+        ("indexed_due_cursor".into(), indexed.to_string()),
         ("spent_budget_passes".into(), exhausted.to_string()),
-        ("decision_oracle".into(), "due_queue_membership_and_budget".into()),
-        ("production_functions".into(), if enabled {
-            "crates/victory-gpu/src/descriptor/host.rs::stream_next,crates/victory-gpu/src/draw.rs::texture_stream_micros,crates/victory-gpu/src/draw.rs::texture_stream_spent"
-        } else {
-            "crates/victory-gpu/src/descriptor/host.rs::scan,crates/victory-gpu/src/descriptor/host.rs::in_order"
-        }.into()),
+        ("zero_due_visits".into(), zero_due_visits.to_string()),
+        (
+            "false_backlog_avoided".into(),
+            false_backlog_avoided.to_string(),
+        ),
+        ("due_sampled".into(), last_due_sampled.to_string()),
+        ("eligible_cases".into(), "3".into()),
+        ("rejected_cases".into(), "1".into()),
+        (
+            "rejected_digest".into(),
+            rej_hash.finalize().to_hex()[..16].to_owned(),
+        ),
+        (
+            "decision_oracle".into(),
+            "due_queue_membership_and_budget".into(),
+        ),
+        (
+            "production_functions".into(),
+            if enabled && indexed {
+                "crates/victory-gpu/src/descriptor/host.rs::stream_next,\
+                 crates/victory-gpu/src/descriptor/stream_policy.rs::next_due,\
+                 crates/victory-gpu/src/descriptor/stream_policy.rs::sample_due,\
+                 crates/victory-gpu/src/descriptor/stream_policy.rs::texture_stream_micros,\
+                 crates/victory-gpu/src/descriptor/stream_policy.rs::texture_stream_spent"
+            } else if enabled {
+                "crates/victory-gpu/src/descriptor/host.rs::stream_next,\
+                 crates/victory-gpu/src/draw.rs::texture_stream_micros,\
+                 crates/victory-gpu/src/draw.rs::texture_stream_spent"
+            } else {
+                "crates/victory-gpu/src/descriptor/host.rs::scan,\
+                 crates/victory-gpu/src/descriptor/host.rs::in_order"
+            }
+            .into(),
+        ),
     ]);
     result
 }
