@@ -7,7 +7,9 @@ Follow all project rules and the mandatory automated benchmark workflow defined 
 ```sh
 ./tools/benchmark-suite/run --list
 ./tools/benchmark-suite/run --cpu-only --quick
+./tools/benchmark-suite/run --pr 305
 ./tools/benchmark-suite/run compare main HEAD
+./tools/benchmark-suite/run verify-sensitivity
 cargo test -p victory-benchmark-suite
 cargo test -p xtask -- switches
 cargo xtask policy --staged

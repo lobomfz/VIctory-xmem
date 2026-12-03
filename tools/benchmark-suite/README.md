@@ -7,7 +7,9 @@ Measures real production implementations (shader translation/structurisation, te
 
 ```sh
 ./tools/benchmark-suite/run
+./tools/benchmark-suite/run --pr 305
 ./tools/benchmark-suite/run compare main HEAD
+./tools/benchmark-suite/run compare-flags --base-env VICTORY_SHADER_OPT=0 --cand-env VICTORY_SHADER_OPT=63 --suite shaders
 ./tools/benchmark-suite/run --suite shaders
 ./tools/benchmark-suite/run --cpu-only
 ./tools/benchmark-suite/run --quick
@@ -18,6 +20,7 @@ Additional commands:
 ```sh
 ./tools/benchmark-suite/run --list
 ./tools/benchmark-suite/run env
+./tools/benchmark-suite/run verify-sensitivity
 ./tools/benchmark-suite/run compare-forks /path/to/fork-a /path/to/fork-b
 ./tools/benchmark-suite/run compare-json base/results.json cand/results.json
 ```
@@ -26,15 +29,17 @@ Additional commands:
 
 | Suite | Workloads | What it exercises |
 |---|---|---|
-| `shaders` | `translate_corpus`, `structurise_guard_runs`, `node_probe_emit`, `gpu_execute` | Real `victory_shader::emit::translate` on synthetic FSPX/DXBC shaders (ALU masks, dependent loads, waterfall descriptor selection, wave64), BDD structurisation, `node_probe` DXIL generation, and optional GPU node-probe execution |
+| `shaders` | `translate_corpus`, `guest_load_clusters`, `structurise_guard_runs`, `node_probe_emit`, `gpu_execute` | Real `victory_shader::emit::translate` on synthetic FSPX/DXBC shaders (ALU masks, dependent loads, guest-load clusters, waterfall descriptor selection, wave64), BDD structurisation, `node_probe` DXIL generation, and optional GPU node-probe execution |
 | `memory` | `bandwidth_seq_and_strided`, `pipeline_cache_blake3`, `gpu_guest_access_rtbench` | Sequential copy + 2 MiB pointer-chase latency, real `victory_pipeline::Cache` BLAKE3 lookups, and optional `victory-gpu` `host::rtbench` |
-| `residency` | `page_migration_and_eviction`, `gpu_um_migration` | 64 KiB page promotion/eviction, CPU-touch strike settling, and pass budgets (plus explicit GPU/RADV status) |
+| `residency` | `page_migration_and_eviction`, `gpu_um_migration` | 64 KiB page promotion/eviction, CPU-touch strike settling, and pass budgets (plus explicit GPU/RADV status — `Unsupported` without real RADV UM hardware) |
 | `textures` | `layout_thousands`, `tile_detile_streaming`, `gpu_upload` | `victory_formats::texture::Texture::for_gpu` across thousands of descriptors, prioritized `Layout::tile` -> `Layout::detile` streaming with bit-exact round-trip verification |
 | `raytracing` | `bvh_build_and_traverse`, `gpu_hw_node_probe` | Multi-level RDNA2 BVH construction + `victory_shader::bvh::intersect` traversal with brute-force triangle hit/distance parity checks, plus optional hardware `victory node-probe` |
 | `sync` | `worker_pool_and_fences`, `xasync_and_d3d12x_fence`, `gpu_barrier_and_fence` | Multi-threaded work queue + atomic fence contention, plus `victory_hle` `XTaskQueue` & `victory_gpu` `CreateFence` on Windows/Wine builds |
 | `descriptors` | `shader_resource_tracking`, `d3d12x_heap_and_copy` | Real `victory_shader::resource::track` descriptor/waterfall analysis (all platforms), plus `victory_gpu::device::create` COM descriptor heaps & copies on Windows/Wine builds |
-| `mapping` | `fragmented_alias_coalesce`, `gpu_radv_um_alias` | Fragmented 64 KiB guest VA span replacement, dirty range coalescing, sparse directory verification |
-| `frame` | `synthetic_workload` | Repeated synthetic frames driving descriptors, textures, BVH traversal, shader cache, mapping, and `XTaskQueue`/fence sync per frame with zero artificial delays |
+| `mapping` | `fragmented_alias_coalesce`, `gpu_radv_um_alias` | Fragmented 64 KiB guest VA span replacement, dirty range coalescing, sparse directory verification (plus explicit GPU/RADV UM status) |
+| `frame` | `synthetic_workload` | Repeated synthetic frames driving descriptors, textures, BVH traversal, shader cache, and `XTaskQueue`/fence sync per frame using real production paths only |
+
+All comparisons (`--pr`, `compare`, `compare-flags`, `compare-forks`) use **A/B/B/A** interleaved blocks, output equivalence validation (`Identical`, `EquivalentValidOutput`, `Diverged`), automatic PR opt-in flag detection, and explicit **PR coverage reporting** (`Full`, `Partial`, or `Missing`) so untouched paths are never misrepresented as neutral performance. Run `verify-sensitivity` to confirm controlled real-workload changes (`1.6x`, `0.625x`, and `A/A` null) are reliably detected.
 
 ## Methodology & Metrics
 

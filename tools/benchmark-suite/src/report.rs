@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::json::JsonValue;
-use crate::protocol::{BenchStatus, ComparisonClass, ComparisonReport, RunReport};
+use crate::protocol::{BenchStatus, ComparisonClass, ComparisonReport, CoverageStatus, RunReport};
 
 pub fn print_run_summary(report: &RunReport) {
     println!(
@@ -109,19 +109,90 @@ pub fn print_run_summary(report: &RunReport) {
 }
 
 pub fn print_comparison_summary(comp: &ComparisonReport) {
+    if let Some(pr) = &comp.pr_info {
+        println!(
+            "PR #{}: {} ({})",
+            pr.number, pr.title, pr.url
+        );
+        println!(
+            "Base: {} ({}) -> Head: {} ({})",
+            &pr.base_sha[..12.min(pr.base_sha.len())],
+            pr.base_ref,
+            &pr.head_sha[..12.min(pr.head_sha.len())],
+            pr.head_ref
+        );
+        if !pr.auto_flags.is_empty() {
+            let names: Vec<String> = pr
+                .auto_flags
+                .iter()
+                .map(|f| format!("{}={}", f.name, f.value))
+                .collect();
+            println!("Auto-activated PR flags on candidate: {}", names.join(", "));
+        }
+    }
+    let sched = if comp.schedule.is_empty() {
+        "interleaved".to_owned()
+    } else {
+        comp.schedule.join("-")
+    };
     println!(
-        "Comparison (protocol v{}, rounds={}, interleaved={}): {} vs {}",
+        "Comparison (protocol v{}, schedule={}, rounds={}): {} vs {}",
         comp.protocol_version,
+        sched,
         comp.rounds,
-        comp.interleaved,
         comp.baseline.environment.git_commit,
         comp.candidate.environment.git_commit
     );
+    if !comp.baseline_env.is_empty() || !comp.candidate_env.is_empty() {
+        let fmt_env = |e: &[(String, String)]| {
+            if e.is_empty() {
+                "none".to_owned()
+            } else {
+                e.iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        };
+        println!(
+            "Env flags: baseline=[{}] | candidate=[{}]",
+            fmt_env(&comp.baseline_env),
+            fmt_env(&comp.candidate_env)
+        );
+    }
     if !comp.compatible {
         println!(
             "COMPATIBILITY WARNING: {}",
-            comp.incompatibility_reason.as_deref().unwrap_or("incompatible")
+            comp.incompatibility_reason
+                .as_deref()
+                .unwrap_or("incompatible")
         );
+    }
+    if let Some(cov) = &comp.coverage {
+        println!(
+            "PR Coverage: {} — {}",
+            cov.status.as_str(),
+            cov.summary
+        );
+        for fc in &cov.files {
+            if fc.covered {
+                println!(
+                    "  [covered]   {} -> {}{}",
+                    fc.file,
+                    fc.exercised_by.join(", "),
+                    fc.gap_reason
+                        .as_ref()
+                        .map(|g| format!(" (gap: {g})"))
+                        .unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "  [UNCOVERED] {} ({})",
+                    fc.file,
+                    fc.gap_reason.as_deref().unwrap_or("no benchmark coverage")
+                );
+            }
+        }
     }
     if let Some(fs) = &comp.frame_summary {
         println!();
@@ -140,21 +211,22 @@ pub fn print_comparison_summary(comp: &ComparisonReport) {
     }
     println!();
     println!(
-        "{:<36} {:>11} {:>11} {:>9} {:<26}",
-        "Benchmark", "Base (ms)", "Cand (ms)", "Change", "Classification"
+        "{:<36} {:>10} {:>10} {:>9} {:<16} {:<26}",
+        "Benchmark", "Base (ms)", "Cand (ms)", "Change", "Equivalence", "Classification"
     );
-    println!("{}", "-".repeat(98));
+    println!("{}", "-".repeat(112));
     for d in &comp.deltas {
         let fmt_ms = |o: Option<f64>| o.map_or_else(|| "-".to_owned(), |v| format!("{v:.3}"));
         let chg = d
             .change_pct
             .map_or_else(|| "-".to_owned(), |v| format!("{v:+.2}%"));
         println!(
-            "{:<36} {:>11} {:>11} {:>9} {:<26}",
+            "{:<36} {:>10} {:>10} {:>9} {:<16} {:<26}",
             d.name,
             fmt_ms(d.baseline_median_ms),
             fmt_ms(d.candidate_median_ms),
             chg,
+            d.equivalence.as_str(),
             d.classification.as_str()
         );
     }
@@ -214,6 +286,10 @@ fn comparison_to_json(comp: &ComparisonReport) -> JsonValue {
                 ("baseline_cv_pct", JsonValue::opt_num(d.baseline_cv_pct)),
                 ("candidate_cv_pct", JsonValue::opt_num(d.candidate_cv_pct)),
                 (
+                    "equivalence",
+                    JsonValue::String(d.equivalence.as_str().to_owned()),
+                ),
+                (
                     "classification",
                     JsonValue::String(d.classification.as_str().to_owned()),
                 ),
@@ -221,6 +297,102 @@ fn comparison_to_json(comp: &ComparisonReport) -> JsonValue {
             ])
         })
         .collect();
+    let pr_json = match &comp.pr_info {
+        None => JsonValue::Null,
+        Some(pr) => JsonValue::obj([
+            ("number", JsonValue::Number(pr.number as f64)),
+            ("repo", JsonValue::String(pr.repo.clone())),
+            ("title", JsonValue::String(pr.title.clone())),
+            ("url", JsonValue::String(pr.url.clone())),
+            ("base_ref", JsonValue::String(pr.base_ref.clone())),
+            ("base_sha", JsonValue::String(pr.base_sha.clone())),
+            ("head_ref", JsonValue::String(pr.head_ref.clone())),
+            ("head_sha", JsonValue::String(pr.head_sha.clone())),
+            (
+                "changed_files",
+                JsonValue::Array(
+                    pr.changed_files
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::String)
+                        .collect(),
+                ),
+            ),
+            (
+                "auto_flags",
+                JsonValue::Array(
+                    pr.auto_flags
+                        .iter()
+                        .map(|f| {
+                            JsonValue::obj([
+                                ("name", JsonValue::String(f.name.clone())),
+                                ("value", JsonValue::String(f.value.clone())),
+                                ("source_file", JsonValue::String(f.source_file.clone())),
+                                ("reason", JsonValue::String(f.reason.clone())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]),
+    };
+    let cov_json = match &comp.coverage {
+        None => JsonValue::Null,
+        Some(cov) => JsonValue::obj([
+            (
+                "status",
+                JsonValue::String(cov.status.as_str().to_owned()),
+            ),
+            (
+                "code_files_total",
+                JsonValue::Number(cov.code_files_total as f64),
+            ),
+            (
+                "code_files_covered",
+                JsonValue::Number(cov.code_files_covered as f64),
+            ),
+            (
+                "doc_files_ignored",
+                JsonValue::Number(cov.doc_files_ignored as f64),
+            ),
+            ("summary", JsonValue::String(cov.summary.clone())),
+            (
+                "files",
+                JsonValue::Array(
+                    cov.files
+                        .iter()
+                        .map(|f| {
+                            JsonValue::obj([
+                                ("file", JsonValue::String(f.file.clone())),
+                                ("covered", JsonValue::Bool(f.covered)),
+                                (
+                                    "exercised_by",
+                                    JsonValue::Array(
+                                        f.exercised_by
+                                            .iter()
+                                            .cloned()
+                                            .map(JsonValue::String)
+                                            .collect(),
+                                    ),
+                                ),
+                                (
+                                    "gap_reason",
+                                    JsonValue::opt_str(f.gap_reason.as_deref()),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]),
+    };
+    let env_list = |e: &[(String, String)]| {
+        JsonValue::Array(
+            e.iter()
+                .map(|(k, v)| JsonValue::String(format!("{k}={v}")))
+                .collect(),
+        )
+    };
     JsonValue::obj([
         (
             "protocol_version",
@@ -231,8 +403,16 @@ fn comparison_to_json(comp: &ComparisonReport) -> JsonValue {
             "incompatibility_reason",
             JsonValue::opt_str(comp.incompatibility_reason.as_deref()),
         ),
+        ("pr_info", pr_json),
+        ("coverage", cov_json),
         ("rounds", JsonValue::Number(comp.rounds as f64)),
         ("interleaved", JsonValue::Bool(comp.interleaved)),
+        (
+            "schedule",
+            JsonValue::Array(comp.schedule.iter().cloned().map(JsonValue::String).collect()),
+        ),
+        ("baseline_env", env_list(&comp.baseline_env)),
+        ("candidate_env", env_list(&comp.candidate_env)),
         ("baseline", comp.baseline.to_json()),
         ("candidate", comp.candidate.to_json()),
         ("deltas", JsonValue::Array(deltas)),
@@ -330,11 +510,33 @@ fn render_run_summary_md(r: &RunReport) -> String {
 
 fn render_comp_summary_md(c: &ComparisonReport) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "# VIctory Synthetic Benchmark Comparison\n");
+    if let Some(pr) = &c.pr_info {
+        let _ = writeln!(s, "# PR #{} Benchmark Comparison — {}\n", pr.number, pr.title);
+        let _ = writeln!(
+            s,
+            "- **PR:** [{}#{}]({}) (`{}` -> `{}`)",
+            pr.repo, pr.number, pr.url, pr.base_ref, pr.head_ref
+        );
+        if !pr.auto_flags.is_empty() {
+            let list: Vec<String> = pr
+                .auto_flags
+                .iter()
+                .map(|f| format!("`{}={}` ({})", f.name, f.value, f.source_file))
+                .collect();
+            let _ = writeln!(s, "- **Auto-activated candidate flags:** {}", list.join(", "));
+        }
+    } else {
+        let _ = writeln!(s, "# VIctory Synthetic Benchmark Comparison\n");
+    }
+    let sched = if c.schedule.is_empty() {
+        "interleaved".to_owned()
+    } else {
+        c.schedule.join("-")
+    };
     let _ = writeln!(
         s,
-        "- **Protocol**: `v{}` | **Compatible**: `{}` | **Rounds**: `{}` (interleaved: `{}`)",
-        c.protocol_version, c.compatible, c.rounds, c.interleaved
+        "- **Protocol**: `v{}` | **Compatible**: `{}` | **Schedule**: `{}` (`{}` runs/side)",
+        c.protocol_version, c.compatible, sched, c.rounds
     );
     let _ = writeln!(
         s,
@@ -344,6 +546,38 @@ fn render_comp_summary_md(c: &ComparisonReport) -> String {
         c.candidate.environment.git_commit,
         c.candidate.adapter.name
     );
+
+    if let Some(cov) = &c.coverage {
+        let _ = writeln!(s, "## PR Code Coverage\n");
+        let _ = writeln!(s, "- **Status:** **{}** — {}\n", cov.status.as_str(), cov.summary);
+        if !cov.files.is_empty() {
+            let _ = writeln!(s, "| Changed Code File | Covered | Exercised By | Coverage Gap |");
+            let _ = writeln!(s, "|---|---|---|---|");
+            for fc in &cov.files {
+                let ex = if fc.exercised_by.is_empty() {
+                    "-".to_owned()
+                } else {
+                    fc.exercised_by.join(", ")
+                };
+                let _ = writeln!(
+                    s,
+                    "| `{}` | {} | {} | {} |",
+                    fc.file,
+                    if fc.covered { "yes" } else { "NO" },
+                    ex,
+                    fc.gap_reason.as_deref().unwrap_or("-")
+                );
+            }
+            s.push('\n');
+        }
+        if cov.status == CoverageStatus::Missing {
+            let _ = writeln!(
+                s,
+                "> **WARNING:** Missing coverage — changed files in this PR were not exercised on this host/profile. Unrelated suites must not be treated as neutral PR performance.\n"
+            );
+        }
+    }
+
     if let Some(fs) = &c.frame_summary {
         let _ = writeln!(s, "## Frame Summary\n");
         let _ = writeln!(s, "| Metric | Baseline | Candidate | Change |");
@@ -354,20 +588,21 @@ fn render_comp_summary_md(c: &ComparisonReport) -> String {
         let _ = writeln!(s, "\nClassification: **{}**\n", fs.classification.as_str());
     }
     let _ = writeln!(s, "## Per-Benchmark Breakdown\n");
-    let _ = writeln!(s, "| Benchmark | Baseline (ms) | Candidate (ms) | Change | p-value | Classification | Note |");
-    let _ = writeln!(s, "|---|---:|---:|---:|---:|---|---|");
+    let _ = writeln!(s, "| Benchmark | Baseline (ms) | Candidate (ms) | Change | p-value | Equivalence | Classification | Note |");
+    let _ = writeln!(s, "|---|---:|---:|---:|---:|---|---|---|");
     for d in &c.deltas {
         let fmt_ms = |o: Option<f64>| o.map_or_else(|| "-".into(), |v| format!("{v:.3}"));
         let chg = d.change_pct.map_or_else(|| "-".into(), |v| format!("{v:+.2}%"));
         let pv = d.p_value.map_or_else(|| "-".into(), |v| format!("{v:.4}"));
         let _ = writeln!(
             s,
-            "| `{}` | {} | {} | {} | {} | {} | {} |",
+            "| `{}` | {} | {} | {} | {} | {} | {} | {} |",
             d.name,
             fmt_ms(d.baseline_median_ms),
             fmt_ms(d.candidate_median_ms),
             chg,
             pv,
+            d.equivalence.as_str(),
             d.classification.as_str(),
             d.note
         );
@@ -484,6 +719,18 @@ fn render_comp_analysis_md(c: &ComparisonReport) -> String {
             c.incompatibility_reason.as_deref().unwrap_or("unknown")
         );
     }
+    if let Some(cov) = &c.coverage {
+        let _ = writeln!(s, "- **PR Coverage:** `{}` — {}\n", cov.status.as_str(), cov.summary);
+        for fc in cov.files.iter().filter(|f| !f.covered || f.gap_reason.is_some()) {
+            let _ = writeln!(
+                s,
+                "- `{}`: {}",
+                fc.file,
+                fc.gap_reason.as_deref().unwrap_or("uncovered")
+            );
+        }
+        s.push('\n');
+    }
     let reg: Vec<_> = c
         .deltas
         .iter()
@@ -494,6 +741,11 @@ fn render_comp_analysis_md(c: &ComparisonReport) -> String {
         .iter()
         .filter(|d| d.classification == ComparisonClass::Improvement)
         .collect();
+    let inc: Vec<_> = c
+        .deltas
+        .iter()
+        .filter(|d| d.classification == ComparisonClass::Inconclusive)
+        .collect();
     let fail: Vec<_> = c
         .deltas
         .iter()
@@ -502,14 +754,16 @@ fn render_comp_analysis_md(c: &ComparisonReport) -> String {
 
     let _ = writeln!(
         s,
-        "- **Improvements**: {} | **Regressions**: {} | **Correctness failures**: {}\n",
+        "- **Improvements**: {} | **Regressions**: {} | **Inconclusive**: {} | **Correctness failures**: {}\n",
         imp.len(),
         reg.len(),
+        inc.len(),
         fail.len()
     );
     for (title, items) in [
         ("Regressions", reg),
         ("Improvements", imp),
+        ("Inconclusive (Uncertainty / Variance)", inc),
         ("Correctness Failures", fail),
     ] {
         if !items.is_empty() {
@@ -573,26 +827,39 @@ fn render_comp_html(c: &ComparisonReport) -> String {
         let chg = d.change_pct.map_or_else(|| "-".into(), |p| format!("{p:+.2}%"));
         let _ = writeln!(
             rows,
-            "<tr><td>{}</td><td>{:.3} ms</td><td>{:.3} ms</td><td>{chg}</td><td><svg width=\"124\" height=\"12\"><rect width=\"{bar_w:.1}\" height=\"10\" y=\"1\" fill=\"{color}\"/></svg> {}</td></tr>",
+            "<tr><td>{}</td><td>{:.3} ms</td><td>{:.3} ms</td><td>{chg}</td><td>{}</td><td><svg width=\"124\" height=\"12\"><rect width=\"{bar_w:.1}\" height=\"10\" y=\"1\" fill=\"{color}\"/></svg> {}</td></tr>",
             html_escape(&d.name),
             d.baseline_median_ms.unwrap_or(0.0),
             d.candidate_median_ms.unwrap_or(0.0),
+            html_escape(d.equivalence.as_str()),
             html_escape(d.classification.as_str())
         );
     }
+    let cov_html = c
+        .coverage
+        .as_ref()
+        .map(|cov| {
+            format!(
+                "<p><strong>PR Coverage ({}):</strong> {}</p>",
+                html_escape(cov.status.as_str()),
+                html_escape(&cov.summary)
+            )
+        })
+        .unwrap_or_default();
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>VIctory Benchmark Comparison</title>\
-<style>body{{font-family:system-ui,sans-serif;max-width:1040px;margin:2rem auto;padding:0 1rem;color:#111}}\
+<style>body{{font-family:system-ui,sans-serif;max-width:1080px;margin:2rem auto;padding:0 1rem;color:#111}}\
 table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #ddd;padding:6px 10px;text-align:left}}\
 th{{background:#f4f4f6}}</style></head><body>\
 <h1>VIctory Synthetic Benchmark Comparison</h1>\
-<p>Baseline: {} vs Candidate: {} | Rounds: {} | Interleaved: {}</p>\
-<table><thead><tr><th>Benchmark</th><th>Baseline</th><th>Candidate</th><th>Delta</th><th>Classification</th></tr></thead>\
+<p>Baseline: {} vs Candidate: {} | Schedule: {} | Rounds/side: {}</p>\
+{cov_html}\
+<table><thead><tr><th>Benchmark</th><th>Baseline</th><th>Candidate</th><th>Delta</th><th>Equivalence</th><th>Classification</th></tr></thead>\
 <tbody>{rows}</tbody></table></body></html>\n",
         html_escape(&c.baseline.environment.git_commit),
         html_escape(&c.candidate.environment.git_commit),
-        c.rounds,
-        c.interleaved
+        html_escape(&c.schedule.join("-")),
+        c.rounds
     )
 }
 

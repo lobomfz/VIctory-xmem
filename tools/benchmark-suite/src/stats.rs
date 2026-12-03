@@ -309,7 +309,8 @@ pub fn classify_comparison(
     let cv_c = cv_pct(&sc);
     let p_val = welch_t_test(base_samples, cand_samples).map(|(_, p)| p);
 
-    if cv_b > 20.0 || cv_c > 20.0 {
+    let strong_sig = p_val.is_some_and(|p| p < 0.05) && change_pct.abs() >= 10.0;
+    if (cv_b > 20.0 || cv_c > 20.0) && (cv_b > 35.0 || cv_c > 35.0 || !strong_sig) {
         return (
             ComparisonClass::Inconclusive,
             Some(change_pct),
@@ -318,14 +319,15 @@ pub fn classify_comparison(
         );
     }
 
-    let sig = p_val.is_some_and(|p| p < 0.05);
+    let alpha = if change_pct.abs() < 10.0 { 0.01 } else { 0.05 };
+    let sig = p_val.is_some_and(|p| p < alpha);
     if change_pct.abs() < 2.0 || !sig {
         if change_pct.abs() >= 5.0 && !sig {
             return (
                 ComparisonClass::Inconclusive,
                 Some(change_pct),
                 p_val,
-                "delta >= 5% but statistically insignificant (p >= 0.05)".to_owned(),
+                format!("delta >= 5% but statistically insignificant (p >= {alpha:.2})"),
             );
         }
         return (

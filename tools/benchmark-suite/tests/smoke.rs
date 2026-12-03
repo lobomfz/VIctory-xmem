@@ -34,7 +34,16 @@ fn cpu_smoke_suite_passes_correctness_and_reports_gpu_unsupported() {
         .iter()
         .filter(|b| !b.is_gpu && b.status == BenchStatus::Passed)
         .count();
-    assert!(cpu_passed >= 9, "expected all CPU suites to run and pass, got {cpu_passed}");
+    assert!(cpu_passed >= 10, "expected real CPU suites to run and pass, got {cpu_passed}");
+
+    let cluster_dxil = report
+        .benchmarks
+        .iter()
+        .find(|b| b.name == "shaders/guest_load_clusters")
+        .and_then(|b| b.extra.get("dxil_bytes"))
+        .and_then(|s| s.parse::<usize>().ok())
+        .expect("shaders/guest_load_clusters reports dxil_bytes");
+    assert!(cluster_dxil > 64);
 
     for b in &report.benchmarks {
         let windows_only_com = matches!(

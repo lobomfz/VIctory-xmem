@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use victory_benchmark_suite::adapters::xmem::XmemAdapter;
 use victory_benchmark_suite::compare::{
-    CompareOptions, compare_forks, compare_reports, compare_revisions,
+    CompareOptions, compare_flags, compare_forks, compare_pr, compare_reports, compare_revisions,
 };
 use victory_benchmark_suite::env::{detect_environment, timestamp_utc_now};
 use victory_benchmark_suite::protocol::{
@@ -13,6 +13,7 @@ use victory_benchmark_suite::protocol::{
 use victory_benchmark_suite::report::{
     print_comparison_summary, print_run_summary, write_comparison_artifacts, write_run_artifacts,
 };
+use victory_benchmark_suite::sensitivity::run_sensitivity_suite;
 use victory_benchmark_suite::{RunOptions, run_all};
 
 #[derive(Parser)]
@@ -24,6 +25,18 @@ struct Cli {
     /// Repository root path (supplied automatically by `./tools/benchmark-suite/run`).
     #[arg(long, global = true)]
     repo_root: Option<PathBuf>,
+
+    /// Benchmark a pull request against its merge-base (e.g. `--pr 305`).
+    #[arg(long, value_name = "NUMBER")]
+    pr: Option<u64>,
+
+    /// GitHub repository for PR metadata lookup (`owner/repo`).
+    #[arg(long, default_value = "lobomfz/VIctory-xmem")]
+    pr_repo: String,
+
+    /// Disable automatic activation of opt-in flags detected in a PR diff.
+    #[arg(long)]
+    no_auto_flags: bool,
 
     /// Comma-separated list of suites to execute (default: all).
     #[arg(long, global = true, value_name = "SUITES")]
@@ -53,6 +66,26 @@ struct Cli {
     #[arg(long, global = true)]
     warmup: Option<usize>,
 
+    /// Number of A/B/B/A blocks for comparisons (default: 1 in quick, 2 otherwise).
+    #[arg(long, global = true)]
+    blocks: Option<usize>,
+
+    /// Extra environment variable (`KEY=VAL`) passed to baseline runs.
+    #[arg(long = "base-env", global = true, value_name = "KEY=VAL")]
+    base_env: Vec<String>,
+
+    /// Extra environment variable (`KEY=VAL`) passed to candidate runs.
+    #[arg(long = "cand-env", global = true, value_name = "KEY=VAL")]
+    cand_env: Vec<String>,
+
+    /// Cargo feature flags for baseline build.
+    #[arg(long, global = true)]
+    base_features: Option<String>,
+
+    /// Cargo feature flags for candidate build.
+    #[arg(long, global = true)]
+    cand_features: Option<String>,
+
     /// Output directory for summary.md, results.json, frametimes.csv, analysis.md, report.html.
     #[arg(long, global = true)]
     out: Option<PathBuf>,
@@ -75,12 +108,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Compare two git revisions using isolated worktrees and interleaved runs.
+    /// Compare two git revisions using isolated worktrees and A/B/B/A execution.
     Compare(CompareArgs),
+    /// Compare feature/env flags on the current revision (A/B/B/A).
+    CompareFlags,
     /// Compare two local fork checkouts implementing the benchmark protocol.
     CompareForks(CompareForksArgs),
     /// Compare two previously generated results.json reports offline.
     CompareJson(CompareJsonArgs),
+    /// Verify benchmark sensitivity using controlled real-code regressions/improvements.
+    VerifySensitivity,
     /// Print detected host CPU/GPU/driver/toolchain environment.
     Env,
     /// List available suites and workload versions.
@@ -91,8 +128,8 @@ enum Cmd {
 struct CompareArgs {
     baseline: String,
     candidate: String,
-    #[arg(long, default_value_t = 2)]
-    rounds: usize,
+    #[arg(long)]
+    rounds: Option<usize>,
     #[arg(long)]
     keep_worktrees: bool,
 }
@@ -101,14 +138,37 @@ struct CompareArgs {
 struct CompareForksArgs {
     fork_a: PathBuf,
     fork_b: PathBuf,
-    #[arg(long, default_value_t = 2)]
-    rounds: usize,
+    #[arg(long)]
+    rounds: Option<usize>,
 }
 
 #[derive(Args)]
 struct CompareJsonArgs {
     baseline_json: PathBuf,
     candidate_json: PathBuf,
+}
+
+fn parse_kv_pairs(raw: &[String]) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let Some((k, v)) = item.split_once('=') else {
+            bail!("invalid KEY=VAL pair `{item}`");
+        };
+        if k.trim().is_empty() {
+            bail!("empty key in `{item}`");
+        }
+        out.push((k.trim().to_owned(), v.to_owned()));
+    }
+    Ok(out)
+}
+
+fn parse_features(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn parse_suites(raw: Option<&str>) -> Result<Vec<SuiteId>> {
@@ -184,6 +244,30 @@ fn print_suites() {
     }
 }
 
+fn build_compare_opts(
+    cli: &Cli,
+    suites: Vec<SuiteId>,
+    profile: Profile,
+    rounds_override: Option<usize>,
+    keep_worktrees: bool,
+) -> Result<CompareOptions> {
+    let default_blocks = if profile == Profile::Quick { 1 } else { 2 };
+    let blocks = rounds_override.or(cli.blocks).unwrap_or(default_blocks).max(1);
+    Ok(CompareOptions {
+        suites,
+        profile,
+        cpu_only: cli.cpu_only,
+        rounds: blocks,
+        seed: cli.seed,
+        warmup_override: cli.warmup,
+        keep_worktrees,
+        base_env: parse_kv_pairs(&cli.base_env)?,
+        cand_env: parse_kv_pairs(&cli.cand_env)?,
+        base_features: parse_features(cli.base_features.as_deref()),
+        cand_features: parse_features(cli.cand_features.as_deref()),
+    })
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if cli.list || matches!(cli.cmd, Some(Cmd::List)) {
@@ -195,13 +279,32 @@ fn main() -> Result<()> {
     let suites = parse_suites(cli.suite.as_deref())?;
     let profile = resolve_profile(&cli)?;
 
+    if let Some(pr_num) = cli.pr {
+        let copts = build_compare_opts(&cli, suites, profile, None, false)?;
+        let comp = compare_pr(&repo_root, pr_num, &cli.pr_repo, !cli.no_auto_flags, copts)?;
+        print_comparison_summary(&comp);
+        let out_dir = cli
+            .out
+            .clone()
+            .unwrap_or_else(|| default_out_dir(&repo_root, &format!("pr-{pr_num}")));
+        write_comparison_artifacts(&out_dir, &comp)?;
+        println!("\nArtifacts written to {}", out_dir.display());
+        if !comp.compatible {
+            bail!("incompatible PR comparison: {:?}", comp.incompatibility_reason);
+        }
+        return Ok(());
+    }
+
     match &cli.cmd {
         Some(Cmd::Env) => {
             let (env, gpu) = detect_environment(&repo_root, cli.cpu_only);
             println!("OS/Arch:    {} {}", env.os, env.arch);
             println!("CPU:        {} ({} cores)", env.cpu_model, env.cpu_cores);
             if let Some(ram) = env.total_ram_bytes {
-                println!("RAM:        {:.1} GiB", ram as f64 / (1024.0 * 1024.0 * 1024.0));
+                println!(
+                    "RAM:        {:.1} GiB",
+                    ram as f64 / (1024.0 * 1024.0 * 1024.0)
+                );
             }
             println!(
                 "GPU:        {} ({} / {}, available={})",
@@ -210,19 +313,55 @@ fn main() -> Result<()> {
             println!("Driver:     {}", env.driver_info);
             println!("GPU reason: {}", gpu.reason);
             println!("Compiler:   {} ({})", env.rustc_version, env.build_profile);
-            println!("Git:        {} ({}, dirty={})", env.git_commit, env.git_branch, env.git_dirty);
+            println!(
+                "Git:        {} ({}, dirty={})",
+                env.git_commit, env.git_branch, env.git_dirty
+            );
+            Ok(())
+        }
+        Some(Cmd::VerifySensitivity) => {
+            let cases = run_sensitivity_suite()?;
+            println!(
+                "{:<42} {:>10} {:>10} {:<26} Result",
+                "Sensitivity Case", "Change", "p-value", "Observed"
+            );
+            println!("{}", "-".repeat(100));
+            let mut all_ok = true;
+            for c in &cases {
+                all_ok &= c.passed;
+                println!(
+                    "{:<42} {:>9} {:>10} {:<26} {}",
+                    c.name,
+                    c.change_pct
+                        .map_or_else(|| "-".to_owned(), |v| format!("{v:+.2}%")),
+                    c.p_value
+                        .map_or_else(|| "-".to_owned(), |v| format!("{v:.4}")),
+                    c.observed.as_str(),
+                    if c.passed { "PASS" } else { "FAIL" }
+                );
+            }
+            if !all_ok {
+                bail!("one or more controlled sensitivity checks failed");
+            }
+            Ok(())
+        }
+        Some(Cmd::CompareFlags) => {
+            let copts = build_compare_opts(&cli, suites, profile, None, false)?;
+            if copts.base_env == copts.cand_env && copts.base_features == copts.cand_features {
+                bail!("compare-flags requires --base-env/--cand-env or --base-features/--cand-features");
+            }
+            let comp = compare_flags(&repo_root, &copts)?;
+            print_comparison_summary(&comp);
+            let out_dir = cli
+                .out
+                .clone()
+                .unwrap_or_else(|| default_out_dir(&repo_root, "compare-flags"));
+            write_comparison_artifacts(&out_dir, &comp)?;
+            println!("\nArtifacts written to {}", out_dir.display());
             Ok(())
         }
         Some(Cmd::Compare(args)) => {
-            let copts = CompareOptions {
-                suites,
-                profile,
-                cpu_only: cli.cpu_only,
-                rounds: args.rounds.max(1),
-                seed: cli.seed,
-                warmup_override: cli.warmup,
-                keep_worktrees: args.keep_worktrees,
-            };
+            let copts = build_compare_opts(&cli, suites, profile, args.rounds, args.keep_worktrees)?;
             let comp = compare_revisions(&repo_root, &args.baseline, &args.candidate, &copts)?;
             print_comparison_summary(&comp);
             let out_dir = cli
@@ -237,15 +376,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Cmd::CompareForks(args)) => {
-            let copts = CompareOptions {
-                suites,
-                profile,
-                cpu_only: cli.cpu_only,
-                rounds: args.rounds.max(1),
-                seed: cli.seed,
-                warmup_override: cli.warmup,
-                keep_worktrees: false,
-            };
+            let copts = build_compare_opts(&cli, suites, profile, args.rounds, false)?;
             let comp = compare_forks(&repo_root, &args.fork_a, &args.fork_b, &copts)?;
             print_comparison_summary(&comp);
             let out_dir = cli
@@ -255,7 +386,10 @@ fn main() -> Result<()> {
             write_comparison_artifacts(&out_dir, &comp)?;
             println!("\nArtifacts written to {}", out_dir.display());
             if !comp.compatible {
-                bail!("incompatible fork comparison: {:?}", comp.incompatibility_reason);
+                bail!(
+                    "incompatible fork comparison: {:?}",
+                    comp.incompatibility_reason
+                );
             }
             Ok(())
         }

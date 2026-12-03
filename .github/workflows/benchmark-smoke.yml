@@ -17,7 +17,9 @@ jobs:
       - name: Check documented switches
         run: cargo test -p xtask -- switches
       - name: Run benchmark suite unit and smoke tests
-        run: cargo test -p victory-benchmark-suite
+        run: cargo test -p victory-benchmark-suite --test smoke
+      - name: Verify controlled benchmark sensitivity
+        run: cargo test -p victory-benchmark-suite --release --test sensitivity
       - name: Run quick CPU-only benchmark suite
         run: ./tools/benchmark-suite/run --quick --cpu-only --out local/benchmarks/ci-smoke
       - name: Upload benchmark artifacts

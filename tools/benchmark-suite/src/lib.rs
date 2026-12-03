@@ -5,8 +5,10 @@ pub mod env;
 pub mod fixtures;
 pub mod gpu_bridge;
 pub mod json;
+pub mod pr;
 pub mod protocol;
 pub mod report;
+pub mod sensitivity;
 pub mod stats;
 pub mod suites;
 

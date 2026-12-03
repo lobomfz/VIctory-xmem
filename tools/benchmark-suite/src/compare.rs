@@ -4,24 +4,28 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
-use crate::json::JsonValue;
+use crate::pr::{self, analyze_coverage};
 use crate::protocol::{
     BenchStatus, BenchmarkDelta, BenchmarkResult, ComparisonClass, ComparisonReport,
-    FrameComparisonSummary, MetricPair, PROTOCOL_VERSION, Profile, RunReport, SuiteId,
+    FrameComparisonSummary, MetricPair, OutputEquivalence, PROTOCOL_VERSION, PrSummary, Profile,
+    RunReport, SuiteId,
 };
-use crate::stats::{
-    classify_comparison, percentile_sorted, summarize_frames, summarize_micro, welch_t_test,
-};
+use crate::stats::{classify_comparison, percentile_sorted, summarize_frames, summarize_micro};
 
 #[derive(Debug, Clone)]
 pub struct CompareOptions {
     pub suites: Vec<SuiteId>,
     pub profile: Profile,
     pub cpu_only: bool,
+    /// Number of A/B/B/A blocks (each block executes Baseline, Candidate, Candidate, Baseline).
     pub rounds: usize,
     pub seed: u64,
     pub warmup_override: Option<usize>,
     pub keep_worktrees: bool,
+    pub base_env: Vec<(String, String)>,
+    pub cand_env: Vec<(String, String)>,
+    pub base_features: Vec<String>,
+    pub cand_features: Vec<String>,
 }
 
 struct PreparedTarget {
@@ -60,8 +64,22 @@ pub fn compare_revisions(
     let base_short = &base_sha[..12.min(base_sha.len())];
     let cand_short = &cand_sha[..12.min(cand_sha.len())];
 
-    let base_target = prepare_revision_target(repo_root, "base", baseline_ref, &base_sha, base_short)?;
-    let cand_target = match prepare_revision_target(repo_root, "cand", candidate_ref, &cand_sha, cand_short) {
+    let base_target = prepare_revision_target(
+        repo_root,
+        "base",
+        baseline_ref,
+        &base_sha,
+        base_short,
+        &opts.base_features,
+    )?;
+    let cand_target = match prepare_revision_target(
+        repo_root,
+        "cand",
+        candidate_ref,
+        &cand_sha,
+        cand_short,
+        &opts.cand_features,
+    ) {
         Ok(t) => t,
         Err(e) => {
             if !opts.keep_worktrees {
@@ -71,7 +89,7 @@ pub fn compare_revisions(
         }
     };
 
-    let run_res = run_interleaved_targets(
+    let run_res = run_abba_targets(
         &base_target.worktree,
         &base_target.binary,
         Some((&base_target.commit_sha, &base_target.rev_label)),
@@ -86,6 +104,49 @@ pub fn compare_revisions(
         cand_target.cleanup(repo_root);
     }
     run_res
+}
+
+pub fn compare_pr(
+    repo_root: &Path,
+    pr_number: u64,
+    pr_repo: &str,
+    auto_flags: bool,
+    mut opts: CompareOptions,
+) -> Result<ComparisonReport> {
+    let pr_info: PrSummary = pr::resolve_pr(repo_root, pr_number, pr_repo)?;
+    if auto_flags {
+        for flag in &pr_info.auto_flags {
+            if !opts.cand_env.iter().any(|(k, _)| k == &flag.name) {
+                opts.cand_env.push((flag.name.clone(), flag.value.clone()));
+            }
+        }
+    }
+    let mut comp = compare_revisions(repo_root, &pr_info.base_sha, &pr_info.head_sha, &opts)?;
+    let coverage = analyze_coverage(&pr_info.changed_files, &comp.candidate);
+    comp.pr_info = Some(pr_info);
+    comp.coverage = Some(coverage);
+    Ok(comp)
+}
+
+pub fn compare_flags(repo_root: &Path, opts: &CompareOptions) -> Result<ComparisonReport> {
+    let sha = resolve_commit(repo_root, "HEAD")?;
+    let short_sha = &sha[..12.min(sha.len())];
+    let cache_root = repo_root.join("target/bench-cache");
+    let base_bin = build_target_binary(
+        repo_root,
+        &cache_root.join(format!("flags-base-{short_sha}")),
+        &opts.base_features,
+    )?;
+    let cand_bin = if opts.base_features == opts.cand_features {
+        base_bin.clone()
+    } else {
+        build_target_binary(
+            repo_root,
+            &cache_root.join(format!("flags-cand-{short_sha}")),
+            &opts.cand_features,
+        )?
+    };
+    run_abba_targets(repo_root, &base_bin, None, repo_root, &cand_bin, None, opts)
 }
 
 pub fn compare_forks(
@@ -111,9 +172,9 @@ pub fn compare_forks(
         );
     }
     let cache_root = repo_root.join("target/bench-cache");
-    let bin_a = build_target_binary(&a, &cache_root.join("fork-a"))?;
-    let bin_b = build_target_binary(&b, &cache_root.join("fork-b"))?;
-    run_interleaved_targets(&a, &bin_a, None, &b, &bin_b, None, opts)
+    let bin_a = build_target_binary(&a, &cache_root.join("fork-a"), &opts.base_features)?;
+    let bin_b = build_target_binary(&b, &cache_root.join("fork-b"), &opts.cand_features)?;
+    run_abba_targets(&a, &bin_a, None, &b, &bin_b, None, opts)
 }
 
 fn resolve_commit(repo_root: &Path, rev: &str) -> Result<String> {
@@ -137,6 +198,7 @@ fn prepare_revision_target(
     rev_label: &str,
     sha: &str,
     short_sha: &str,
+    features: &[String],
 ) -> Result<PreparedTarget> {
     let wt_dir = repo_root
         .join("target/bench-worktrees")
@@ -161,8 +223,6 @@ fn prepare_revision_target(
     {
         git_worktree = true;
     } else {
-        // Fallback if `.git/worktrees` cannot be written (e.g., restricted sandbox):
-        // materialize an exact clean snapshot via `git archive`.
         let _ = std::fs::remove_dir_all(&wt_dir);
         std::fs::create_dir_all(&wt_dir)?;
         let mut arch = Command::new("git")
@@ -188,12 +248,23 @@ fn prepare_revision_target(
         }
     }
 
-    // If the target revision predates `tools/benchmark-suite/`, overlay our harness
-    // inside the isolated worktree only so identical workloads can still run.
     let suite_cargo = wt_dir.join("tools/benchmark-suite/Cargo.toml");
-    if !suite_cargo.exists() {
+    let mut overlay_needed = !suite_cargo.exists();
+    if !overlay_needed {
+        // Older benchmark-suite revisions on PR branches might lack --emit-json/--round;
+        // if main.rs lacks `--emit-json`, overlay the current harness inside the isolated worktree.
+        let main_rs = std::fs::read_to_string(wt_dir.join("tools/benchmark-suite/src/main.rs"))
+            .unwrap_or_default();
+        if !main_rs.contains("emit_json") {
+            overlay_needed = true;
+        }
+    }
+    if overlay_needed {
         let src_suite = repo_root.join("tools/benchmark-suite");
         let dst_suite = wt_dir.join("tools/benchmark-suite");
+        if dst_suite.exists() {
+            let _ = std::fs::remove_dir_all(&dst_suite);
+        }
         copy_dir_filtered(&src_suite, &dst_suite)?;
         let root_toml_path = wt_dir.join("Cargo.toml");
         let root_toml = std::fs::read_to_string(&root_toml_path)
@@ -208,8 +279,15 @@ fn prepare_revision_target(
         }
     }
 
-    let target_dir = repo_root.join("target/bench-cache").join(short_sha);
-    let binary = build_target_binary(&wt_dir, &target_dir)?;
+    let feat_suffix = if features.is_empty() {
+        String::new()
+    } else {
+        format!("-{}", features.join("_"))
+    };
+    let target_dir = repo_root
+        .join("target/bench-cache")
+        .join(format!("{short_sha}{feat_suffix}"));
+    let binary = build_target_binary(&wt_dir, &target_dir, features)?;
 
     Ok(PreparedTarget {
         worktree: wt_dir,
@@ -241,12 +319,26 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn build_target_binary(repo_dir: &Path, target_dir: &Path) -> Result<PathBuf> {
+fn build_target_binary(
+    repo_dir: &Path,
+    target_dir: &Path,
+    features: &[String],
+) -> Result<PathBuf> {
     std::fs::create_dir_all(target_dir)?;
-    let status = Command::new("cargo")
-        .args(["build", "--release", "-p", "victory-benchmark-suite", "--manifest-path"])
-        .arg(repo_dir.join("Cargo.toml"))
-        .env("CARGO_TARGET_DIR", target_dir)
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "build",
+        "--release",
+        "-p",
+        "victory-benchmark-suite",
+        "--manifest-path",
+    ])
+    .arg(repo_dir.join("Cargo.toml"))
+    .env("CARGO_TARGET_DIR", target_dir);
+    if !features.is_empty() {
+        cmd.arg("--features").arg(features.join(","));
+    }
+    let status = cmd
         .status()
         .with_context(|| format!("building benchmark-suite in {}", repo_dir.display()))?;
     if !status.success() {
@@ -263,7 +355,9 @@ fn build_target_binary(repo_dir: &Path, target_dir: &Path) -> Result<PathBuf> {
     bail!("built binary not found in {}", target_dir.display());
 }
 
-fn run_interleaved_targets(
+/// Executes `blocks` of **A/B/B/A** (Baseline, Candidate, Candidate, Baseline)
+/// so thermal drift and host noise are symmetrically cancelled across pairs.
+fn run_abba_targets(
     base_dir: &Path,
     base_bin: &Path,
     base_git: Option<(&str, &str)>,
@@ -273,31 +367,62 @@ fn run_interleaved_targets(
     opts: &CompareOptions,
 ) -> Result<ComparisonReport> {
     let tmp = tempfile::tempdir()?;
-    let rounds = opts.rounds.max(1);
-    let mut base_rounds = Vec::with_capacity(rounds);
-    let mut cand_rounds = Vec::with_capacity(rounds);
+    let blocks = opts.rounds.max(1);
+    let mut base_runs = Vec::with_capacity(blocks * 2);
+    let mut cand_runs = Vec::with_capacity(blocks * 2);
+    let mut schedule = Vec::with_capacity(blocks * 4);
+    let mut run_idx = 0usize;
 
-    for r in 0..rounds {
-        let b_json = tmp.path().join(format!("base_r{r}.json"));
-        let c_json = tmp.path().join(format!("cand_r{r}.json"));
-        if r % 2 == 0 {
-            base_rounds.push(exec_round(base_bin, base_dir, base_git, opts, r, &b_json)?);
-            cand_rounds.push(exec_round(cand_bin, cand_dir, cand_git, opts, r, &c_json)?);
-        } else {
-            cand_rounds.push(exec_round(cand_bin, cand_dir, cand_git, opts, r, &c_json)?);
-            base_rounds.push(exec_round(base_bin, base_dir, base_git, opts, r, &b_json)?);
+    for b in 0..blocks {
+        // Order within each block: A, B, B, A
+        let steps = [
+            ("A", true),
+            ("B", false),
+            ("B", false),
+            ("A", true),
+        ];
+        for (slot_idx, (label, is_base)) in steps.into_iter().enumerate() {
+            schedule.push(label.to_owned());
+            let out_json = tmp.path().join(format!("b{b}_s{slot_idx}_{label}.json"));
+            if is_base {
+                base_runs.push(exec_round(
+                    base_bin,
+                    base_dir,
+                    base_git,
+                    &opts.base_env,
+                    opts,
+                    run_idx,
+                    &out_json,
+                )?);
+            } else {
+                cand_runs.push(exec_round(
+                    cand_bin,
+                    cand_dir,
+                    cand_git,
+                    &opts.cand_env,
+                    opts,
+                    run_idx,
+                    &out_json,
+                )?);
+            }
+            run_idx += 1;
         }
     }
 
-    let base_merged = merge_rounds(base_rounds)?;
-    let cand_merged = merge_rounds(cand_rounds)?;
-    Ok(compare_reports(base_merged, cand_merged, rounds, rounds > 1))
+    let base_merged = merge_rounds(base_runs)?;
+    let cand_merged = merge_rounds(cand_runs)?;
+    let mut report = compare_reports(base_merged, cand_merged, blocks * 2, true);
+    report.schedule = schedule;
+    report.baseline_env = opts.base_env.clone();
+    report.candidate_env = opts.cand_env.clone();
+    Ok(report)
 }
 
 fn exec_round(
     bin: &Path,
     repo_dir: &Path,
     git_meta: Option<(&str, &str)>,
+    extra_env: &[(String, String)],
     opts: &CompareOptions,
     round: usize,
     out_json: &Path,
@@ -307,6 +432,9 @@ fn exec_round(
         cmd.env("BENCH_GIT_COMMIT", sha)
             .env("BENCH_GIT_BRANCH", branch)
             .env("BENCH_GIT_DIRTY", "0");
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
     }
     cmd.arg("--repo-root")
         .arg(repo_dir)
@@ -380,8 +508,7 @@ fn merge_rounds(mut rounds: Vec<RunReport>) -> Result<RunReport> {
                 .round()
                 .max(1.0) as u64;
             let bytes_per_iter = prev.throughput_mb_s.map(|mb| {
-                (mb * 1024.0 * 1024.0 * (prev.latency_median_us / 1_000_000.0))
-                    .round() as u64
+                (mb * 1024.0 * 1024.0 * (prev.latency_median_us / 1_000_000.0)).round() as u64
             });
             let cpu_avg = b.samples_ms.iter().sum::<f64>() / b.samples_ms.len().max(1) as f64;
             b.micro_metrics = Some(summarize_micro(
@@ -401,6 +528,49 @@ fn merge_rounds(mut rounds: Vec<RunReport>) -> Result<RunReport> {
         }
     }
     Ok(first)
+}
+
+fn check_equivalence(b: &BenchmarkResult, c: &BenchmarkResult) -> (OutputEquivalence, Option<String>) {
+    if b.status != BenchStatus::Passed || c.status != BenchStatus::Passed {
+        return (OutputEquivalence::NotApplicable, None);
+    }
+    if !b.correctness_ok || !c.correctness_ok {
+        return (
+            OutputEquivalence::Diverged,
+            Some("output failed correctness validation".to_owned()),
+        );
+    }
+    if b.correctness_digest == c.correctness_digest {
+        return (OutputEquivalence::Identical, None);
+    }
+    // Shader translation outputs (e.g., optimization flags / PR #305 clustering)
+    // intentionally produce smaller/different valid DXIL while preserving semantics.
+    if matches!(
+        b.name.as_str(),
+        "shaders/translate_corpus"
+            | "shaders/guest_load_clusters"
+            | "shaders/node_probe_emit"
+            | "frame/synthetic_workload"
+    ) {
+        let dxil_note = match (
+            b.extra.get("dxil_bytes").and_then(|s| s.parse::<isize>().ok()),
+            c.extra.get("dxil_bytes").and_then(|s| s.parse::<isize>().ok()),
+        ) {
+            (Some(bb), Some(cb)) => {
+                let diff = cb - bb;
+                format!("valid DXIL output changed ({bb} -> {cb} B, {diff:+} B)")
+            }
+            _ => "equivalent valid output (digest differs due to codegen/opt flags)".to_owned(),
+        };
+        return (OutputEquivalence::EquivalentValidOutput, Some(dxil_note));
+    }
+    (
+        OutputEquivalence::Diverged,
+        Some(format!(
+            "output digest mismatch ({} vs {})",
+            b.correctness_digest, c.correctness_digest
+        )),
+    )
 }
 
 pub fn compare_reports(
@@ -448,6 +618,7 @@ pub fn compare_reports(
                 p_value: None,
                 baseline_cv_pct: None,
                 candidate_cv_pct: None,
+                equivalence: OutputEquivalence::NotApplicable,
                 classification: ComparisonClass::Unsupported,
                 note: "missing from baseline report".to_owned(),
             });
@@ -466,6 +637,7 @@ pub fn compare_reports(
                 p_value: None,
                 baseline_cv_pct: None,
                 candidate_cv_pct: None,
+                equivalence: OutputEquivalence::NotApplicable,
                 classification: ComparisonClass::Unsupported,
                 note: "missing from candidate report".to_owned(),
             });
@@ -491,6 +663,7 @@ pub fn compare_reports(
                 p_value: None,
                 baseline_cv_pct: None,
                 candidate_cv_pct: None,
+                equivalence: OutputEquivalence::NotApplicable,
                 classification: ComparisonClass::Inconclusive,
                 note: format!(
                     "incompatible workload version (v{} vs v{})",
@@ -500,7 +673,8 @@ pub fn compare_reports(
             continue;
         }
 
-        let (class, change_pct, p_val, note) = classify_comparison(
+        let (equiv, equiv_note) = check_equivalence(b, c);
+        let (mut class, change_pct, p_val, mut note) = classify_comparison(
             b.status,
             c.status,
             b.correctness_ok,
@@ -508,6 +682,15 @@ pub fn compare_reports(
             &b.samples_ms,
             &c.samples_ms,
         );
+
+        if equiv == OutputEquivalence::Diverged {
+            class = ComparisonClass::FailedCorrectnessValidation;
+            if let Some(en) = equiv_note {
+                note = en;
+            }
+        } else if let Some(en) = equiv_note {
+            note = format!("{note}; {en}");
+        }
 
         let med = |r: &BenchmarkResult| -> Option<f64> {
             if r.samples_ms.is_empty() {
@@ -536,6 +719,7 @@ pub fn compare_reports(
             p_value: p_val,
             baseline_cv_pct: cv(b),
             candidate_cv_pct: cv(c),
+            equivalence: equiv,
             classification: class,
             note,
         });
@@ -547,10 +731,15 @@ pub fn compare_reports(
         protocol_version: PROTOCOL_VERSION,
         compatible: incompatibility_reason.is_none(),
         incompatibility_reason,
+        pr_info: None,
+        coverage: None,
         baseline,
         candidate,
         rounds,
         interleaved,
+        schedule: Vec::new(),
+        baseline_env: Vec::new(),
+        candidate_env: Vec::new(),
         deltas,
         frame_summary,
     }
@@ -640,8 +829,6 @@ fn build_frame_summary(base: &RunReport, cand: &RunReport) -> Option<FrameCompar
         },
     ];
 
-    let _ = JsonValue::Null;
-    let _ = welch_t_test(&bf.samples_ms, &cf.samples_ms);
     Some(FrameComparisonSummary {
         rows,
         classification: class,

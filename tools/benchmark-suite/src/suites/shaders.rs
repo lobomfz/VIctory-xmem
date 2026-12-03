@@ -3,13 +3,14 @@ use std::time::Instant;
 
 use crate::adapter::AdapterOutcome;
 use crate::env::current_rss_bytes;
-use crate::fixtures::{guard_run_isa, synthetic_shader_corpus};
+use crate::fixtures::{guest_load_cluster_container, guard_run_isa, synthetic_shader_corpus};
 use crate::protocol::{BenchmarkResult, SuiteId};
 use crate::suites::{RunCtx, make_error_result, make_micro_result, make_unsupported_result};
 
 pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
     vec![
         bench_translate_corpus(ctx),
+        bench_guest_load_clusters(ctx),
         bench_structurise_guard_runs(ctx),
         bench_node_probe_emit(ctx),
         bench_gpu_execute(ctx),
@@ -96,7 +97,7 @@ fn bench_translate_corpus(ctx: &RunCtx<'_>) -> BenchmarkResult {
     let ops = (corpus.items.len() * repeats) as u64;
     let avg_compile = samples_ms.iter().sum::<f64>() / samples_ms.len().max(1) as f64;
 
-    make_micro_result(
+    let mut res = make_micro_result(
         SuiteId::Shaders,
         "shaders/translate_corpus",
         ctx.seed,
@@ -116,7 +117,96 @@ fn bench_translate_corpus(ctx: &RunCtx<'_>) -> BenchmarkResult {
         None,
         current_rss_bytes(),
         None,
-    )
+    );
+    res.extra
+        .insert("dxil_bytes".to_owned(), (total_dxil_bytes / repeats as u64).to_string());
+    res
+}
+
+fn bench_guest_load_clusters(ctx: &RunCtx<'_>) -> BenchmarkResult {
+    let init_t = Instant::now();
+    let container = guest_load_cluster_container();
+    let (warmup, measured, repeats) = ctx.micro_counts(4, 16, 40);
+    let init_ms = init_t.elapsed().as_secs_f64() * 1000.0;
+
+    for _ in 0..warmup {
+        if let Err(e) = ctx.adapter.translate_shader(&container) {
+            return make_error_result(
+                SuiteId::Shaders,
+                "shaders/guest_load_clusters",
+                ctx.seed,
+                false,
+                format!("guest_load_clusters warmup failed: {e:#}"),
+            );
+        }
+    }
+
+    let mut samples_ms = Vec::with_capacity(measured);
+    let mut expected_hash = None;
+    let mut correctness_ok = true;
+    let mut single_dxil_bytes = 0usize;
+
+    for _ in 0..measured {
+        let mut iter_hash = [0u8; 32];
+        let t = Instant::now();
+        for _ in 0..repeats {
+            match ctx.adapter.translate_shader(black_box(&container)) {
+                Ok(out) => {
+                    single_dxil_bytes = out.dxil_len;
+                    iter_hash = out.digest;
+                    if out.dxil_len < 64 {
+                        correctness_ok = false;
+                    }
+                }
+                Err(e) => {
+                    return make_error_result(
+                        SuiteId::Shaders,
+                        "shaders/guest_load_clusters",
+                        ctx.seed,
+                        false,
+                        format!("guest_load_clusters failed: {e:#}"),
+                    );
+                }
+            }
+        }
+        samples_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        if let Some(exp) = expected_hash {
+            if exp != iter_hash {
+                correctness_ok = false;
+            }
+        } else {
+            expected_hash = Some(iter_hash);
+        }
+    }
+
+    let avg_compile = samples_ms.iter().sum::<f64>() / samples_ms.len().max(1) as f64;
+    let digest = expected_hash
+        .map(|h| blake3::Hash::from(h).to_hex()[..16].to_owned())
+        .unwrap_or_default();
+    let mut res = make_micro_result(
+        SuiteId::Shaders,
+        "shaders/guest_load_clusters",
+        ctx.seed,
+        false,
+        init_ms,
+        avg_compile,
+        warmup,
+        samples_ms,
+        repeats as u64,
+        Some((single_dxil_bytes * repeats) as u64),
+        correctness_ok,
+        digest,
+        (!correctness_ok).then(|| "guest_load_clusters DXIL validation failed".to_owned()),
+        None,
+        None,
+        None,
+        None,
+        current_rss_bytes(),
+        None,
+    );
+    res.extra
+        .insert("dxil_bytes".to_owned(), single_dxil_bytes.to_string());
+    res
 }
 
 fn bench_structurise_guard_runs(ctx: &RunCtx<'_>) -> BenchmarkResult {
@@ -253,7 +343,7 @@ fn bench_node_probe_emit(ctx: &RunCtx<'_>) -> BenchmarkResult {
     let digest = expected
         .map(|h| blake3::Hash::from(h).to_hex()[..16].to_owned())
         .unwrap_or_default();
-    make_micro_result(
+    let mut res = make_micro_result(
         SuiteId::Shaders,
         "shaders/node_probe_emit",
         ctx.seed,
@@ -273,7 +363,12 @@ fn bench_node_probe_emit(ctx: &RunCtx<'_>) -> BenchmarkResult {
         None,
         current_rss_bytes(),
         None,
-    )
+    );
+    res.extra.insert(
+        "dxil_bytes".to_owned(),
+        (bytes / repeats.max(1)).to_string(),
+    );
+    res
 }
 
 fn bench_gpu_execute(ctx: &RunCtx<'_>) -> BenchmarkResult {

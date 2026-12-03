@@ -187,15 +187,19 @@ standalone Rust benchmark suite in [tools/benchmark-suite/](tools/benchmark-suit
 
 ```sh
 ./tools/benchmark-suite/run
+./tools/benchmark-suite/run --pr 305
 ./tools/benchmark-suite/run compare main HEAD
+./tools/benchmark-suite/run compare-flags --base-env VICTORY_SHADER_OPT=0 --cand-env VICTORY_SHADER_OPT=63 --suite shaders
 ./tools/benchmark-suite/run --suite shaders --cpu-only --quick
 ```
 
 It exercises real production implementations (shader translation, texture
 layout/detile streaming, BVH traversal, D3D12.X descriptor heaps, `XTaskQueue`
 and fences, residency/mapping policies, and a multi-subsystem synthetic frame
-workload), validates correctness, and generates `summary.md`, `results.json`,
-`frametimes.csv`, `analysis.md`, and `report.html`.
+workload) using interleaved **A/B/B/A** runs, auto-activates PR opt-in flags,
+checks output equivalence, explicitly reports missing PR test coverage, and
+generates `summary.md`, `results.json`, `frametimes.csv`, `analysis.md`, and
+`report.html`.
 
 ## Diagnostics and development
 

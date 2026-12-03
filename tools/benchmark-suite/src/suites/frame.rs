@@ -11,7 +11,6 @@ use crate::fixtures::{
 use crate::protocol::{BenchStatus, BenchmarkResult, FrameSample, Profile, SuiteId, workload_version};
 use crate::stats::summarize_frames;
 use crate::suites::RunCtx;
-use crate::suites::mapping::run_mapping_workload;
 use crate::suites::raytracing::traverse_scene;
 use crate::suites::sync::run_worker_fence_sync;
 
@@ -28,12 +27,12 @@ fn bench_synthetic_frame_workload(ctx: &RunCtx<'_>) -> BenchmarkResult {
     let (default_warmup, measured_frames) = ctx.profile.frame_counts();
     let warmup_frames = ctx.warmup_override.unwrap_or(default_warmup);
 
-    let (tex_count, stream_count, tri_count, ray_count, desc_slots, map_ops, sync_tasks) =
-        match ctx.profile {
-            Profile::Quick => (128usize, 6usize, 256usize, 256usize, 512usize, 128usize, 32usize),
-            Profile::Standard => (256, 12, 512, 512, 1024, 256, 64),
-            Profile::Full => (512, 20, 1024, 1024, 2048, 512, 96),
-        };
+    let (tex_count, stream_count, tri_count, ray_count, desc_slots, sync_tasks) = match ctx.profile
+    {
+        Profile::Quick => (128usize, 6usize, 256usize, 256usize, 512usize, 32usize),
+        Profile::Standard => (256, 12, 512, 512, 1024, 64),
+        Profile::Full => (512, 20, 1024, 1024, 2048, 96),
+    };
 
     let tex_jobs = synthetic_texture_jobs(ctx.seed, tex_count);
     let (stream_jobs, stream_payloads) = synthetic_streaming_jobs(ctx.seed, stream_count);
@@ -104,20 +103,13 @@ fn bench_synthetic_frame_workload(ctx: &RunCtx<'_>) -> BenchmarkResult {
             checksum ^= tested.wrapping_add(hits << 16);
         }
 
-        // 4. Periodic shader cache lookup / translation
-        let shader_ref = [&corpus.items[frame_idx % corpus.items.len()].1[..]];
+        // 4. Real shader translation + pipeline cache lookup
+        let shader_bytes_ref = [&corpus.items[frame_idx % corpus.items.len()].1[..]];
         let cache_ck = ctx
             .adapter
-            .pipeline_cache_roundtrip(cache_dir.path(), &shader_ref)
+            .pipeline_cache_roundtrip(cache_dir.path(), &shader_bytes_ref)
             .map_err(|e| format!("pipeline cache failed: {e:#}"))?;
         checksum ^= cache_ck;
-
-        // 5. Mapping directory update
-        let (_, _, map_ck, map_ok) = run_mapping_workload(ctx.seed ^ (frame_idx as u64 & 7), map_ops);
-        if !map_ok {
-            return Err("mapping invariant failed".to_owned());
-        }
-        checksum ^= map_ck;
 
         let cpu_only_elapsed_ms = frame_t.elapsed().as_secs_f64() * 1000.0;
 

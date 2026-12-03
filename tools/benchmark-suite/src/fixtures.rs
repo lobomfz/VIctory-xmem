@@ -262,14 +262,50 @@ pub fn synthetic_shader_corpus() -> SyntheticShaderCorpus {
         None,
     );
 
+    let guest_clusters = guest_load_cluster_container();
+
     SyntheticShaderCorpus {
         items: vec![
             ("alu_exec_masks", alu),
             ("dependent_buffer_loads", dep),
             ("descriptor_waterfall", waterfall),
             ("wave64_store", wave64),
+            ("guest_load_clusters", guest_clusters),
         ],
     }
+}
+
+/// Builds a real FSPX compute shader containing 8 consecutive same-page
+/// 40-bit guest-memory `global_load_dword`s at 64-byte-aligned addresses
+/// accumulated into a root UAV store, exercising guest-address lowering and
+/// PR #305's `VICTORY_CLUSTER_GUEST_LOADS` coalescing pass.
+pub fn guest_load_cluster_container() -> Vec<u8> {
+    let mut words = vec![
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (UAV)
+        0x3404_0086, // v_lshlrev_b32 v2, 6, v0 (64B-aligned low guest addr)
+        0x7E06_0284, // v_mov_b32 v3, 4 (high bits inside [4G, 128G))
+    ];
+    for i in 0..8u32 {
+        let offset = i * 4;
+        let dst = 4 + i;
+        // global_load_dword v[dst], v[2:3], off offset:offset
+        words.extend([0xDC30_8000 | offset, (dst << 24) | 0x007D_0002]);
+    }
+    words.push(0xBF8C_0070); // s_waitcnt vmcnt(0) lgkmcnt(0)
+    for i in 5..12u32 {
+        // v_add_nc_u32 v4, v[i], v4
+        words.push(0x4A08_0900 | i);
+    }
+    words.extend([
+        0x3428_0082, // v_lshlrev_b32 v20, 2, v0
+        0xE070_1000,
+        0x8002_0414, // buffer_store_dword v4, v20, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ]);
+    build_fspx_compute_container(&words, 2, false, Some(0), None, Some(0), None)
 }
 
 /// Generates synthetic GFX10 ISA bytes matching `guard_runs.rs` for structurisation microbenchmarks.

@@ -13,11 +13,11 @@ Agents working on performance, memory, shader translation, ray tracing, textures
 Follow these 7 steps on every performance change:
 
 1. **Identify the relevant benchmark suite** before implementing changes (`./tools/benchmark-suite/run --list` — `shaders`, `memory`, `residency`, `textures`, `raytracing`, `sync`, `descriptors`, `mapping`, `frame`).
-2. **Benchmark the baseline** before editing code (e.g., `./tools/benchmark-suite/run --suite <suite>` or save `results.json`).
+2. **Benchmark the baseline** before editing code (or compare directly with `./tools/benchmark-suite/run --pr <N>` / `./tools/benchmark-suite/run compare-flags ...`).
 3. **Implement the optimization** cleanly with minimal unrelated diffs.
-4. **Benchmark the candidate with identical settings** (use `./tools/benchmark-suite/run compare <baseline-ref> <candidate-ref>` for automated isolated worktree builds and alternating interleaved rounds).
-5. **Check correctness and performance regressions** in `summary.md`, `results.json`, and `analysis.md` (no `Failed correctness validation`, verify statistical uncertainty/CV%).
-6. **Include measured results in the PR description** (commit SHAs, hardware/OS environment, active flags, compact comparison table, and explicit synthetic vs gameplay FPS distinction).
+4. **Benchmark the candidate with identical settings** (use `./tools/benchmark-suite/run --pr <N>` or `./tools/benchmark-suite/run compare <baseline-ref> <candidate-ref>` for automated isolated worktree builds, auto-detected PR feature flags, and alternating **A/B/B/A** rounds).
+5. **Check correctness, output equivalence, and PR coverage** in `summary.md`, `results.json`, and `analysis.md` (no `Failed correctness validation` or `Diverged` output; explicitly report `Partial` or `Missing` PR coverage instead of claiming neutral performance).
+6. **Include measured results in the PR description** (commit SHAs, hardware/OS environment, active flags, compact comparison table, coverage status, and explicit synthetic vs gameplay FPS distinction).
 7. **Extend benchmark coverage** inside `tools/benchmark-suite/` whenever the affected subsystem lacks a suitable synthetic workload.
 
 ### CPU-Only Environments

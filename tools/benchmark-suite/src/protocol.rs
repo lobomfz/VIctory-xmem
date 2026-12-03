@@ -312,6 +312,82 @@ pub struct RunReport {
     pub benchmarks: Vec<BenchmarkResult>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputEquivalence {
+    Identical,
+    EquivalentValidOutput,
+    Diverged,
+    NotApplicable,
+}
+
+impl OutputEquivalence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OutputEquivalence::Identical => "identical",
+            OutputEquivalence::EquivalentValidOutput => "equivalent_valid",
+            OutputEquivalence::Diverged => "diverged",
+            OutputEquivalence::NotApplicable => "n/a",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageStatus {
+    Full,
+    Partial,
+    Missing,
+}
+
+impl CoverageStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CoverageStatus::Full => "Full",
+            CoverageStatus::Partial => "Partial",
+            CoverageStatus::Missing => "Missing coverage",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DetectedFlag {
+    pub name: String,
+    pub value: String,
+    pub source_file: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrSummary {
+    pub number: u64,
+    pub repo: String,
+    pub title: String,
+    pub url: String,
+    pub base_ref: String,
+    pub base_sha: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub changed_files: Vec<String>,
+    pub auto_flags: Vec<DetectedFlag>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileCoverage {
+    pub file: String,
+    pub covered: bool,
+    pub exercised_by: Vec<String>,
+    pub gap_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CoverageReport {
+    pub status: CoverageStatus,
+    pub code_files_total: usize,
+    pub code_files_covered: usize,
+    pub doc_files_ignored: usize,
+    pub files: Vec<FileCoverage>,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct BenchmarkDelta {
     pub suite: String,
@@ -325,6 +401,7 @@ pub struct BenchmarkDelta {
     pub p_value: Option<f64>,
     pub baseline_cv_pct: Option<f64>,
     pub candidate_cv_pct: Option<f64>,
+    pub equivalence: OutputEquivalence,
     pub classification: ComparisonClass,
     pub note: String,
 }
@@ -349,10 +426,15 @@ pub struct ComparisonReport {
     pub protocol_version: u32,
     pub compatible: bool,
     pub incompatibility_reason: Option<String>,
+    pub pr_info: Option<PrSummary>,
+    pub coverage: Option<CoverageReport>,
     pub baseline: RunReport,
     pub candidate: RunReport,
     pub rounds: usize,
     pub interleaved: bool,
+    pub schedule: Vec<String>,
+    pub baseline_env: Vec<(String, String)>,
+    pub candidate_env: Vec<(String, String)>,
     pub deltas: Vec<BenchmarkDelta>,
     pub frame_summary: Option<FrameComparisonSummary>,
 }
