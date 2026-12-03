@@ -124,6 +124,22 @@ VICTORY_CARD_PULL=
 # Also move to the card pages it was only shown, never read hot.
 VICTORY_PAGES_SEEN=
 
+# Stop a play run before the card driver's GTT limit on 16 GB APUs: one run
+# whose driver memory reaches the guard line is stopped instead of freezing
+# the desktop. Off by default.
+VICTORY_GPU_GUARD=
+
+# Steam Deck name for VICTORY_GPU_GUARD: either one enables the guard.
+VICTORY_STEAMDECK=
+
+# GTT percentage at which the guard stops the run (85 by default).
+# choices: 80|85|90
+VICTORY_GPU_GUARD_PERCENT=
+
+# RAM-pressure "full" percentage over 10 s that stops the run (40 by default).
+# choices: 20|30|40|50
+VICTORY_RAM_GUARD_STALL=
+
 # MiB of RAM left to the rest of the system; the game stutters under 12 GiB.
 # choices: 2048|4096|8192|12288
 KEEP_FREE=8192

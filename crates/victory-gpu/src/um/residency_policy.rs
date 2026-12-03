@@ -21,8 +21,13 @@ pub(super) struct Move {
 }
 
 pub(super) fn runs(mut moves: Vec<Move>, most: usize) -> Vec<(usize, usize, usize)> {
-    moves.sort_unstable_by_key(|page| std::cmp::Reverse(page.weight));
-    moves.truncate(most);
+    if most == 0 {
+        return Vec::new();
+    }
+    if moves.len() > most {
+        moves.sort_unstable_by_key(|page| std::cmp::Reverse(page.weight));
+        moves.truncate(most);
+    }
     moves.sort_unstable_by_key(|m| (m.id, m.index));
     let mut runs: Vec<(usize, usize, usize)> = Vec::new();
     for m in moves {
