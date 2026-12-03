@@ -573,6 +573,7 @@ fn bench_to_json(b: &BenchmarkResult) -> JsonValue {
                 JsonValue::Number(f.synthetic_avg_fps),
             ),
             ("low_1pct_fps", JsonValue::Number(f.low_1pct_fps)),
+            ("low_1pct_avg_fps", JsonValue::Number(f.low_1pct_avg_fps)),
             ("low_0_1pct_fps", JsonValue::Number(f.low_0_1pct_fps)),
             ("avg_frame_ms", JsonValue::Number(f.avg_frame_ms)),
             ("median_frame_ms", JsonValue::Number(f.median_frame_ms)),
@@ -690,6 +691,14 @@ fn bench_from_json(v: &JsonValue) -> Result<BenchmarkResult> {
                 .get("low_1pct_fps")
                 .and_then(JsonValue::as_f64)
                 .unwrap_or(0.0),
+            low_1pct_avg_fps: m
+                .get("low_1pct_avg_fps")
+                .and_then(JsonValue::as_f64)
+                .unwrap_or_else(|| {
+                    m.get("low_1pct_fps")
+                        .and_then(JsonValue::as_f64)
+                        .unwrap_or(0.0)
+                }),
             low_0_1pct_fps: m
                 .get("low_0_1pct_fps")
                 .and_then(JsonValue::as_f64)

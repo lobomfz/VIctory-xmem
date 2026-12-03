@@ -103,6 +103,19 @@ fn bench_translate_corpus(ctx: &RunCtx<'_>) -> BenchmarkResult {
     let ops = (corpus.items.len() * repeats) as u64;
     let avg_compile = samples_ms.iter().sum::<f64>() / samples_ms.len().max(1) as f64;
 
+    let mut struct_valid = correctness_ok;
+    let mut corpus_insts = 0u64;
+    for (_, container) in &corpus.items {
+        if let Ok(dxil) = ctx.adapter.translate_shader_dxil(container) {
+            match inspect_dxil(&dxil) {
+                Ok(m) if m.structural_valid && m.total_instructions > 0 => {
+                    corpus_insts += m.total_instructions;
+                }
+                _ => struct_valid = false,
+            }
+        }
+    }
+
     let mut res = make_micro_result(
         SuiteId::Shaders,
         "shaders/translate_corpus",
@@ -114,7 +127,7 @@ fn bench_translate_corpus(ctx: &RunCtx<'_>) -> BenchmarkResult {
         samples_ms,
         ops,
         Some(total_dxil_bytes),
-        correctness_ok,
+        correctness_ok && struct_valid,
         digest,
         reason,
         None,
@@ -126,6 +139,10 @@ fn bench_translate_corpus(ctx: &RunCtx<'_>) -> BenchmarkResult {
     );
     res.extra
         .insert("dxil_bytes".to_owned(), (total_dxil_bytes / repeats as u64).to_string());
+    res.extra
+        .insert("dxil_instructions".to_owned(), corpus_insts.to_string());
+    res.extra
+        .insert("structural_valid".to_owned(), struct_valid.to_string());
     res
 }
 
@@ -618,6 +635,10 @@ fn bench_node_probe_emit(ctx: &RunCtx<'_>) -> BenchmarkResult {
     res.extra.insert(
         "dxil_bytes".to_owned(),
         (bytes / repeats.max(1)).to_string(),
+    );
+    res.extra.insert(
+        "structural_valid".to_owned(),
+        (correctness_ok && bytes > 0).to_string(),
     );
     res
 }

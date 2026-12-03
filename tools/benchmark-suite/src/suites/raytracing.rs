@@ -16,11 +16,14 @@ pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
 pub fn traverse_scene(
     adapter: &dyn BenchmarkAdapter,
     scene: &SynthBvhScene,
-) -> Result<(u64, u64, Vec<(u32, f32)>), String> {
+) -> AdapterOutcome<Result<(u64, u64, Vec<(u32, f32)>), String>> {
     let mut tested_nodes = 0u64;
     let mut hits = 0u64;
     let mut closest = Vec::with_capacity(scene.rays.len());
     let mut stack = Vec::with_capacity(64);
+    if scene.nodes.is_empty() || scene.node_kinds.len() != scene.nodes.len() {
+        return AdapterOutcome::Ok(Err("invalid empty or malformed BVH scene".to_owned()));
+    }
 
     for &(origin, dir, initial_extent) in &scene.rays {
         let mut best_t = initial_extent;
@@ -29,6 +32,12 @@ pub fn traverse_scene(
         stack.push((0usize, scene.node_kinds[0]));
 
         while let Some((node_idx, kind)) = stack.pop() {
+            if node_idx >= scene.nodes.len() {
+                return AdapterOutcome::Ok(Err(format!(
+                    "BVH node index {node_idx} out of bounds (len={})",
+                    scene.nodes.len()
+                )));
+            }
             tested_nodes += 1;
             let res = match adapter.bvh_intersect_node(
                 &scene.nodes[node_idx],
@@ -39,12 +48,18 @@ pub fn traverse_scene(
                 true,
             ) {
                 AdapterOutcome::Ok(r) => r,
-                AdapterOutcome::Unsupported(msg) => return Err(msg),
+                AdapterOutcome::Unsupported(msg) => return AdapterOutcome::Unsupported(msg),
             };
             if kind == 5 || kind == 4 {
                 for &cptr in res.iter().rev() {
                     if cptr != BVH_NONE {
                         let cidx = (cptr >> 3) as usize;
+                        if cidx >= scene.nodes.len() {
+                            return AdapterOutcome::Ok(Err(format!(
+                                "BVH child pointer node {cidx} out of bounds (len={})",
+                                scene.nodes.len()
+                            )));
+                        }
                         let ckind = cptr & 7;
                         stack.push((cidx, ckind));
                     }
@@ -67,7 +82,7 @@ pub fn traverse_scene(
         closest.push((best_id, best_t));
     }
 
-    Ok((tested_nodes, hits, closest))
+    AdapterOutcome::Ok(Ok((tested_nodes, hits, closest)))
 }
 
 fn validate_parity(
@@ -119,19 +134,39 @@ fn bench_bvh_build_and_traverse(ctx: &RunCtx<'_>) -> BenchmarkResult {
 
     // Check adapter support before warming/timing.
     let probe_scene = build_synthetic_bvh_scene(ctx.seed, 32, 8);
-    if let Err(reason) = traverse_scene(ctx.adapter, &probe_scene) {
-        return make_unsupported_result(
-            SuiteId::Raytracing,
-            "raytracing/bvh_build_and_traverse",
-            ctx.seed,
-            false,
-            reason,
-        );
+    match traverse_scene(ctx.adapter, &probe_scene) {
+        AdapterOutcome::Ok(Ok(_)) => {}
+        AdapterOutcome::Ok(Err(e)) => {
+            return make_error_result(
+                SuiteId::Raytracing,
+                "raytracing/bvh_build_and_traverse",
+                ctx.seed,
+                false,
+                format!("BVH traversal probe failed: {e}"),
+            );
+        }
+        AdapterOutcome::Unsupported(reason) => {
+            return make_unsupported_result(
+                SuiteId::Raytracing,
+                "raytracing/bvh_build_and_traverse",
+                ctx.seed,
+                false,
+                reason,
+            );
+        }
     }
 
     for _ in 0..warmup {
         let scene = build_synthetic_bvh_scene(ctx.seed, tris, rays);
-        let _ = black_box(traverse_scene(ctx.adapter, &scene));
+        if let AdapterOutcome::Ok(Err(e)) = traverse_scene(ctx.adapter, &scene) {
+            return make_error_result(
+                SuiteId::Raytracing,
+                "raytracing/bvh_build_and_traverse",
+                ctx.seed,
+                false,
+                format!("BVH warmup error: {e}"),
+            );
+        }
     }
 
     let mut build_samples = Vec::with_capacity(measured);
@@ -149,8 +184,17 @@ fn bench_bvh_build_and_traverse(ctx: &RunCtx<'_>) -> BenchmarkResult {
 
         let tt = Instant::now();
         let (tested, hits, closest) = match traverse_scene(ctx.adapter, black_box(&scene)) {
-            Ok(v) => v,
-            Err(reason) => {
+            AdapterOutcome::Ok(Ok(v)) => v,
+            AdapterOutcome::Ok(Err(e)) => {
+                return make_error_result(
+                    SuiteId::Raytracing,
+                    "raytracing/bvh_build_and_traverse",
+                    ctx.seed,
+                    false,
+                    format!("BVH traversal error: {e}"),
+                );
+            }
+            AdapterOutcome::Unsupported(reason) => {
                 return make_unsupported_result(
                     SuiteId::Raytracing,
                     "raytracing/bvh_build_and_traverse",

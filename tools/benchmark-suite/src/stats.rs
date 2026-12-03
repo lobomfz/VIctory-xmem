@@ -2,7 +2,7 @@ use crate::protocol::{
     BenchStatus, ComparisonClass, FrameMetrics, FrameSample, MicroMetrics,
 };
 
-pub const SYNTHETIC_FPS_NOTE: &str = "Synthetic FPS = 1000.0 / avg_frame_ms across synthetic engine workload frames (not gameplay FPS). 1% low = 1000.0 / P99 frame time; 0.1% low = 1000.0 / P99.9 frame time.";
+pub const SYNTHETIC_FPS_NOTE: &str = "CPU synthetic workload throughput (not gameplay FPS; GPU rendering unsupported when gpu_avg_ms=None). Percentile 1% low = 1000.0 / P99 frame time; Slowest-1% avg low = 1000.0 / mean(slowest 1% frames).";
 
 /// Quantile on an already-sorted non-empty slice, matching
 /// `victory_core::bench::Recorder`'s P99 index convention.
@@ -115,6 +115,12 @@ pub fn summarize_frames(samples: &[FrameSample]) -> FrameMetrics {
     let cv = cv_pct(&sorted);
 
     let safe_fps = |ms: f64| if ms > 1e-9 { 1000.0 / ms } else { 0.0 };
+    let tail_count = sorted.len().div_ceil(100).max(1);
+    let tail_mean_ms = if sorted.is_empty() {
+        0.0
+    } else {
+        mean(&sorted[sorted.len() - tail_count..])
+    };
     let cpu_avg_ms = mean(&samples.iter().map(|s| s.cpu_ms).collect::<Vec<_>>());
     let gpu_vals: Vec<f64> = samples.iter().filter_map(|s| s.gpu_ms).collect();
     let gpu_avg_ms = (!gpu_vals.is_empty()).then(|| mean(&gpu_vals));
@@ -126,6 +132,7 @@ pub fn summarize_frames(samples: &[FrameSample]) -> FrameMetrics {
         frames: samples.len(),
         synthetic_avg_fps: safe_fps(avg_ms),
         low_1pct_fps: safe_fps(p99_ms),
+        low_1pct_avg_fps: safe_fps(tail_mean_ms),
         low_0_1pct_fps: safe_fps(p99_9_ms),
         avg_frame_ms: avg_ms,
         median_frame_ms: median_ms,

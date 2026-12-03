@@ -472,7 +472,7 @@ fn exec_round(
     RunReport::from_json_str(&raw)
 }
 
-fn merge_rounds(mut rounds: Vec<RunReport>) -> Result<RunReport> {
+pub fn merge_rounds(mut rounds: Vec<RunReport>) -> Result<RunReport> {
     if rounds.is_empty() {
         bail!("no benchmark rounds executed");
     }
@@ -480,7 +480,8 @@ fn merge_rounds(mut rounds: Vec<RunReport>) -> Result<RunReport> {
         return Ok(rounds.remove(0));
     }
     let mut first = rounds.remove(0);
-    for other in rounds {
+    for (r_idx, other) in rounds.into_iter().enumerate() {
+        let round_num = r_idx + 1;
         for b_other in other.benchmarks {
             if let Some(b_first) = first
                 .benchmarks
@@ -489,6 +490,33 @@ fn merge_rounds(mut rounds: Vec<RunReport>) -> Result<RunReport> {
             {
                 if b_other.status != BenchStatus::Passed {
                     b_first.status = b_other.status;
+                    if b_first.reason.is_none() {
+                        b_first.reason = b_other.reason.clone();
+                    }
+                } else if b_first.status == BenchStatus::Passed {
+                    if !b_other.correctness_ok {
+                        b_first.correctness_ok = false;
+                        b_first.status = BenchStatus::FailedCorrectness;
+                        b_first.reason = b_other.reason.clone().or_else(|| {
+                            Some(format!("correctness failed in A/B/B/A round {round_num}"))
+                        });
+                    } else if b_other.correctness_digest != b_first.correctness_digest {
+                        b_first.correctness_ok = false;
+                        b_first.status = BenchStatus::FailedCorrectness;
+                        b_first.reason = Some(format!(
+                            "digest diverged in round {round_num}: {} vs {}",
+                            b_first.correctness_digest, b_other.correctness_digest
+                        ));
+                    } else if b_first.extra.contains_key("rejected_digest")
+                        && b_other.extra.get("rejected_digest")
+                            != b_first.extra.get("rejected_digest")
+                    {
+                        b_first.correctness_ok = false;
+                        b_first.status = BenchStatus::FailedCorrectness;
+                        b_first.reason = Some(format!(
+                            "rejected fallback digest diverged in round {round_num}"
+                        ));
+                    }
                 }
                 b_first.correctness_ok &= b_other.correctness_ok;
                 b_first.measured_iters += b_other.measured_iters;
@@ -530,8 +558,18 @@ fn merge_rounds(mut rounds: Vec<RunReport>) -> Result<RunReport> {
     Ok(first)
 }
 
-fn check_equivalence(b: &BenchmarkResult, c: &BenchmarkResult) -> (OutputEquivalence, Option<String>) {
+pub fn check_equivalence(
+    b: &BenchmarkResult,
+    c: &BenchmarkResult,
+) -> (OutputEquivalence, Option<String>) {
     if b.status != BenchStatus::Passed || c.status != BenchStatus::Passed {
+        if b.status == BenchStatus::FailedCorrectness || c.status == BenchStatus::FailedCorrectness
+        {
+            return (
+                OutputEquivalence::Diverged,
+                Some("benchmark failed correctness validation".to_owned()),
+            );
+        }
         return (OutputEquivalence::NotApplicable, None);
     }
     if !b.correctness_ok || !c.correctness_ok {
@@ -540,31 +578,77 @@ fn check_equivalence(b: &BenchmarkResult, c: &BenchmarkResult) -> (OutputEquival
             Some("output failed correctness validation".to_owned()),
         );
     }
-    if b.correctness_digest == c.correctness_digest {
-        return (OutputEquivalence::Identical, None);
+    if let (Some(br), Some(cr)) = (
+        b.extra.get("rejected_digest"),
+        c.extra.get("rejected_digest"),
+    ) && br != cr
+    {
+        return (
+            OutputEquivalence::Diverged,
+            Some(format!("rejected fallback DXIL changed ({br} vs {cr})")),
+        );
     }
-    // Shader translation outputs (e.g., optimization flags / PR #305 clustering)
-    // intentionally produce smaller/different valid DXIL while preserving semantics.
+    if b.correctness_digest == c.correctness_digest {
+        return (OutputEquivalence::DeterministicIdentical, None);
+    }
+
+    // Never auto-classify differing DXIL hashes as SemanticallyVerified without
+    // GPU/interpreter execution; distinguish StructurallyValidUnverified vs Diverged.
+    let base_valid = b
+        .extra
+        .get("structural_valid")
+        .is_some_and(|s| s == "true");
+    let cand_valid = c
+        .extra
+        .get("structural_valid")
+        .is_some_and(|s| s == "true");
+
+    if b.name == "frame/synthetic_workload" {
+        let non_shader_same = b.extra.contains_key("non_shader_digest")
+            && b.extra.get("non_shader_digest") == c.extra.get("non_shader_digest");
+        if non_shader_same && base_valid && cand_valid {
+            return (
+                OutputEquivalence::StructurallyValidUnverified,
+                Some(
+                    "non-shader stages identical; shader DXIL structurally valid, semantic equivalence UNVERIFIED on CPU"
+                        .to_owned(),
+                ),
+            );
+        }
+        return (
+            OutputEquivalence::Diverged,
+            Some(format!(
+                "frame non-shader stages or structural validation diverged ({} vs {})",
+                b.correctness_digest, c.correctness_digest
+            )),
+        );
+    }
+
     if matches!(
         b.name.as_str(),
         "shaders/translate_corpus"
             | "shaders/guest_load_clusters"
             | "shaders/uniform_guest_loads"
             | "shaders/node_probe_emit"
-            | "frame/synthetic_workload"
-    ) {
+    ) && base_valid
+        && cand_valid
+    {
         let dxil_note = match (
             b.extra.get("dxil_bytes").and_then(|s| s.parse::<isize>().ok()),
             c.extra.get("dxil_bytes").and_then(|s| s.parse::<isize>().ok()),
         ) {
             (Some(bb), Some(cb)) => {
                 let diff = cb - bb;
-                format!("valid DXIL output changed ({bb} -> {cb} B, {diff:+} B)")
+                format!(
+                    "structurally valid DXIL transform ({bb} -> {cb} B, {diff:+} B); semantic equivalence UNVERIFIED on CPU"
+                )
             }
-            _ => "equivalent valid output (digest differs due to codegen/opt flags)".to_owned(),
+            _ => "structurally valid DXIL transform; semantic equivalence UNVERIFIED on CPU"
+                .to_owned(),
         };
-        return (OutputEquivalence::EquivalentValidOutput, Some(dxil_note));
+        return (OutputEquivalence::StructurallyValidUnverified, Some(dxil_note));
     }
+
     (
         OutputEquivalence::Diverged,
         Some(format!(
@@ -791,18 +875,29 @@ fn build_frame_summary(base: &RunReport, cand: &RunReport) -> Option<FrameCompar
         _ => "unsupported".to_owned(),
     };
 
+    let tp_label = if bm.gpu_avg_ms.is_some() && cm.gpu_avg_ms.is_some() {
+        "Synthetic workload FPS eq"
+    } else {
+        "CPU synthetic FPS eq"
+    };
     let rows = vec![
         MetricPair {
-            label: "Synthetic average FPS".to_owned(),
+            label: tp_label.to_owned(),
             baseline: format!("{:.1}", bm.synthetic_avg_fps),
             candidate: format!("{:.1}", cm.synthetic_avg_fps),
             change: pct(bm.synthetic_avg_fps, cm.synthetic_avg_fps),
         },
         MetricPair {
-            label: "1% low".to_owned(),
+            label: "1% low (P99 eq)".to_owned(),
             baseline: format!("{:.1} fps", bm.low_1pct_fps),
             candidate: format!("{:.1} fps", cm.low_1pct_fps),
             change: pct(bm.low_1pct_fps, cm.low_1pct_fps),
+        },
+        MetricPair {
+            label: "1% low (slowest 1% avg)".to_owned(),
+            baseline: format!("{:.1} fps", bm.low_1pct_avg_fps),
+            candidate: format!("{:.1} fps", cm.low_1pct_avg_fps),
+            change: pct(bm.low_1pct_avg_fps, cm.low_1pct_avg_fps),
         },
         MetricPair {
             label: "P99 frame time".to_owned(),

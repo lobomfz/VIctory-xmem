@@ -14,13 +14,16 @@ Branch: `tools/benchmark-suite` | PR: https://github.com/lobomfz/VIctory-xmem/pu
   - Verified on PR #305: `heap_handles 18 -> 6 (-12)`, `nonuniform_handles 15 -> 3 (-12)`, `dir_loads 15 -> 3 (-12)`, `guest_raw_loads 15 -> 6 (-9)`, `dxil_insts 510 -> 180 (-330)`, `dxil_bytes 10868 -> 8756 (-2112)`, `rejected_unchanged=true`.
   - Verified on PR #302: `uniform_handles 1 -> 3 (+2)`, `nonuniform_handles 2 -> 0 (-2)`, `rejected_unchanged=true`.
 
+- **Milestone 2 — Correctness, semantic equivalence & frame labeling (DONE & VERIFIED):**
+  - Replaced blind `EquivalentValidOutput` acceptance with `DeterministicIdentical`, `SemanticallyVerified`, `StructurallyValidUnverified`, `Diverged`, `NotApplicable` in `src/protocol.rs` & `src/compare.rs`. Differing codegen DXIL requires `structural_valid == "true"` and matching `rejected_digest` / `non_shader_digest`, and is explicitly flagged as `StructurallyValidUnverified` (`semantic equivalence UNVERIFIED on CPU`).
+  - Validated correctness flags, statuses, and digests across every A/B/B/A round in `compare::merge_rounds`.
+  - Fixed silent `if let Ok(...) = traverse_scene(...)` BVH error swallowing in `src/suites/frame.rs` & `src/suites/raytracing.rs`.
+  - Distinguished `CPU synthetic FPS eq`, `1% low (P99 eq)`, and `1% low (slowest 1% avg)` in `src/stats.rs`, `src/compare.rs`, `src/json.rs`, and `src/report.rs`.
+  - Added `tests/correctness.rs` covering equivalence, rejected fallback invariance, round-level digest validation, and non-swallowed BVH errors.
+
 ## In Progress / Remaining Milestones
 
-1. **Milestone 2 — Correctness & semantic equivalence hardening (`src/compare.rs`, `src/suites/frame.rs`, `tests/correctness.rs`):**
-   - Replace automatic `EquivalentValidOutput` acceptance for differing DXIL hashes with explicit `StructurallyValidUnverified` vs `SemanticallyVerified` vs `Diverged` classification.
-   - Validate correctness and digest consistency across every A/B/B/A round in `merge_rounds`.
-   - Fix silent `if let Ok(...)` BVH error swallowing in `src/suites/frame.rs`, label CPU synthetic workload throughput distinctly from GPU-rendered FPS, and distinguish percentile-equivalent FPS from slowest-frame-average 1% lows.
-2. **Milestone 3 — Git PR resolution, env isolation & strict mode (`src/pr.rs`, `src/compare.rs`, `src/main.rs`):**
+1. **Milestone 3 — Git PR revision resolution, env isolation & strict mode (`src/pr.rs`, `src/compare.rs`, `src/main.rs`):**
    - Refresh remote refs when online, verify head SHA against GitHub metadata, match remote URL to `pr_repo`, require valid `merge-base`, add `--offline`.
    - Strip inherited environment switches before running baseline/candidate, embed harness source hash (`build.rs`), and add `--strict` / `--require-coverage` with documented exit codes (`0`, `2`, `3`, `4`, `5`).
 3. **Milestone 4 — Statistical reliability (`src/stats.rs`, `src/sensitivity.rs`):**

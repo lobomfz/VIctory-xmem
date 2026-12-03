@@ -206,11 +206,13 @@ pub struct FrameSample {
 #[derive(Debug, Clone)]
 pub struct FrameMetrics {
     pub frames: usize,
-    /// `1000.0 / avg_frame_ms` (synthetic CPU/GPU workload frames, NOT gameplay FPS).
+    /// `1000.0 / avg_frame_ms` (CPU/GPU synthetic workload throughput, NOT gameplay FPS).
     pub synthetic_avg_fps: f64,
-    /// `1000.0 / p99_frame_ms` (consistent with `victory_core::bench::Recorder`).
+    /// Percentile-equivalent 1% low: `1000.0 / p99_frame_ms` (matches `victory_core::bench::Recorder`).
     pub low_1pct_fps: f64,
-    /// `1000.0 / p99_9_frame_ms`.
+    /// Slowest-frame-average 1% low: `1000.0 / mean(slowest 1% of frames)`.
+    pub low_1pct_avg_fps: f64,
+    /// Percentile-equivalent 0.1% low: `1000.0 / p99_9_frame_ms`.
     pub low_0_1pct_fps: f64,
     pub avg_frame_ms: f64,
     pub median_frame_ms: f64,
@@ -314,8 +316,9 @@ pub struct RunReport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputEquivalence {
-    Identical,
-    EquivalentValidOutput,
+    DeterministicIdentical,
+    SemanticallyVerified,
+    StructurallyValidUnverified,
     Diverged,
     NotApplicable,
 }
@@ -323,8 +326,9 @@ pub enum OutputEquivalence {
 impl OutputEquivalence {
     pub fn as_str(self) -> &'static str {
         match self {
-            OutputEquivalence::Identical => "identical",
-            OutputEquivalence::EquivalentValidOutput => "equivalent_valid",
+            OutputEquivalence::DeterministicIdentical => "identical",
+            OutputEquivalence::SemanticallyVerified => "semantic_ok",
+            OutputEquivalence::StructurallyValidUnverified => "struct_valid_unverified",
             OutputEquivalence::Diverged => "diverged",
             OutputEquivalence::NotApplicable => "n/a",
         }

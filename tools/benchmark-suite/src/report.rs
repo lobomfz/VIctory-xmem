@@ -96,13 +96,13 @@ pub fn print_run_summary(report: &RunReport) {
     {
         println!();
         println!(
-            "* Synthetic Frame Workload: avg {:.1} FPS | 1% low {:.1} FPS | 0.1% low {:.1} FPS | P95 {:.3} ms | P99 {:.3} ms | P99.9 {:.3} ms | worst {:.3} ms (synthetic workload, NOT gameplay FPS)",
+            "* CPU Synthetic Frame Workload: avg {:.1} FPS eq | 1% low (P99 eq) {:.1} FPS | 1% low (slowest 1% avg) {:.1} FPS | 0.1% low {:.1} FPS | P95 {:.3} ms | P99 {:.3} ms | worst {:.3} ms (CPU subsystem workload, NOT gameplay FPS)",
             f.synthetic_avg_fps,
             f.low_1pct_fps,
+            f.low_1pct_avg_fps,
             f.low_0_1pct_fps,
             f.p95_frame_ms,
             f.p99_frame_ms,
-            f.p99_9_frame_ms,
             f.worst_frame_ms
         );
     }
@@ -518,9 +518,10 @@ fn render_run_summary_md(r: &RunReport) -> String {
         let _ = writeln!(s, "> **Note:** {}\n", f.fps_note);
         let _ = writeln!(s, "| Metric | Measured |");
         let _ = writeln!(s, "|---|---:|");
-        let _ = writeln!(s, "| Synthetic average FPS | {:.1} |", f.synthetic_avg_fps);
-        let _ = writeln!(s, "| 1% low | {:.1} fps |", f.low_1pct_fps);
-        let _ = writeln!(s, "| 0.1% low | {:.1} fps |", f.low_0_1pct_fps);
+        let _ = writeln!(s, "| CPU synthetic throughput (FPS eq) | {:.1} |", f.synthetic_avg_fps);
+        let _ = writeln!(s, "| 1% low (P99 eq) | {:.1} fps |", f.low_1pct_fps);
+        let _ = writeln!(s, "| 1% low (slowest 1% avg) | {:.1} fps |", f.low_1pct_avg_fps);
+        let _ = writeln!(s, "| 0.1% low (P99.9 eq) | {:.1} fps |", f.low_0_1pct_fps);
         let _ = writeln!(s, "| Average / Median frame | {:.3} ms / {:.3} ms |", f.avg_frame_ms, f.median_frame_ms);
         let _ = writeln!(s, "| P95 / P99 / P99.9 | {:.3} ms / {:.3} ms / {:.3} ms |", f.p95_frame_ms, f.p99_frame_ms, f.p99_9_frame_ms);
         let _ = writeln!(s, "| Worst frame | {:.3} ms |", f.worst_frame_ms);
