@@ -389,6 +389,14 @@ fn cached_cpu_snapshot(repo: &Path, revision: &str, harness: &Path) -> Result<Pa
     ] {
         hash_snapshot_inputs(harness, &harness.join(path), &mut hash)?;
     }
+    // The snapshot name also appears inside the Cargo target path. MASM
+    // rejects long object-file arguments on Windows.
+    #[cfg(windows)]
+    let destination = {
+        hash.update(revision.as_bytes());
+        root.join(&hash.finalize().to_hex()[..24])
+    };
+    #[cfg(not(windows))]
     let destination = root.join(format!("{revision}-{}", hash.finalize().to_hex()));
     if destination.is_dir() {
         eprintln!("Reusing verification snapshot for {}", &revision[..12]);

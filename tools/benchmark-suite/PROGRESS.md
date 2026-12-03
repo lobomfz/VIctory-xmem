@@ -203,6 +203,7 @@ git push fork tools/benchmark-suite
 - The [PR follow-up to Kal0s-design](https://github.com/lobomfz/VIctory-xmem/pull/322#issuecomment-7393233796) links each fix and the native Windows commands.
 - [Independent Windows 11 / MSVC rerun at `4495c7b`](https://github.com/lobomfz/VIctory-xmem/pull/322#issuecomment-7393446352) passed 31 CPU workloads twice with identical correctness digests and 14 GPU workloads marked unsupported in CPU-only mode. On one physical NVIDIA desktop GPU, all eight timestamped memory workloads passed both hardware runs. These are independent workload checks. The reviewer observed about 11% median run-to-run timing deviation in the quick CPU profile and recommends it for smoke testing.
 - The same review reproduced MSVC `LNK1181` when `--repo-root .` introduced a verbatim path during canonicalization. The Windows CLI now resolves explicit paths without adding that prefix and still checks that the path exists. Unix keeps canonicalization. The native job runs a one-block `--repo-root . compare HEAD HEAD` smoke comparison, and the missing GPU probe message names the PowerShell builder.
+- The [first native comparison run](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47212361964) progressed to BLAKE3 assembly and hit MASM `A1009` on a long object-file path. Windows now uses a compact digest of the harness and revision as the snapshot key to shorten both source and Cargo output paths.
 
 ## 7. Phase 7 performance iterations
 
