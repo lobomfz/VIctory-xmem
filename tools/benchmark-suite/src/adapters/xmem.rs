@@ -49,10 +49,12 @@ mod win_runtime {
 
     use anyhow::{Result, bail};
     use victory_gpu::device::{CHECKED_VERSION, IID as DEVICE_IID, create as d3d12x_create_device};
-    use victory_gpu::object::{HRESULT, Iid, This};
+    use victory_gpu::object::{HRESULT, Iid, Object};
     use victory_hle::registry;
 
     use crate::adapter::{DescriptorRunOutput, SyncRunOutput};
+
+    type This = *const Object;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
