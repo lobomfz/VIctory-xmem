@@ -15,7 +15,7 @@ pub const WORKLOAD_VERSIONS: &[(&str, u32)] = &[
     ("sync", 1),
     ("descriptors", 1),
     ("mapping", 1),
-    ("frame", 1),
+    ("frame", 2),
 ];
 
 pub fn workload_version(suite: SuiteId) -> u32 {

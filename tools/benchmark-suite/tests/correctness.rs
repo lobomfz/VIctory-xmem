@@ -166,6 +166,41 @@ fn frame_non_shader_divergence_is_rejected_even_if_dxil_valid() {
 }
 
 #[test]
+fn mismatched_frame_stage_counts_or_fixtures_never_show_a_speedup() {
+    let mut baseline = dummy_result("frame/synthetic_workload", "frame", "digest", true);
+    baseline.extra.extend([
+        (
+            "active_stages".into(),
+            "layout,synthetic_worker_fence_sync".into(),
+        ),
+        ("unsupported_stages".into(), "gpu_render_pass".into()),
+        ("fixture_hash".into(), "fixture-a".into()),
+        ("operation_counts".into(), "layouts=128".into()),
+    ]);
+    baseline.frame_metrics = Some(victory_benchmark_suite::stats::summarize_frames(&[]));
+    for (key, changed) in [
+        ("active_stages", "layout"),
+        ("unsupported_stages", "other"),
+        ("fixture_hash", "fixture-b"),
+        ("operation_counts", "layouts=64"),
+    ] {
+        let mut candidate = baseline.clone();
+        candidate.extra.insert(key.to_owned(), changed.to_owned());
+        candidate.samples_ms.fill(0.5);
+        let result = compare_reports(
+            dummy_report(baseline.clone()),
+            dummy_report(candidate),
+            1,
+            false,
+        );
+        assert!(!result.compatible, "{key}");
+        assert!(result.frame_summary.is_none(), "{key}");
+        assert!(result.deltas[0].change_pct.is_none(), "{key}");
+        assert!(merge_rounds(vec![result.baseline, result.candidate]).is_err());
+    }
+}
+
+#[test]
 fn merge_rounds_catches_digest_divergence_on_later_round() {
     let r0 = dummy_report(dummy_result(
         "textures/layout_thousands",

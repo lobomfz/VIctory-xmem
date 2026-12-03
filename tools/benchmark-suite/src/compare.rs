@@ -536,6 +536,7 @@ pub fn merge_rounds(rounds: Vec<RunReport>) -> Result<RunReport> {
                 || bench.is_gpu != other.is_gpu
                 || bench.warmup_iters != other.warmup_iters
                 || !same_gpu_workload(bench, &other)
+                || !same_frame_workload(bench, &other)
                 || (bench.status == BenchStatus::Passed
                     && other.status == BenchStatus::Passed
                     && (iterations != other.measured_iters || other.samples_ms.len() != iterations))
@@ -872,14 +873,23 @@ pub fn compare_reports(
             continue;
         }
 
-        let (equiv, equiv_note) = check_equivalence(b, c);
+        let frame_mismatch = !same_frame_workload(b, c);
+        let (equiv, equiv_note) = if frame_mismatch {
+            (
+                OutputEquivalence::NotApplicable,
+                Some("different frame execution plans or fixtures".to_owned()),
+            )
+        } else {
+            check_equivalence(b, c)
+        };
         if b.status == BenchStatus::Passed
             && c.status == BenchStatus::Passed
             && (b.measured_iters != c.measured_iters
                 || b.warmup_iters != c.warmup_iters
                 || b.seed != c.seed
                 || b.is_gpu != c.is_gpu
-                || !same_gpu_workload(b, c))
+                || !same_gpu_workload(b, c)
+                || frame_mismatch)
         {
             incompatibility_reason
                 .get_or_insert_with(|| format!("workload configuration mismatch for {name}"));
@@ -945,7 +955,11 @@ pub fn compare_reports(
         }
     }
 
-    let frame_summary = build_frame_summary(&baseline, &candidate, &deltas);
+    let frame_summary = if incompatibility_reason.is_none() {
+        build_frame_summary(&baseline, &candidate, &deltas)
+    } else {
+        None
+    };
 
     ComparisonReport {
         protocol_version: PROTOCOL_VERSION,
@@ -1082,4 +1096,22 @@ fn same_gpu_workload(a: &BenchmarkResult, b: &BenchmarkResult) -> bool {
     ["gpu_mode", "gpu_device_id", "gpu_adapter", "gpu_workload"]
         .iter()
         .all(|key| a.extra.get(*key) == b.extra.get(*key))
+}
+
+fn same_frame_workload(a: &BenchmarkResult, b: &BenchmarkResult) -> bool {
+    a.name != "frame/synthetic_workload"
+        || a.status != BenchStatus::Passed
+        || b.status != BenchStatus::Passed
+        || [
+            "active_stages",
+            "unsupported_stages",
+            "fixture_hash",
+            "operation_counts",
+        ]
+        .iter()
+        .all(|key| {
+            a.extra
+                .get(*key)
+                .is_some_and(|value| !value.is_empty() && Some(value) == b.extra.get(*key))
+        })
 }

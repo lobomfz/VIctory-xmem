@@ -118,7 +118,8 @@ These are synthetic macOS ARM64 measurements. The two shader comparisons use Sta
 ### Reliability pass
 
 - Historical residency snapshots now compile the revision's own `Move`, `RUN`, `runs`, and `next_budget` items. The extraction adjusts visibility and adds fixture-only traits to `Move`. It keeps both algorithm bodies byte-for-byte. The existing capped workload and a new all-candidates-fit workload validate the selected pages and bounded runs independently.
-- This covers the portable sort/coalescing portion of #221. Live candidate construction inside the residency tick remains a separate coverage gap. On macOS ARM64, Cargo check and the planner boundary test passed. The pinned #221 comparison is running into `local/benchmarks/reliability-pr-221`.
+- #221 compared `e2ba62e95573` to `0b3d41517d7e` with four Quick A/B/B/A blocks on macOS ARM64. Both planner digests matched. The all-fit estimate was −6.28% (95% CI −36.49% to +38.30%). The capped estimate was +13.38% (95% CI −18.10% to +56.97%). Both are inconclusive. The comparison covers sort/coalescing; live candidate construction remains uncovered. Artifacts are in `local/benchmarks/reliability-pr-221`.
+- Synthetic frame v2 records fixture hashes, explicit operation counts, and the active stage plan. It distinguishes worker fallback from production XTaskQueue/fences and rejects a different workload before showing aggregate timing or FPS-equivalent metrics. Ordered BLAKE3 hashes cover subsystem results and all 32 DXIL digest bytes. Untimed DXIL inspection checks the same bytes observed during measurement and must succeed. Cargo check, seven correctness tests and CPU smoke passed.
 
 Run all Cargo / suite commands from the isolated worktree:
 
