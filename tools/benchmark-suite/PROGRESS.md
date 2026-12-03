@@ -125,6 +125,8 @@ These are synthetic macOS ARM64 measurements. The two shader comparisons use Sta
 - Run reports and the JSON `capabilities` command now publish separate fingerprints for shared protocol, workloads, methodology, adapter, production revision, toolchain, target, and dependencies. Different adapters can compare when the shared contract and outputs agree. Cargo check, compatibility/roundtrip tests, and CPU smoke passed.
 - PR mode selects suites from changed runtime paths and reports documentation-only changes without benchmark builds. CPU comparisons reuse archived snapshots keyed by full revision and harness source content, with separate Cargo artifacts per snapshot and feature set. Explicit suite selection still takes precedence.
 - Comparisons support `--time-limit` for builds and execution and keep each completed raw run under `checkpoints/`, even if a later round fails. Incomplete blocks produce no comparison. Tests exercise deadline termination and checkpoint recovery after a failed subprocess.
+- #248's historical workload runs the real GPU-written tracker and the candidate's staging precheck. Its Quick fixture rejected 2,048 of 4,096 redundant refreshes while respecting recorded-only writes, partial coverage and array bounds. This is a validated count of avoided requests. Host submission, detiling, and GPU times remain outside the workload.
+- #303's portable ranking fixture executes the revision's own weight calculation and migration planner, verifies decay boundaries, and checks that every selected page is eligible for the top budget. Production access tracking and alias handling still need a separate workload. Cargo check and CPU smoke passed; historical replay is pending.
 
 Run all Cargo / suite commands from the isolated worktree:
 

@@ -10,8 +10,14 @@ mod production {
     include!(concat!(env!("OUT_DIR"), "/historical_residency.rs"));
 }
 
+#[cfg(all(has_promotion_ranking, has_residency_policy))]
+mod ranking {
+    include!(concat!(env!("OUT_DIR"), "/historical_ranking.rs"));
+}
+
 const PLAN: &str = "residency/migration_planning";
 const ALL_FIT: &str = "residency/migration_planning_all_fit";
+const RANKING: &str = "residency/promotion_ranking";
 
 /// Residency migration and eviction live in `victory-gpu/src/um/residency.rs`
 /// (`#[cfg(windows)]` + patched RADV unified memory). Rather than substituting
@@ -22,8 +28,186 @@ pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
         super::texture_policy::bench_prefetch_limit(ctx),
         bench_plan(ctx, PLAN, false),
         bench_plan(ctx, ALL_FIT, true),
+        bench_ranking(ctx),
         bench_um_page_migration(ctx),
     ]
+}
+
+#[cfg(not(all(has_promotion_ranking, has_residency_policy)))]
+fn bench_ranking(ctx: &RunCtx<'_>) -> BenchmarkResult {
+    make_unsupported_result(
+        SuiteId::Residency,
+        RANKING,
+        ctx.seed,
+        false,
+        "revision has no supported promotion score and migration planner",
+    )
+}
+
+#[cfg(all(has_promotion_ranking, has_residency_policy))]
+fn bench_ranking(ctx: &RunCtx<'_>) -> BenchmarkResult {
+    use std::{hint::black_box, time::Instant};
+
+    use crate::{env::current_rss_bytes, suites::make_micro_result};
+    use production::{Move, runs};
+    const NOW: u64 = 10_000;
+
+    let init = Instant::now();
+    let (warmup, measured, count) = ctx.micro_counts(4096, 16_384, 49_152);
+    let limit = count / 4;
+    let enabled = ranking::enabled();
+    let cases: Vec<_> = (0..count)
+        .map(|i| {
+            let hits = ((i / 16 * 97 + ctx.seed as usize % 256) % 256) as u8;
+            let age = [0, 999, 1000, 2499, 2500, 4999, 5000, NOW][i % 8];
+            (
+                Move {
+                    id: i / 2048,
+                    index: i % 2048,
+                    weight: hits,
+                },
+                NOW - age,
+            )
+        })
+        .collect();
+    let input: Vec<_> = cases.iter().map(|(entry, _)| *entry).collect();
+    let weights: Vec<_> = cases
+        .iter()
+        .map(|(entry, last)| {
+            let age = NOW - last;
+            let penalty = u8::from(age < 1000) * 2 + u8::from(age < 2500) + u8::from(age < 5000);
+            if enabled && *last != 0 {
+                entry.weight.saturating_sub(penalty)
+            } else {
+                entry.weight
+            }
+        })
+        .collect();
+    let mut sorted = weights.clone();
+    sorted.sort_unstable_by_key(|&weight| std::cmp::Reverse(weight));
+    let cutoff = sorted[limit - 1];
+    let required = sorted.iter().filter(|&&weight| weight > cutoff).count();
+    let score = |moves: &mut [Move]| {
+        if enabled {
+            for (entry, &(_, observed)) in moves.iter_mut().zip(black_box(&cases)) {
+                entry.weight = ranking::promotion_weight(entry.weight, NOW, observed);
+            }
+        } else {
+            for entry in moves {
+                entry.weight = ranking::baseline_weight(entry.weight);
+            }
+        }
+    };
+    let mut verified_scores = input.clone();
+    score(&mut verified_scores);
+    let affected_scores = verified_scores
+        .iter()
+        .zip(&input)
+        .filter(|(ranked, raw)| ranked.weight != raw.weight)
+        .count();
+    let mut rejected_digest = blake3::Hasher::new();
+    let mut rejected = 0;
+    for (entry, &(_, last)) in verified_scores.iter().zip(&cases) {
+        if NOW - last >= 5000 {
+            rejected_digest.update(&[entry.weight]);
+            rejected += 1;
+        }
+    }
+    let init_ms = init.elapsed().as_secs_f64() * 1e3;
+    let mut samples = Vec::with_capacity(measured);
+    let mut correct = verified_scores
+        .iter()
+        .map(|entry| entry.weight)
+        .eq(weights.iter().copied());
+    let mut selected_digest = None;
+    let mut recently_touched_selected = 0;
+    for pass in 0..warmup + measured {
+        let mut moves = input.clone();
+        let start = Instant::now();
+        score(&mut moves);
+        let planned = runs(black_box(moves), black_box(limit));
+        let elapsed = start.elapsed().as_secs_f64() * 1e3;
+        if pass >= warmup {
+            samples.push(elapsed);
+        }
+        let mut digest = blake3::Hasher::new();
+        let mut top = 0;
+        let mut selected = 0;
+        recently_touched_selected = 0;
+        let mut previous = None;
+        for (pool, first, length) in planned {
+            for page in first..first + length {
+                let i = pool * 2048 + page;
+                let Some(&score) = weights.get(i) else {
+                    correct = false;
+                    continue;
+                };
+                correct &= score >= cutoff && previous.is_none_or(|prior| prior < i);
+                digest.update(&(i as u64).to_le_bytes());
+                previous = Some(i);
+                top += usize::from(score > cutoff);
+                selected += 1;
+                recently_touched_selected += usize::from(NOW - cases[i].1 <= 999);
+            }
+        }
+        correct &= selected == limit && top == required;
+        let digest = digest.finalize();
+        correct &= *selected_digest.get_or_insert(digest) == digest;
+    }
+    let mut result = make_micro_result(
+        SuiteId::Residency,
+        RANKING,
+        ctx.seed,
+        false,
+        init_ms,
+        0.0,
+        warmup,
+        samples,
+        count as u64,
+        None,
+        correct,
+        selected_digest
+            .expect("nonzero measurement profile")
+            .to_hex()
+            .to_string(),
+        (!correct)
+            .then(|| "promotion scores or selected page priorities disagree with reference".into()),
+        None,
+        None,
+        None,
+        None,
+        current_rss_bytes(),
+        None,
+    );
+    result.extra.extend([
+        ("ranking_enabled".into(), enabled.to_string()),
+        ("affected_scores".into(), affected_scores.to_string()),
+        ("eligible_cases".into(), (count - rejected).to_string()),
+        ("rejected_cases".into(), rejected.to_string()),
+        (
+            "rejected_digest".into(),
+            rejected_digest.finalize().to_hex().to_string(),
+        ),
+        (
+            "decision_oracle".into(),
+            "promotion_weight_and_budget".into(),
+        ),
+        (
+            "promotions_with_recent_cpu_evidence".into(),
+            recently_touched_selected.to_string(),
+        ),
+    ]);
+    let source = if cfg!(historical_residency_policy) {
+        "crates/victory-gpu/src/um/residency.rs"
+    } else {
+        "crates/victory-gpu/src/um/residency_policy.rs"
+    };
+    let mut paths = format!("{source}::runs");
+    if enabled {
+        paths.push_str(",crates/victory-gpu/src/um/residency.rs::promotion_weight");
+    }
+    result.extra.insert("production_functions".into(), paths);
+    result
 }
 
 #[cfg(not(has_residency_policy))]

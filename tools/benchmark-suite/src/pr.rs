@@ -590,6 +590,17 @@ fn measure_activation(
             "shaders/uniform_guest_loads" => {
                 more("handle_from_heap_uniform") && less("handle_from_heap_nonuniform")
             }
+            "residency/promotion_ranking" => {
+                base_r
+                    .extra
+                    .get("ranking_enabled")
+                    .is_some_and(|value| value == "false")
+                    && cand_r
+                        .extra
+                        .get("ranking_enabled")
+                        .is_some_and(|value| value == "true")
+                    && more("affected_scores")
+            }
             _ => false,
         };
         if rejects_match && signature {

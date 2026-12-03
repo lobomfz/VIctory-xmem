@@ -9,8 +9,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const WORKLOAD_VERSIONS: &[(&str, u32)] = &[
     ("shaders", 1),
     ("memory", 2),
-    ("residency", 4),
-    ("textures", 3),
+    ("residency", 5),
+    ("textures", 4),
     ("raytracing", 1),
     ("sync", 1),
     ("descriptors", 1),

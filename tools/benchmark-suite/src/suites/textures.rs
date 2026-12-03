@@ -11,6 +11,7 @@ pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
         bench_layout_thousands(ctx),
         bench_tile_detile_streaming(ctx),
         super::texture_policy::bench_bake_sources(ctx),
+        super::gpu_written_policy::bench(ctx),
         bench_gpu_upload(ctx),
     ]
 }

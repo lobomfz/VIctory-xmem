@@ -378,7 +378,13 @@ fn cached_cpu_snapshot(repo: &Path, revision: &str, harness: &Path) -> Result<Pa
     std::fs::create_dir_all(&root)?;
     let mut hash = blake3::Hasher::new();
     hash.update(b"victory-cpu-snapshot-v1");
-    for path in ["Cargo.toml", "build.rs", "historical.rs", "src"] {
+    for path in [
+        "Cargo.toml",
+        "build.rs",
+        "historical.rs",
+        "historical_gpu_written_fixture.rs",
+        "src",
+    ] {
         hash_snapshot_inputs(harness, &harness.join(path), &mut hash)?;
     }
     let destination = root.join(format!("{revision}-{}", hash.finalize().to_hex()));
@@ -848,6 +854,23 @@ pub fn check_equivalence(
     }
     if b.correctness_digest == c.correctness_digest {
         return (OutputEquivalence::DeterministicIdentical, None);
+    }
+
+    let decision_oracle = match b.name.as_str() {
+        "residency/promotion_ranking" => Some("promotion_weight_and_budget"),
+        "textures/gpu_written_staging_policy" => Some("staging_coverage_and_refresh"),
+        _ => None,
+    };
+    if let Some(oracle) = decision_oracle
+        && [b, c].iter().all(|result| {
+            result
+                .extra
+                .get("decision_oracle")
+                .is_some_and(|value| value == oracle)
+        })
+    {
+        return (OutputEquivalence::StructurallyValidUnverified,
+            Some("different policy decisions matched their independent fixture oracles; runtime parity is unverified".to_owned()));
     }
 
     // Never auto-classify differing DXIL hashes as SemanticallyVerified without

@@ -6,7 +6,13 @@ mod historical;
 fn main() {
     fingerprint(
         "HARNESS_HASH",
-        &["Cargo.toml", "build.rs", "historical.rs", "src"],
+        &[
+            "Cargo.toml",
+            "build.rs",
+            "historical.rs",
+            "historical_gpu_written_fixture.rs",
+            "src",
+        ],
     );
     fingerprint("PROTOCOL_HASH", &["src/protocol.rs", "src/json.rs"]);
     fingerprint(
@@ -25,7 +31,12 @@ fn main() {
     );
     fingerprint(
         "ADAPTER_HASH",
-        &["src/adapter.rs", "src/adapters", "historical.rs"],
+        &[
+            "src/adapter.rs",
+            "src/adapters",
+            "historical.rs",
+            "historical_gpu_written_fixture.rs",
+        ],
     );
     fingerprint(
         "DEPENDENCIES_HASH",
@@ -41,6 +52,10 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(historical_bake_policy)");
     let texture_policy = Path::new("../../crates/victory-gpu/src/texture_policy.rs");
     let out = std::env::var_os("OUT_DIR").expect("Cargo build output directory");
+    println!("cargo::rustc-check-cfg=cfg(has_gpu_written_policy)");
+    if historical::gpu_written_policy(Path::new(&out)) {
+        println!("cargo::rustc-cfg=has_gpu_written_policy");
+    }
     println!("cargo:rerun-if-changed={}", texture_policy.display());
     if texture_policy.is_file() {
         println!("cargo::rustc-cfg=has_texture_policy");
@@ -50,6 +65,10 @@ fn main() {
 
     println!("cargo::rustc-check-cfg=cfg(has_residency_policy)");
     println!("cargo::rustc-check-cfg=cfg(historical_residency_policy)");
+    println!("cargo::rustc-check-cfg=cfg(has_promotion_ranking)");
+    if historical::promotion_ranking(Path::new(&out)) {
+        println!("cargo::rustc-cfg=has_promotion_ranking");
+    }
     let residency_policy = Path::new("../../crates/victory-gpu/src/um/residency_policy.rs");
     println!("cargo:rerun-if-changed={}", residency_policy.display());
     if residency_policy.is_file() {

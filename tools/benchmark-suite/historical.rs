@@ -18,6 +18,37 @@ pub fn residency_policy(out: &Path) -> bool {
     true
 }
 
+pub fn promotion_ranking(out: &Path) -> bool {
+    let path = Path::new("../../crates/victory-gpu/src/um/residency.rs");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let Ok(source) = fs::read_to_string(path) else {
+        return false;
+    };
+    if !source.contains("weight: hits,") {
+        return false;
+    }
+    let mut output = "pub(super) fn baseline_weight(hits: u8) -> u8 { hits }\n".to_owned();
+    if let (Some(kind), Some(switch), Some(weight)) = (
+        item(&source, "enum AccessRanking {"),
+        item(&source, "fn access_ranking() -> AccessRanking {"),
+        item(
+            &source,
+            "fn promotion_weight(hits: u8, now: u64, last_cpu: u64) -> u8 {",
+        ),
+    ) {
+        output.push_str(&format!(
+            "use std::sync::OnceLock;\n#[derive(Clone, Copy)]\n{kind}\n{switch}\npub(super) {weight}\npub(super) fn enabled() -> bool {{ matches!(access_ranking(), AccessRanking::On) }}\n"
+        ));
+    } else {
+        output.push_str(
+            "pub(super) fn enabled() -> bool { false }\n\
+             pub(super) fn promotion_weight(hits: u8, _: u64, _: u64) -> u8 { baseline_weight(hits) }\n"
+        );
+    }
+    fs::write(out.join("historical_ranking.rs"), output).expect("write promotion ranking items");
+    true
+}
+
 pub fn bake_policy(out: &Path) -> bool {
     let path = Path::new("../../crates/victory-gpu/src/draw.rs");
     println!("cargo:rerun-if-changed={}", path.display());
@@ -49,6 +80,53 @@ pub fn bake_policy(out: &Path) -> bool {
     true
 }
 
+pub fn gpu_written_policy(out: &Path) -> bool {
+    let texture = Path::new("../../crates/victory-gpu/src/texture.rs");
+    let host = Path::new("../../crates/victory-gpu/src/host.rs");
+    for path in [texture, host] {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    let (Ok(source), Ok(host)) = (fs::read_to_string(texture), fs::read_to_string(host)) else {
+        return false;
+    };
+    let (Some(state), Some(implementation), Some(low_bits)) = (
+        item(&source, "pub(crate) struct GpuWritten {"),
+        item(&source, "impl GpuWritten {"),
+        item(&source, "fn low_bits(count: usize) -> u64 {"),
+    ) else {
+        return false;
+    };
+    let predicate = "    pub(crate) fn needs_refresh(&self, earlier_in_submission: u64) -> bool {";
+    let (helper, refresh, with_precheck) =
+        if let Some(method) = indented_item(&source, predicate, "    }") {
+            let Some(full) = item(
+                &source,
+                "fn all_parts_spared(mask: u64, count: usize) -> bool {",
+            ) else {
+                return false;
+            };
+            (full, method, true)
+        } else if host.contains("if self.texture_due(&upload.staging) {")
+            && host.contains("staging.refresh()")
+        {
+            // The baseline queues every distinct due upload before looking at
+            // the GPU-written mask. The fixture supplies unique due uploads.
+            (
+                "",
+                "fn needs_refresh(&self, _: u64) -> bool { true }",
+                false,
+            )
+        } else {
+            return false;
+        };
+    let wrapper = include_str!("historical_gpu_written_fixture.rs");
+    let generated = format!(
+        "{wrapper}\n{state}\n{implementation}\n{low_bits}\n{helper}\nimpl PreludeUpload {{\n{refresh}\n}}\npub(super) const PRECHECK: bool = {with_precheck};\n"
+    );
+    fs::write(out.join("historical_gpu_written.rs"), generated).expect("write GPU-written fixture");
+    true
+}
+
 fn residency_items(source: &str) -> Option<String> {
     let limit = source
         .lines()
@@ -73,8 +151,13 @@ fn residency_items(source: &str) -> Option<String> {
 
 /// Only used for audited, top-level items whose closing brace starts a line.
 fn item<'a>(source: &'a str, signature: &str) -> Option<&'a str> {
+    indented_item(source, signature, "}")
+}
+
+fn indented_item<'a>(source: &'a str, signature: &str, end: &str) -> Option<&'a str> {
     let marker = format!("\n{signature}");
     let start = source.find(&marker)? + 1;
     let tail = &source[start..];
-    Some(&tail[..tail.find("\n}")? + 2])
+    let end = format!("\n{end}");
+    Some(&tail[..tail.find(&end)? + end.len()])
 }
