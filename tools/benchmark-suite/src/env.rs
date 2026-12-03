@@ -73,7 +73,7 @@ fn detect_gpu(repo_root: &Path, cpu_only: bool) -> GpuCapability {
 
     #[cfg(target_os = "windows")]
     {
-        return GpuCapability {
+        GpuCapability {
             available: true,
             backend: "D3D12 (Windows)".to_owned(),
             device_name: "Windows D3D12 adapter (probed per test)".to_owned(),
@@ -81,7 +81,7 @@ fn detect_gpu(repo_root: &Path, cpu_only: bool) -> GpuCapability {
             driver_info: "native D3D12".to_owned(),
             reason: "available".to_owned(),
             has_dxc,
-        };
+        }
     }
 
     #[cfg(target_os = "linux")]
