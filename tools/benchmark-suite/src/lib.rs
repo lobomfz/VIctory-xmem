@@ -17,7 +17,7 @@ use std::path::Path;
 
 use crate::adapter::BenchmarkAdapter;
 use crate::env::{detect_environment, timestamp_utc_now};
-use crate::protocol::{PROTOCOL_VERSION, Profile, RunReport, SuiteId};
+use crate::protocol::{BenchmarkFingerprints, PROTOCOL_VERSION, Profile, RunReport, SuiteId};
 use crate::suites::{RunCtx, run_suite};
 
 #[derive(Debug, Clone)]
@@ -62,6 +62,9 @@ pub fn run_all(repo_root: &Path, adapter: &dyn BenchmarkAdapter, opts: &RunOptio
 
     RunReport {
         harness_hash: env!("BENCH_HARNESS_HASH").to_owned(),
+        fingerprints: Some(BenchmarkFingerprints::current(
+            environment.git_commit.clone(),
+        )),
         protocol_version: PROTOCOL_VERSION,
         adapter: adapter.info(),
         environment,

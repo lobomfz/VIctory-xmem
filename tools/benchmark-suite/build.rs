@@ -4,11 +4,37 @@ use std::process::Command;
 mod historical;
 
 fn main() {
-    let mut hash = 0xcbf2_9ce4_8422_2325;
-    for path in ["Cargo.toml", "build.rs", "historical.rs", "src"] {
-        hash_tree(Path::new(path), &mut hash);
-    }
-    println!("cargo:rustc-env=BENCH_HARNESS_HASH=fnv1a64-{hash:016x}");
+    fingerprint(
+        "HARNESS_HASH",
+        &["Cargo.toml", "build.rs", "historical.rs", "src"],
+    );
+    fingerprint("PROTOCOL_HASH", &["src/protocol.rs", "src/json.rs"]);
+    fingerprint(
+        "WORKLOAD_HASH",
+        &["src/fixtures.rs", "src/suites", "src/dxil_inspect.rs"],
+    );
+    fingerprint(
+        "METHODOLOGY_HASH",
+        &[
+            "src/lib.rs",
+            "src/compare.rs",
+            "src/stats.rs",
+            "src/env.rs",
+            "src/gpu_bridge.rs",
+        ],
+    );
+    fingerprint(
+        "ADAPTER_HASH",
+        &["src/adapter.rs", "src/adapters", "historical.rs"],
+    );
+    fingerprint(
+        "DEPENDENCIES_HASH",
+        &["../../Cargo.lock", "../../Cargo.toml", "Cargo.toml"],
+    );
+    println!(
+        "cargo:rustc-env=BENCH_TARGET={}",
+        std::env::var("TARGET").unwrap()
+    );
 
     println!("cargo::rustc-check-cfg=cfg(has_pub_bvh)");
     println!("cargo::rustc-check-cfg=cfg(has_texture_policy)");
@@ -53,6 +79,14 @@ fn main() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_owned());
     println!("cargo:rustc-env=BENCH_RUSTC_VERSION={rustc_version}");
+}
+
+fn fingerprint(name: &str, paths: &[&str]) {
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    for path in paths {
+        hash_tree(Path::new(path), &mut hash);
+    }
+    println!("cargo:rustc-env=BENCH_{name}=fnv1a64-{hash:016x}");
 }
 
 fn hash_tree(path: &Path, hash: &mut u64) {

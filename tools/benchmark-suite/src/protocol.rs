@@ -307,6 +307,7 @@ pub struct EnvInfo {
 #[derive(Debug, Clone)]
 pub struct RunReport {
     pub harness_hash: String,
+    pub fingerprints: Option<BenchmarkFingerprints>,
     pub protocol_version: u32,
     pub adapter: AdapterInfo,
     pub environment: EnvInfo,
@@ -314,6 +315,52 @@ pub struct RunReport {
     pub seed: u64,
     pub timestamp_utc: String,
     pub benchmarks: Vec<BenchmarkResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchmarkFingerprints {
+    pub protocol: String,
+    pub workloads: String,
+    pub methodology: String,
+    pub adapter: String,
+    pub production_revision: String,
+    pub toolchain: String,
+    pub target: String,
+    pub dependencies: String,
+}
+
+impl BenchmarkFingerprints {
+    pub fn current(production_revision: String) -> Self {
+        Self {
+            protocol: env!("BENCH_PROTOCOL_HASH").to_owned(),
+            workloads: env!("BENCH_WORKLOAD_HASH").to_owned(),
+            methodology: env!("BENCH_METHODOLOGY_HASH").to_owned(),
+            adapter: env!("BENCH_ADAPTER_HASH").to_owned(),
+            production_revision,
+            toolchain: env!("BENCH_RUSTC_VERSION").to_owned(),
+            target: env!("BENCH_TARGET").to_owned(),
+            dependencies: env!("BENCH_DEPENDENCIES_HASH").to_owned(),
+        }
+    }
+
+    pub fn compatible_with(&self, other: &Self) -> bool {
+        [
+            &self.protocol,
+            &self.workloads,
+            &self.methodology,
+            &self.toolchain,
+            &self.target,
+        ]
+        .into_iter()
+        .zip([
+            &other.protocol,
+            &other.workloads,
+            &other.methodology,
+            &other.toolchain,
+            &other.target,
+        ])
+        .all(|(base, candidate)| !base.is_empty() && base == candidate)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

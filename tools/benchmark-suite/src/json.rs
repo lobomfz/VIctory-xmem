@@ -446,6 +446,13 @@ impl RunReport {
                 JsonValue::Number(f64::from(self.protocol_version)),
             ),
             ("harness_hash", JsonValue::String(self.harness_hash.clone())),
+            (
+                "fingerprints",
+                self.fingerprints.as_ref().map_or(
+                    JsonValue::Null,
+                    crate::protocol::BenchmarkFingerprints::to_json,
+                ),
+            ),
             ("adapter", adapter),
             ("environment", env),
             ("profile", JsonValue::String(self.profile.clone())),
@@ -555,6 +562,11 @@ impl RunReport {
                 .and_then(JsonValue::as_str)
                 .unwrap_or_default()
                 .to_owned(),
+            fingerprints: obj
+                .get("fingerprints")
+                .filter(|value| !matches!(value, JsonValue::Null))
+                .map(crate::protocol::BenchmarkFingerprints::from_json)
+                .transpose()?,
             protocol_version,
             adapter,
             environment,
@@ -566,6 +578,48 @@ impl RunReport {
                 .ok_or_else(|| anyhow::anyhow!("invalid seed"))?,
             timestamp_utc: get("timestamp_utc")?.as_str().unwrap_or("").to_owned(),
             benchmarks,
+        })
+    }
+}
+
+impl crate::protocol::BenchmarkFingerprints {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj([
+            ("protocol", JsonValue::String(self.protocol.clone())),
+            ("workloads", JsonValue::String(self.workloads.clone())),
+            ("methodology", JsonValue::String(self.methodology.clone())),
+            ("adapter", JsonValue::String(self.adapter.clone())),
+            (
+                "production_revision",
+                JsonValue::String(self.production_revision.clone()),
+            ),
+            ("toolchain", JsonValue::String(self.toolchain.clone())),
+            ("target", JsonValue::String(self.target.clone())),
+            ("dependencies", JsonValue::String(self.dependencies.clone())),
+        ])
+    }
+
+    fn from_json(value: &JsonValue) -> Result<Self> {
+        let fields = value
+            .as_obj()
+            .ok_or_else(|| anyhow::anyhow!("invalid fingerprint object"))?;
+        let field = |key| {
+            fields
+                .get(key)
+                .and_then(JsonValue::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("missing fingerprint `{key}`"))
+        };
+        Ok(Self {
+            protocol: field("protocol")?,
+            workloads: field("workloads")?,
+            methodology: field("methodology")?,
+            adapter: field("adapter")?,
+            production_revision: field("production_revision")?,
+            toolchain: field("toolchain")?,
+            target: field("target")?,
+            dependencies: field("dependencies")?,
         })
     }
 }

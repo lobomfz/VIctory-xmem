@@ -44,6 +44,7 @@ fn dummy_result(name: &str, suite: &str, digest: &str, ok: bool) -> BenchmarkRes
 fn dummy_report(bench: BenchmarkResult) -> RunReport {
     RunReport {
         harness_hash: env!("BENCH_HARNESS_HASH").to_owned(),
+        fingerprints: None,
         protocol_version: PROTOCOL_VERSION,
         adapter: AdapterInfo {
             name: "xmem".into(),
@@ -75,6 +76,28 @@ fn dummy_report(bench: BenchmarkResult) -> RunReport {
         timestamp_utc: "unix-0".into(),
         benchmarks: vec![bench],
     }
+}
+
+#[test]
+fn fork_contract_accepts_different_adapters_but_rejects_different_workloads() {
+    use victory_benchmark_suite::protocol::BenchmarkFingerprints;
+    let mut baseline = dummy_report(dummy_result("memory/smoke", "memory", "digest", true));
+    baseline.fingerprints = Some(BenchmarkFingerprints::current("baseline".into()));
+    let mut candidate = baseline.clone();
+    candidate.harness_hash = "another harness".to_owned();
+    candidate.adapter.name = "another adapter".to_owned();
+    let contract = candidate.fingerprints.as_mut().unwrap();
+    contract.adapter = "another implementation".into();
+    contract.dependencies = "different dependencies".into();
+    contract.production_revision = "candidate revision".into();
+    let roundtrip = RunReport::from_json_str(&candidate.to_json().to_pretty_string()).unwrap();
+    assert_eq!(roundtrip.fingerprints, candidate.fingerprints);
+    assert!(compare_reports(baseline.clone(), candidate.clone(), 1, false).compatible);
+
+    candidate.fingerprints.as_mut().unwrap().workloads = "changed workload contract".into();
+    let incompatible = compare_reports(baseline, candidate, 1, false);
+    assert!(!incompatible.compatible);
+    assert!(incompatible.deltas[0].change_pct.is_none());
 }
 
 #[test]

@@ -20,6 +20,7 @@ Additional commands:
 
 ```sh
 ./tools/benchmark-suite/run --list
+./tools/benchmark-suite/run capabilities
 ./tools/benchmark-suite/run env
 ./tools/benchmark-suite/run verify-sensitivity
 ./tools/benchmark-suite/run compare-forks /path/to/fork-a /path/to/fork-b
@@ -97,4 +98,4 @@ Other forks (such as ReVIctory, MiniVI, Mandy, or Foxhound) can participate in `
 3. Returning `AdapterOutcome::Unsupported(...)` for any subsystem not yet exposed in that fork.
 4. Exporting identical `results.json` schema via `--emit-json` / `./tools/benchmark-suite/run`.
 
-Only compatible protocol and workload versions are compared; mismatches are flagged explicitly.
+Use `capabilities` to discover the adapter, supported primitives, workload versions, and compatibility fingerprints without running a benchmark. Protocol, common workload, measurement method, Rust toolchain, and target must match. Adapter, production revision, and resolved dependencies are recorded as provenance and may differ. The compare path still checks each workload's shape and outputs.

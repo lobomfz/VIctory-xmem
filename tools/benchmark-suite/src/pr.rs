@@ -955,6 +955,7 @@ mod tests {
     fn coverage_distinguishes_partial_and_missing() {
         let dummy_report = |names: &[&str]| RunReport {
             harness_hash: env!("BENCH_HARNESS_HASH").to_owned(),
+            fingerprints: None,
             protocol_version: PROTOCOL_VERSION,
             adapter: AdapterInfo {
                 name: "xmem".into(),

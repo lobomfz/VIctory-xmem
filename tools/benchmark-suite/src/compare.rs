@@ -518,6 +518,7 @@ pub fn merge_rounds(rounds: Vec<RunReport>) -> Result<RunReport> {
             || first.profile != round.profile
             || first.seed != round.seed
             || first.harness_hash != round.harness_hash
+            || first.fingerprints != round.fingerprints
             || first.benchmarks.len() != round.benchmarks.len()
         {
             bail!("incompatible benchmark configuration in run {}", number + 2);
@@ -766,14 +767,27 @@ pub fn compare_reports(
     rounds: usize,
     interleaved: bool,
 ) -> ComparisonReport {
-    let mut incompatibility_reason =
-        if baseline.harness_hash.is_empty() || baseline.harness_hash != candidate.harness_hash {
-            Some("missing or different benchmark harness fingerprint".to_owned())
-        } else if baseline.profile != candidate.profile || baseline.seed != candidate.seed {
-            Some("profile or seed mismatch".to_owned())
-        } else {
-            None
-        };
+    let compatible_contract = match (&baseline.fingerprints, &candidate.fingerprints) {
+        (Some(base), Some(cand)) => base.compatible_with(cand),
+        (None, None) => {
+            !baseline.harness_hash.is_empty() && baseline.harness_hash == candidate.harness_hash
+        }
+        _ => false,
+    };
+    let mut incompatibility_reason = if !compatible_contract {
+        Some(
+            "missing or different protocol, workload, measurement, or toolchain fingerprint"
+                .to_owned(),
+        )
+    } else if baseline.profile != candidate.profile
+        || baseline.seed != candidate.seed
+        || baseline.environment.build_profile != candidate.environment.build_profile
+        || baseline.adapter.protocol_version != candidate.adapter.protocol_version
+    {
+        Some("workload profile, build profile, or seed mismatch".to_owned())
+    } else {
+        None
+    };
     if baseline.protocol_version != candidate.protocol_version {
         incompatibility_reason = Some(format!(
             "protocol mismatch: baseline={} vs candidate={}",
@@ -910,6 +924,15 @@ pub fn compare_reports(
             }
         } else if let Some(en) = equiv_note {
             note = format!("{note}; {en}");
+        }
+        let different_adapter = baseline
+            .fingerprints
+            .as_ref()
+            .zip(candidate.fingerprints.as_ref())
+            .is_some_and(|(base, cand)| base.adapter != cand.adapter);
+        if different_adapter && equiv == OutputEquivalence::StructurallyValidUnverified {
+            class = ComparisonClass::Inconclusive;
+            note.push_str("; cross-adapter output parity remains unverified");
         }
 
         let med = |r: &BenchmarkResult| median(&r.samples_ms);

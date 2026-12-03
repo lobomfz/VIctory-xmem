@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
+use victory_benchmark_suite::adapter::BenchmarkAdapter;
 use victory_benchmark_suite::adapters::xmem::XmemAdapter;
 use victory_benchmark_suite::compare::{
     CompareOptions, compare_flags, compare_forks, compare_pr, compare_reports, compare_revisions,
@@ -143,6 +144,8 @@ enum Cmd {
     Env,
     /// List available suites and workload versions.
     List,
+    /// Print the adapter capabilities and compatibility fingerprints as JSON.
+    Capabilities,
 }
 
 #[derive(Args)]
@@ -323,6 +326,48 @@ fn main() -> Result<()> {
     }
 
     match &cli.cmd {
+        Some(Cmd::Capabilities) => {
+            use victory_benchmark_suite::json::JsonValue;
+            use victory_benchmark_suite::protocol::BenchmarkFingerprints;
+            let adapter = XmemAdapter.info();
+            let manifest = BenchmarkFingerprints::current(
+                victory_benchmark_suite::env::git_revision(&repo_root),
+            );
+            let suites = SuiteId::ALL
+                .into_iter()
+                .map(|suite| {
+                    JsonValue::obj([
+                        ("id", JsonValue::String(suite.as_str().to_owned())),
+                        (
+                            "version",
+                            JsonValue::Number(f64::from(workload_version(suite))),
+                        ),
+                    ])
+                })
+                .collect();
+            let capabilities = JsonValue::obj([
+                (
+                    "protocol_version",
+                    JsonValue::Number(f64::from(adapter.protocol_version)),
+                ),
+                ("adapter", JsonValue::String(adapter.name)),
+                ("fork", JsonValue::String(adapter.fork)),
+                (
+                    "capabilities",
+                    JsonValue::Array(
+                        adapter
+                            .capabilities
+                            .into_iter()
+                            .map(JsonValue::String)
+                            .collect(),
+                    ),
+                ),
+                ("workloads", JsonValue::Array(suites)),
+                ("fingerprints", manifest.to_json()),
+            ]);
+            println!("{}", capabilities.to_pretty_string());
+            Ok(())
+        }
         Some(Cmd::Env) => {
             let (env, gpu) = detect_environment(&repo_root, cli.cpu_only);
             println!("OS/Arch:    {} {}", env.os, env.arch);
