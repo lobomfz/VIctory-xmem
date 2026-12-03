@@ -168,3 +168,8 @@ cargo test -p xtask -- switches
 git commit -m "benchmark-suite: <summary>"
 git push fork tools/benchmark-suite
 ```
+
+## 5. Antigravity Pass 2B continuation
+
+- Recovered at Benchmark Suite commit `030d1a8`. Completed Antigravity artifacts for #351, #352 and #356 are in the main checkout's ignored `local/benchmarks/pass2b-*` directories. No active benchmark process was found. The uncommitted #308 fixture edit in `src/suites/front_plan_bench.rs` and both main-checkout stashes were preserved.
+- #351 finalized at `c15e194d41a2e72ead5188e59c8fa57476a62c35`. The matched-switch replay against `45591b0f6daf6f5d2a738307d72713428c958633` measured 5.451 → 4.211 ms, a paired −24.31% (95% CI −29.38% to −18.87%). The extended fixture's directory and guest raw loads each fell 12 → 3, with both rejected DXIL digests unchanged. GPU semantic parity is unverified. Results and the reproduction command are published in upstream #351. The artifacts are in this worktree under `local/benchmarks/pass2b-351-matched`.
