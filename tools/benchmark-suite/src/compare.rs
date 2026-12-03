@@ -860,6 +860,8 @@ pub fn check_equivalence(
 
     let decision_oracle = match b.name.as_str() {
         "residency/promotion_ranking" => Some("promotion_weight_and_budget"),
+        "residency/promotion_ranking_shadow" => Some("promotion_weight_and_shadow_diff"),
+        "residency/vram_pressure_budget" => Some("vram_pressure_hysteresis_bounds"),
         "textures/gpu_written_staging_policy" => Some("staging_coverage_and_refresh"),
         "textures/stream_queue_policy" => Some("due_queue_membership_and_budget"),
         _ => None,
@@ -906,7 +908,9 @@ pub fn check_equivalence(
         b.name.as_str(),
         "shaders/translate_corpus"
             | "shaders/guest_load_clusters"
+            | "shaders/guest_load_clusters_extended"
             | "shaders/uniform_guest_loads"
+            | "shaders/uniform_smem_and_wide_loads"
             | "shaders/node_probe_emit"
     ) && base_valid
         && cand_valid
