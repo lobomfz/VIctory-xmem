@@ -283,6 +283,7 @@ fn build_compare_opts(
         .max(1);
     Ok(CompareOptions {
         suites,
+        select_pr_suites: cli.pr.is_some() && cli.suite.is_none(),
         profile,
         cpu_only: cli.cpu_only,
         rounds: blocks,

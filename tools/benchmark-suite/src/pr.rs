@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use crate::json::{self, JsonValue};
 use crate::protocol::{
     ActivationSummary, BenchStatus, CoverageReport, CoverageStatus, DetectedFlag, FileCoverage,
-    PrSummary, RunReport,
+    PrSummary, RunReport, SuiteId,
 };
 
 pub fn resolve_pr(
@@ -776,6 +776,69 @@ fn is_non_runtime_file(path: &str) -> bool {
         || matches!(path, "LICENSE" | ".gitignore" | ".gitattributes")
 }
 
+pub fn documentation_only(files: &[String]) -> bool {
+    files.iter().all(|file| is_non_runtime_file(file))
+}
+
+pub fn select_suites(files: &[String], functions: &BTreeMap<String, Vec<String>>) -> Vec<SuiteId> {
+    use SuiteId::*;
+    let mut suites = BTreeSet::new();
+    for path in files.iter().filter(|path| !is_non_runtime_file(path)) {
+        let has = |needle| {
+            functions
+                .get(path)
+                .is_some_and(|names| names.iter().any(|name| name.contains(needle)))
+        };
+        let add: &[SuiteId] = if path.starts_with("crates/victory-shader/src/bvh") {
+            &[Raytracing]
+        } else if path.contains("victory-shader/") || path.ends_with("/shader_cache.rs") {
+            &[Shaders]
+        } else if path.contains("/um/residency")
+            || path.ends_with("/residency.rs")
+            || path.ends_with("/pull.rs")
+        {
+            &[Residency]
+        } else if path.contains("/um/") || path.ends_with("/um.rs") {
+            &[Mapping, Residency]
+        } else if path.ends_with("/draw.rs") {
+            if has("bake") || has("texture") || has("stream") {
+                &[Textures]
+            } else if has("range") || has("span") || has("heap_buffer") {
+                &[Descriptors, Memory]
+            } else {
+                &[Descriptors, Textures]
+            }
+        } else if path.contains("victory-formats/src/texture")
+            || path.contains("/texture")
+            || (path.ends_with("/host.rs") && (has("texture") || has("present_clock")))
+        {
+            &[Textures]
+        } else if path.contains("/descriptor") || path.ends_with("/device.rs") {
+            &[Descriptors]
+        } else if path.contains("victory-pipeline/")
+            || path.ends_with("/memory.rs")
+            || path.contains("/rtbench")
+            || path.ends_with("/shadow.rs")
+        {
+            &[Memory]
+        } else if path.ends_with("/host.rs") && (has("refresh") || has("front")) {
+            &[Memory, Sync]
+        } else if path.ends_with("/list.rs")
+            || path.ends_with("/queue.rs")
+            || path.ends_with("/fence.rs")
+            || path.contains("xasync")
+        {
+            &[Sync]
+        } else if path.contains("/node_test") {
+            &[Raytracing]
+        } else {
+            &[]
+        };
+        suites.extend(add.iter().copied());
+    }
+    suites.into_iter().collect()
+}
+
 fn classify_file_coverage(file: &str, passed: &BTreeSet<&str>) -> (Vec<String>, Option<String>) {
     let has = |name: &str| passed.contains(name);
 
@@ -1115,6 +1178,23 @@ mod revision_tests {
                 "outer".to_owned()
             ])
         );
+    }
+
+    #[test]
+    fn pr_selection_uses_changed_production_paths() {
+        let shader_files = [
+            "crates/victory-shader/src/emit/lower.rs".into(),
+            "crates/victory-gpu/src/shader_cache.rs".into(),
+            "README.md".into(),
+        ];
+        assert_eq!(
+            select_suites(&shader_files, &BTreeMap::new()),
+            [SuiteId::Shaders]
+        );
+        let file = "crates/victory-gpu/src/draw.rs".to_owned();
+        let functions = BTreeMap::from([(file.clone(), vec!["bake_candidates".into()])]);
+        assert_eq!(select_suites(&[file], &functions), [SuiteId::Textures]);
+        assert!(select_suites(&["docs/README.md".into()], &BTreeMap::new()).is_empty());
     }
 
     #[test]

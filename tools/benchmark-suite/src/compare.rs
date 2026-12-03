@@ -18,6 +18,7 @@ use crate::stats::{
 #[derive(Debug, Clone)]
 pub struct CompareOptions {
     pub suites: Vec<SuiteId>,
+    pub select_pr_suites: bool,
     pub profile: Profile,
     pub cpu_only: bool,
     /// Number of A/B/B/A blocks (each block executes Baseline, Candidate, Candidate, Baseline).
@@ -75,7 +76,7 @@ pub fn compare_revisions(
         &base_sha,
         harness.path(),
         &opts.base_features,
-        opts.offline,
+        opts,
     )?;
     let cand_target = match prepare_revision_target(
         repo_root,
@@ -84,7 +85,7 @@ pub fn compare_revisions(
         &cand_sha,
         harness.path(),
         &opts.cand_features,
-        opts.offline,
+        opts,
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -120,6 +121,55 @@ pub fn compare_pr(
     mut opts: CompareOptions,
 ) -> Result<ComparisonReport> {
     let pr_info: PrSummary = pr::resolve_pr(repo_root, pr_number, pr_repo, opts.offline)?;
+    if opts.select_pr_suites {
+        if pr::documentation_only(&pr_info.changed_files) {
+            let mut baseline = crate::run_all(
+                repo_root,
+                &crate::adapters::xmem::XmemAdapter,
+                &crate::RunOptions {
+                    suites: Vec::new(),
+                    cpu_only: true,
+                    profile: opts.profile,
+                    seed: opts.seed,
+                    warmup_override: opts.warmup_override,
+                    ..crate::RunOptions::default()
+                },
+            );
+            let mut candidate = baseline.clone();
+            for (report, sha) in [
+                (&mut baseline, &pr_info.base_sha),
+                (&mut candidate, &pr_info.head_sha),
+            ] {
+                report.environment.git_commit = sha.clone();
+                if let Some(fingerprints) = &mut report.fingerprints {
+                    fingerprints.production_revision = sha.clone();
+                }
+            }
+            let mut report = compare_reports(baseline, candidate, 0, false);
+            report.coverage = Some(analyze_coverage(
+                &pr_info.changed_files,
+                &pr_info.changed_functions,
+                None,
+                &report.candidate,
+            ));
+            report.pr_info = Some(pr_info);
+            return Ok(report);
+        }
+        let selected = pr::select_suites(&pr_info.changed_files, &pr_info.changed_functions);
+        if !selected.is_empty() {
+            eprintln!(
+                "PR workloads selected by changed paths: {}",
+                selected
+                    .iter()
+                    .map(|suite| suite.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            opts.suites = selected;
+        } else {
+            bail!("no benchmark suite maps to the changed files; choose a workload with --suite");
+        }
+    }
     if auto_flags {
         for flag in &pr_info.auto_flags {
             if !opts.cand_env.iter().any(|(k, _)| k == &flag.name) {
@@ -227,9 +277,30 @@ fn prepare_revision_target(
     sha: &str,
     harness: &Path,
     features: &[String],
-    offline: bool,
+    opts: &CompareOptions,
 ) -> Result<PreparedTarget> {
     let short_sha = &sha[..12.min(sha.len())];
+    let feature_key = blake3::hash(features.join("\0").as_bytes()).to_hex();
+    let artifact_suffix = if features.is_empty() {
+        short_sha.to_owned()
+    } else {
+        format!("{short_sha}-{}", &feature_key[..12])
+    };
+    let target_dir = repo_root.join("target/bench-cache").join(artifact_suffix);
+    if opts.cpu_only && !opts.keep_worktrees {
+        let worktree = cached_cpu_snapshot(repo_root, sha, harness)?;
+        let target_dir =
+            target_dir.join(worktree.file_name().context("missing CPU snapshot name")?);
+        let binary = build_target_binary(&worktree, &target_dir, features, opts.offline)?;
+        return Ok(PreparedTarget {
+            worktree,
+            binary,
+            commit_sha: sha.to_owned(),
+            rev_label: rev_label.to_owned(),
+            owns_worktree: false,
+            git_worktree: false,
+        });
+    }
     let wt_dir = repo_root
         .join("target/bench-worktrees")
         .join(format!("{tag}-{short_sha}-{}", std::process::id()));
@@ -255,54 +326,11 @@ fn prepare_revision_target(
     } else {
         let _ = std::fs::remove_dir_all(&wt_dir);
         std::fs::create_dir_all(&wt_dir)?;
-        let mut arch = Command::new("git")
-            .args(["archive", "--format=tar", sha])
-            .current_dir(repo_root)
-            .stdout(Stdio::piped())
-            .spawn()
-            .context("spawning git archive")?;
-        let arch_out = arch
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("missing git archive stdout"))?;
-        let tar_status = Command::new("tar")
-            .args(["-xf", "-"])
-            .arg("-C")
-            .arg(&wt_dir)
-            .stdin(Stdio::from(arch_out))
-            .status()
-            .context("extracting git archive")?;
-        let arch_status = arch.wait()?;
-        if !arch_status.success() || !tar_status.success() {
-            bail!("failed to materialize clean snapshot for {sha}");
-        }
+        archive_snapshot(repo_root, sha, &wt_dir)?;
     }
 
-    {
-        let dst_suite = wt_dir.join("tools/benchmark-suite");
-        if dst_suite.exists() {
-            let _ = std::fs::remove_dir_all(&dst_suite);
-        }
-        copy_dir_filtered(harness, &dst_suite)?;
-        let root_toml_path = wt_dir.join("Cargo.toml");
-        let root_toml = std::fs::read_to_string(&root_toml_path)
-            .context("reading worktree Cargo.toml for overlay")?;
-        if !root_toml.contains("tools/benchmark-suite") {
-            let patched =
-                root_toml.replacen("\"xtask\"", "\"xtask\", \"tools/benchmark-suite\"", 1);
-            std::fs::write(&root_toml_path, patched)?;
-        }
-    }
-
-    let feat_suffix = if features.is_empty() {
-        String::new()
-    } else {
-        format!("-{}", features.join("_"))
-    };
-    let target_dir = repo_root
-        .join("target/bench-cache")
-        .join(format!("{short_sha}{feat_suffix}"));
-    let binary = build_target_binary(&wt_dir, &target_dir, features, offline)?;
+    overlay_harness(&wt_dir, harness)?;
+    let binary = build_target_binary(&wt_dir, &target_dir, features, opts.offline)?;
 
     Ok(PreparedTarget {
         worktree: wt_dir,
@@ -312,6 +340,86 @@ fn prepare_revision_target(
         owns_worktree: true,
         git_worktree,
     })
+}
+
+fn archive_snapshot(repo: &Path, revision: &str, destination: &Path) -> Result<()> {
+    let mut archive = Command::new("git")
+        .args(["archive", "--format=tar", revision])
+        .current_dir(repo)
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("spawning git archive")?;
+    let tar_status = Command::new("tar")
+        .args(["-xf", "-", "-C"])
+        .arg(destination)
+        .stdin(Stdio::from(
+            archive.stdout.take().context("missing archive stream")?,
+        ))
+        .status();
+    if !archive.wait()?.success() || !tar_status.context("extracting revision archive")?.success() {
+        bail!("failed to materialize clean snapshot for {revision}");
+    }
+    Ok(())
+}
+
+fn overlay_harness(snapshot: &Path, harness: &Path) -> Result<()> {
+    let destination = snapshot.join("tools/benchmark-suite");
+    if destination.exists() {
+        std::fs::remove_dir_all(&destination)?;
+    }
+    copy_dir_filtered(harness, &destination)?;
+    let manifest = snapshot.join("Cargo.toml");
+    let contents = std::fs::read_to_string(&manifest).context("reading workspace Cargo.toml")?;
+    if !contents.contains("tools/benchmark-suite") {
+        let patched = contents.replacen("\"xtask\"", "\"xtask\", \"tools/benchmark-suite\"", 1);
+        if patched == contents {
+            bail!("cannot add the harness to {}", manifest.display());
+        }
+        std::fs::write(manifest, patched)?;
+    }
+    Ok(())
+}
+
+fn cached_cpu_snapshot(repo: &Path, revision: &str, harness: &Path) -> Result<PathBuf> {
+    let root = repo.join("target/bench-snapshots");
+    std::fs::create_dir_all(&root)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"victory-cpu-snapshot-v1");
+    for path in ["Cargo.toml", "build.rs", "historical.rs", "src"] {
+        hash_snapshot_inputs(harness, &harness.join(path), &mut hash)?;
+    }
+    let destination = root.join(format!("{revision}-{}", hash.finalize().to_hex()));
+    if destination.is_dir() {
+        eprintln!("Reusing verification snapshot for {}", &revision[..12]);
+        return Ok(destination);
+    }
+    let staging = tempfile::tempdir_in(&root)?;
+    archive_snapshot(repo, revision, staging.path())?;
+    overlay_harness(staging.path(), harness)?;
+    if let Err(error) = std::fs::rename(staging.path(), &destination)
+        && !destination.is_dir()
+    {
+        return Err(error).context("publishing CPU revision snapshot");
+    }
+    Ok(destination)
+}
+
+fn hash_snapshot_inputs(root: &Path, path: &Path, hash: &mut blake3::Hasher) -> Result<()> {
+    if path.is_dir() {
+        let mut entries = std::fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            hash_snapshot_inputs(root, &entry.path(), hash)?;
+        }
+    } else {
+        let name = path.strip_prefix(root)?.to_string_lossy();
+        let contents = std::fs::read(path)?;
+        for field in [name.as_bytes(), contents.as_slice()] {
+            hash.update(&(field.len() as u64).to_le_bytes())
+                .update(field);
+        }
+    }
+    Ok(())
 }
 
 fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
@@ -342,6 +450,7 @@ fn build_target_binary(
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(target_dir)?;
     let mut cmd = Command::new("cargo");
+    cmd.current_dir(repo_dir);
     cmd.args([
         "build",
         "--release",

@@ -43,6 +43,8 @@ Additional commands:
 
 Online PR mode verifies both fetched object IDs against GitHub metadata and benchmarks the head against its actual merge base. A subsequent `--offline` run reuses that verified snapshot and locally cached Cargo dependencies. Use `--base-env` and `--cand-env` to control feature switches explicitly. Automatic opt-in detection is a heuristic; verify activation and coverage in the report. Coverage can be verified, inferred, partial, or missing. A different DXIL digest with valid structure still needs execution evidence for semantic parity.
 
+PR mode selects suites from changed runtime paths when `--suite` is omitted. For paths without a workload mapping, supply `--suite` explicitly. Documentation-only PRs resolve revisions and produce a coverage report without compiling historical workloads. CPU revision comparisons keep a content-addressed source cache under `target/bench-snapshots` so Cargo can reuse builds across attempts.
+
 Comparison exit codes are `0` for success, `1` for execution errors, `2` for correctness failures, `3` for incompatible measurements, `4` for a significant regression beyond `--max-regression-pct` with `--strict` (default 5%), and `5` when `--require-coverage` or `--require-gpu` cannot be satisfied.
 
 ## Methodology & Metrics
