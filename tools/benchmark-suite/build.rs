@@ -71,7 +71,8 @@ fn main() {
     track_optional_source(texture_policy);
     if texture_policy.is_file() {
         println!("cargo::rustc-cfg=has_texture_policy");
-    } else if historical::bake_policy(Path::new(&out)) {
+    }
+    if historical::bake_policy(Path::new(&out)) {
         println!("cargo::rustc-cfg=historical_bake_policy");
     }
 

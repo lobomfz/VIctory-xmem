@@ -31,7 +31,7 @@ fn missing(ctx: &RunCtx<'_>, suite: SuiteId, name: &str) -> BenchmarkResult {
 #[path = "../../../../crates/victory-gpu/src/texture_policy.rs"]
 mod portable;
 
-#[cfg(has_texture_policy)]
+#[cfg(all(has_texture_policy, not(historical_bake_policy)))]
 mod production {
     pub(super) use super::portable::bake_record_range;
 
