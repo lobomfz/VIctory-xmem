@@ -726,8 +726,9 @@ pub fn uniform_smem_wide_rejected_containers() -> Vec<(&'static str, Vec<u8>)> {
         0xF408_0202,
         0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (root UAV)
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-        0x8704_FF02,
-        0xFFFF_0000, // s_and_b32 s4, s2, 0xffff_0000
+        0x7E08_0500, // v_readfirstlane_b32 s4, v0 (non-user-data -> never uniform)
+        0x8704_FF04,
+        0xFFFF_0000, // s_and_b32 s4, s4, 0xffff_0000
         0x8804_FF04,
         65520,       // s_or_b32 s4, s4, 65520 (65520 + 32 > 65536 crosses guest page)
         0xBE85_0303, // s_mov_b32 s5, s3
