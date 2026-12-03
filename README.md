@@ -61,7 +61,8 @@ shell line before `run.sh` are cleared; put them after the mode instead:
 | `VICTORY_CARD_PULL=0` | The CPU reads title memory on the card itself; `1`: always by the card's copies. Unset, copies only where the CPU reads it under 1000 MB/s (the log's `unified memory: the CPU reads` line says how fast) |
 | `VICTORY_PAGES_SEEN=1` | Also move to the card title pages it was only shown, never read hot (off: they filled VRAM at 8 MB/s) |
 | `KEEP_FREE=4096` | MiB of RAM left to the rest of the system (default 8192); the game gets what is available less this, and stutters under 12 GiB |
-| `VICTORY_FSR_4K=performance` | FSR 4 (quality, balanced or performance) to `VICTORY_OUTPUT`, 4K unless set, after `./setup.sh fsr4` |
+| `VICTORY_FSR_4K=performance` | FSR 4 (nativeaa, quality, balanced or performance) to `VICTORY_OUTPUT`, 4K unless set, after `./setup.sh fsr4` |
+| `VICTORY_FSR_4K=nativeaa` | FSR 4 anti-aliasing at full render resolution; e.g. `VICTORY_OUTPUT=2560x1440` keeps both render and output at 1440p |
 | `VICTORY_FIDELITYFX_FRAMEGEN=1` | AMD frame generation (FSR 3.1) on top of `VICTORY_FSR_4K`. An interface the title presents on a plane of its own stays sharp; otherwise it is interpolated with the scene |
 | `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1` | With `VICTORY_FIDELITYFX_FRAMEGEN=1`: frame generation without AMD's proxy swap chain. The frames are generated and presented on VIctory's own queue, the real one about half a frame after the generated one, so the proxy's second queue does not share the card's only graphics queue with the game (RADV). Off by default; the log's `stats: fg_direct` line counts the presents and where the real frames landed |
 | `VICTORY_FIDELITYFX_FRAMEGEN_DEBUG=7` | AMD's frame generation overlays, summed: 1 tear lines, 2 reset indicators, 4 debug view, 16 pacing lines (the proxy only) |

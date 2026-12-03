@@ -701,6 +701,25 @@ struct Upscaler {
 }
 
 impl Upscaler {
+    const NATIVE_AA: Self = Self {
+        scale: 1.0,
+        name: "FSR 4 Native AA",
+        short: "FSR4 AA",
+    };
+
+    fn size_label(&self, render: [u32; 2], output: [u32; 2], compact: bool) -> String {
+        let [ow, oh] = output;
+        let [rw, rh] = render;
+        let preset = if compact { self.short } else { self.name };
+        if render != output {
+            format!("{rw}x{rh} -> {ow}x{oh} [{preset}]")
+        } else if self.name == Self::NATIVE_AA.name {
+            format!("{ow}x{oh} [{preset}]")
+        } else {
+            format!("{ow}x{oh} [Native]")
+        }
+    }
+
     /// The title's render size for `output`, as it computes it (truncated).
     fn render_size(&self, output: [u32; 2]) -> [u32; 2] {
         output.map(|v| (v as f32 * self.scale) as u32)
@@ -718,6 +737,7 @@ fn upscaler() -> &'static Upscaler {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_ascii_lowercase());
         let fsr = |scale, name, short| Upscaler { scale, name, short };
         match var("VICTORY_FSR_4K").as_deref() {
+            Some("nativeaa" | "native-aa" | "aa") => Upscaler::NATIVE_AA,
             Some("quality") => fsr(2.0 / 3.0, "FSR 4 Quality", "FSR4 Q"),
             Some("balanced") => fsr(1.0 / 1.7, "FSR 4 Balanced", "FSR4 B"),
             Some("performance") => fsr(0.5, "FSR 4 Performance", "FSR4 P"),
@@ -1119,29 +1139,14 @@ impl GdiSurface {
         }
         let head = format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms);
         self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(s.fps));
-        // The size the title renders at, the output size, and what scales it;
-        // just the size when it renders at the output size.
-        let sizes = |upscaler: &str| {
-            let [ow, oh] = s.output_size;
-            let [rw, rh] = s.render_size;
-            if s.render_size == s.output_size {
-                format!("{ow}x{oh} [Native]")
-            } else {
-                format!("{rw}x{rh} -> {ow}x{oh} [{upscaler}]")
-            }
-        };
+        let sizes = s.upscaler.size_label(s.render_size, s.output_size, compact);
         let badge = if compact {
-            format!(
-                "{} | {}",
-                sizes(s.upscaler.short),
-                crate::framegen::hud_tag()
-            )
+            format!("{sizes} | {}", crate::framegen::hud_tag())
         } else {
             format!(
-                "VIctory {} | {} | {} | {}",
+                "VIctory {} | {} | {sizes} | {}",
                 env!("VICTORY_BUILD"),
                 s.mode_tag,
-                sizes(s.upscaler.name),
                 crate::framegen::hud_tag()
             )
         };
@@ -2304,6 +2309,27 @@ mod tests {
         // SAFETY: the DIB is `w * h * 4` bytes.
         out.extend_from_slice(unsafe { std::slice::from_raw_parts(surf.bits, size) });
         std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn native_aa_label_keeps_the_preset_at_equal_sizes() {
+        let size = [2560, 1440];
+        let aa = Upscaler::NATIVE_AA;
+        assert_eq!(
+            aa.size_label(size, size, false),
+            "2560x1440 [FSR 4 Native AA]"
+        );
+        assert_eq!(aa.size_label(size, size, true), "2560x1440 [FSR4 AA]");
+        let native = sample(false);
+        assert_eq!(
+            native.upscaler.size_label(size, size, false),
+            "2560x1440 [Native]"
+        );
+        let scaled = sample(true);
+        assert_eq!(
+            scaled.upscaler.size_label([1920, 1080], [3840, 2160], true),
+            "1920x1080 -> 3840x2160 [FSR4 P]"
+        );
     }
 
     /// Renders the HUD with GDI into BMPs in the folder `VICTORY_PANEL_PREVIEW`

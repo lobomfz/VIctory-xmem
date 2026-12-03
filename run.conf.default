@@ -103,7 +103,8 @@ VICTORY_PAGES_SEEN=
 KEEP_FREE=8192
 
 # FSR 4 to the output size (needs ./setup.sh fsr4).
-# choices: quality|balanced|performance
+# choices: nativeaa|quality|balanced|performance
+# nativeaa keeps render resolution equal to the output (anti-aliasing only).
 VICTORY_FSR_4K=
 
 # AMD frame generation on top of FSR 4.

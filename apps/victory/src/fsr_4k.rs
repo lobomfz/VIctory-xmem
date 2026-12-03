@@ -27,6 +27,7 @@ pub(super) fn requested_output() -> Result<[u32; 2]> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FsrPreset {
+    NativeAA,
     Quality,
     Balanced,
     Performance,
@@ -40,7 +41,7 @@ impl FsrPreset {
             Ok(name) => Self::from_name(&name.trim().to_ascii_lowercase())
                 .map(Some)
                 .with_context(|| {
-                    format!("VICTORY_FSR_4K={name}: expected quality, balanced, performance or 0")
+                    format!("VICTORY_FSR_4K={name}: expected nativeaa, quality, balanced, performance or 0")
                 }),
             Err(error) => Err(error.into()),
         }
@@ -48,6 +49,7 @@ impl FsrPreset {
 
     pub(super) fn from_name(name: &str) -> Option<Self> {
         match name {
+            "nativeaa" | "native-aa" | "aa" => Some(Self::NativeAA),
             "quality" => Some(Self::Quality),
             "balanced" => Some(Self::Balanced),
             "performance" => Some(Self::Performance),
@@ -57,6 +59,7 @@ impl FsrPreset {
 
     pub(super) fn name(self) -> &'static str {
         match self {
+            Self::NativeAA => "nativeaa",
             Self::Quality => "quality",
             Self::Balanced => "balanced",
             Self::Performance => "performance",
@@ -66,6 +69,7 @@ impl FsrPreset {
     // AMD SDK FFX_UPSCALE_QUALITY_MODE values and ratios.
     pub(super) fn mode(self) -> u8 {
         match self {
+            Self::NativeAA => 0,
             Self::Quality => 1,
             Self::Balanced => 2,
             Self::Performance => 3,
@@ -74,6 +78,7 @@ impl FsrPreset {
 
     pub(super) fn render_scale(self) -> f32 {
         match self {
+            Self::NativeAA => 1.0,
             Self::Quality => 2.0 / 3.0,
             Self::Balanced => 1.0 / 1.7,
             Self::Performance => 0.5,
@@ -191,6 +196,7 @@ mod tests {
         };
         let bytes = std::fs::read(path).unwrap();
         for (preset, size) in [
+            (FsrPreset::NativeAA, [3840, 2160]),
             (FsrPreset::Quality, [2560, 1440]),
             (FsrPreset::Balanced, [2258, 1270]),
             (FsrPreset::Performance, [1920, 1080]),
@@ -220,6 +226,10 @@ mod tests {
 
     #[test]
     fn fsr_below_4k_patches_title_output_and_keeps_the_fsr_preset() {
+        // At 1920x1080 the 4K interface plane is on by default and patches the
+        // output site with its own code; these check the plain output path.
+        // SAFETY: the FSR tests run on one thread (--test-threads=1).
+        unsafe { std::env::set_var("VICTORY_UI_PLANE", "0") };
         let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
             return;
         };
@@ -243,6 +253,43 @@ mod tests {
                 7u32.to_le_bytes()
             );
             assert_eq!(preset.render_size(output), render);
+        }
+    }
+
+    #[test]
+    fn native_aa_keeps_full_render_resolution_at_1440p() {
+        // At 1920x1080 the 4K interface plane is on by default and patches the
+        // output site with its own code; these check the plain output path.
+        // SAFETY: the FSR tests run on one thread (--test-threads=1).
+        unsafe { std::env::set_var("VICTORY_UI_PLANE", "0") };
+        assert_eq!(FsrPreset::from_name("nativeaa"), Some(FsrPreset::NativeAA));
+        assert_eq!(FsrPreset::NativeAA.mode(), 0);
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        for output in [[2560, 1440], [1920, 1080]] {
+            let mut image = victory_loader::prepare(&bytes).unwrap();
+            prepare_fsr(&mut image, FsrPreset::NativeAA, output).unwrap();
+            assert_eq!(FsrPreset::NativeAA.render_size(output), output);
+            assert_eq!(
+                *field::<4>(&mut image, 0x028e_f69b).unwrap(),
+                0u32.to_le_bytes()
+            );
+            assert_eq!(
+                *field::<4>(&mut image, 0x0224_352c).unwrap(),
+                output[0].to_le_bytes()
+            );
+            assert_eq!(
+                *field::<4>(&mut image, 0x0224_3537).unwrap(),
+                output[1].to_le_bytes()
+            );
+            let disp = i32::from_le_bytes(*field::<4>(&mut image, 0x028e_f6b6).unwrap());
+            let reference = 0x028e_f6ba_u32.wrapping_add_signed(disp);
+            assert_eq!(
+                f32::from_le_bytes(*field::<4>(&mut image, reference).unwrap()),
+                1.0
+            );
         }
     }
 }

@@ -278,13 +278,20 @@ fn the_titles_upscaler_runs_on_the_host() {
         );
         out
     };
-    // Exercise FidelityFX Quality at a 4K output resolution.
-    let render = match std::env::var("VICTORY_FSR_TEST_PRESET").as_deref() {
-        Ok("balanced") => [2258u32, 1270],
-        Ok("performance") => [1920, 1080],
-        _ => [2560, 1440],
+    let output = std::env::var("VICTORY_FSR_TEST_OUTPUT")
+        .ok()
+        .and_then(|v| {
+            v.split_once('x')
+                .and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?]))
+        })
+        .unwrap_or([3840u32, 2160]);
+    let ratio = match std::env::var("VICTORY_FSR_TEST_PRESET").as_deref() {
+        Ok("nativeaa") => 1.0,
+        Ok("balanced") => 1.7,
+        Ok("performance") => 2.0,
+        _ => 1.5,
     };
-    let output = [3840u32, 2160];
+    let render = output.map(|v| (v as f32 / ratio) as u32);
     let at = |size: [u32; 2], format, flags| make(texture(size[0].into(), size[1], format, flags));
     let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     let color = at(render, DXGI_FORMAT_R16G16B16A16_FLOAT, target);
@@ -400,7 +407,8 @@ fn the_titles_upscaler_runs_on_the_host() {
         width: &mut render_width,
         height: &mut render_height,
     };
-    for (mode, expected) in [(1, [2560, 1440]), (2, [2258, 1270]), (3, [1920, 1080])] {
+    for (mode, ratio) in [(0, 1.0), (1, 1.5), (2, 1.7), (3, 2.0)] {
+        let expected = output.map(|v| (v as f32 / ratio) as u32);
         resolution.quality = mode;
         assert_eq!(query(&mut context, &mut resolution.header), 0);
         assert_eq!([render_width, render_height], expected);
