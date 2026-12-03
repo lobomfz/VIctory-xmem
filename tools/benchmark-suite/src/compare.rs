@@ -484,6 +484,9 @@ fn build_target_binary(
     bail!("built binary not found in {}", target_dir.display());
 }
 
+#[cfg(windows)]
+mod windows_child;
+
 fn run_bounded(cmd: &mut Command, deadline: Option<Instant>) -> Result<std::process::ExitStatus> {
     let Some(deadline) = deadline else {
         return Ok(cmd.status()?);
@@ -496,6 +499,9 @@ fn run_bounded(cmd: &mut Command, deadline: Option<Instant>) -> Result<std::proc
     }
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(cmd, 0);
+    #[cfg(windows)]
+    let (mut child, job) = windows_child::spawn(cmd)?;
+    #[cfg(not(windows))]
     let mut child = cmd.spawn()?;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -512,6 +518,8 @@ fn run_bounded(cmd: &mut Command, deadline: Option<Instant>) -> Result<std::proc
                     .stderr(Stdio::null())
                     .status();
             }
+            #[cfg(windows)]
+            drop(job);
             let _ = child.kill();
             let _ = child.wait();
             bail!(
