@@ -7,6 +7,7 @@ use crate::protocol::{BenchStatus, BenchmarkResult, Profile, SuiteId, workload_v
 use crate::stats::summarize_micro;
 
 mod asking_ranges_bench;
+mod clean_watch_bench;
 pub mod descriptors;
 mod descriptor_spans;
 pub mod frame;

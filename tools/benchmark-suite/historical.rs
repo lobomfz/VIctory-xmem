@@ -4,6 +4,51 @@
 
 use std::{fs, path::Path};
 
+pub fn clean_watch_ranges(out: &Path) -> bool {
+    let path = Path::new("../../crates/victory-gpu/src/watch.rs");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let Ok(source) = fs::read_to_string(path) else {
+        return false;
+    };
+    let (Some(bits), Some(blocks), Some(mask), Some(guard)) = (
+        item(&source, "impl Bits {"),
+        item(&source, "impl Blocks {"),
+        item(&source, "fn in_word(at: usize, from: usize, to: usize) -> u64 {"),
+        item(&source, "fn guard(start: usize, end: usize) -> Option<Vec<usize>> {"),
+    ) else {
+        return false;
+    };
+    let Some(predicate) = guard.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("if g.clean.")?
+            .strip_suffix(" && !BESIDE.any(first, last) {")
+    }) else {
+        return false;
+    };
+    let implementation = match predicate {
+        "range(first..last).count() == last - first" => "count_set_bits",
+        "covers(first, last)" => "check_bitmap_words",
+        _ => return false,
+    };
+    let generated = format!(
+        "use std::ops::{{Bound, RangeBounds}};\n\
+         struct Bits([std::sync::atomic::AtomicPtr<BitsPiece>; Bits::PIECES]);\n\
+         type BitsPiece = [std::sync::atomic::AtomicU64; Bits::WORDS];\n\
+         pub(super) struct Blocks(Bits);\n\
+         {bits}\n{blocks}\n{mask}\n\
+         pub(super) const IMPLEMENTATION: &str = {implementation:?};\n\
+         pub(super) fn setup(clean: std::ops::Range<usize>) -> Blocks {{\n\
+             let set = Blocks::new();\n\
+             set.insert_all(clean);\n\
+             set\n\
+         }}\n\
+         pub(super) fn clear(set: &Blocks, block: usize) {{ set.remove(block); }}\n\
+         pub(super) fn covers(set: &Blocks, first: usize, last: usize) -> bool {{ set.{predicate} }}\n"
+    );
+    fs::write(out.join("historical_watch.rs"), generated).expect("write write-watch bitmap items");
+    true
+}
+
 pub fn residency_policy(out: &Path) -> bool {
     let path = Path::new("../../crates/victory-gpu/src/um/residency.rs");
     println!("cargo:rerun-if-changed={}", path.display());

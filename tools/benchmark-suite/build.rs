@@ -68,6 +68,10 @@ fn main() {
     if historical::texture_queue(Path::new(&out)) {
         println!("cargo::rustc-cfg=has_texture_queue");
     }
+    println!("cargo::rustc-check-cfg=cfg(has_clean_watch_ranges)");
+    if historical::clean_watch_ranges(Path::new(&out)) {
+        println!("cargo::rustc-cfg=has_clean_watch_ranges");
+    }
     track_optional_source(texture_policy);
     if texture_policy.is_file() {
         println!("cargo::rustc-cfg=has_texture_policy");

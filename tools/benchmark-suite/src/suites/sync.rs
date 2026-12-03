@@ -9,12 +9,14 @@ use crate::protocol::{BenchmarkResult, SuiteId};
 use crate::suites::{RunCtx, make_error_result, make_micro_result, make_unsupported_result};
 
 pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
-    vec![
+    let mut results = vec![
         bench_worker_pool_and_fences(ctx),
         bench_xasync_and_d3d12x_fence(ctx),
         super::asking_ranges_bench::bench(ctx),
         bench_gpu_barrier_and_fence(ctx),
-    ]
+    ];
+    results.extend(super::clean_watch_bench::bench(ctx));
+    results
 }
 
 /// Cross-platform producer-consumer work queue + atomic fence signaling

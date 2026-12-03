@@ -689,6 +689,10 @@ fn measure_activation(
                     && less("disjoint_blocks");
                 added || scoped
             }
+            "sync/write_watch_clean_ranges" | "sync/write_watch_mixed_ranges" => {
+                base_r.extra.get("implementation").is_some_and(|s| s == "count_set_bits")
+                    && cand_r.extra.get("implementation").is_some_and(|s| s == "check_bitmap_words")
+            }
             "mapping/radv_shown_cursor_model" => less("tree_lookups"),
             "mapping/radv_dirty_range_sort_model" => more("sorts_skipped") && less("sorts_executed"),
             _ => false,
@@ -1243,13 +1247,17 @@ fn classify_file_coverage(file: &str, passed: &BTreeSet<&str>) -> (Vec<String>, 
     }
 
     if file == "crates/victory-gpu/src/watch.rs" {
-        let ex: Vec<_> = ["sync/write_watch_asking_ranges"]
+        let ex: Vec<_> = [
+            "sync/write_watch_asking_ranges",
+            "sync/write_watch_clean_ranges",
+            "sync/write_watch_mixed_ranges",
+        ]
             .into_iter()
             .filter(|name| has(name))
             .map(str::to_owned)
             .collect();
         let gap = Some(
-            "synthetic AskingRanges model exercises hold/drop/batch logic; Windows GetWriteWatch kernel calls were not run"
+            "CPU fixtures exercise interval or bitmap operations; native write-watch and lock contention are outside these workloads"
                 .to_owned(),
         );
         return (ex, gap);

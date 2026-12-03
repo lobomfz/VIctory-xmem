@@ -51,7 +51,16 @@ fn cpu_smoke_suite_passes_correctness_and_reports_gpu_unsupported() {
             "descriptors/d3d12x_heap_and_copy" | "sync/xasync_and_d3d12x_fence"
         );
         let queue_shape_unsupported = b.name == "textures/stream_queue_policy" && !cfg!(has_texture_queue);
-        if b.is_gpu || (cfg!(not(windows)) && windows_only_com) || queue_shape_unsupported {
+        let watch_fixture_unsupported = !cfg!(has_clean_watch_ranges)
+            && matches!(
+                b.name.as_str(),
+                "sync/write_watch_clean_ranges" | "sync/write_watch_mixed_ranges"
+            );
+        if b.is_gpu
+            || (cfg!(not(windows)) && windows_only_com)
+            || queue_shape_unsupported
+            || watch_fixture_unsupported
+        {
             assert_eq!(
                 b.status,
                 BenchStatus::Unsupported,
