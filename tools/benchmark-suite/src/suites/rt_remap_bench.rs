@@ -62,7 +62,8 @@ pub(super) fn benches(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
         peak_retired_bytes: u64,
         upload_allocs: u64,
         pool_reuses: u64,
-        retired: VecDeque<(u64, u64, Box<dyn Send>)>,
+        retired: VecDeque<(u64, Option<(u64, u64)>, Box<dyn Send>)>,
+        retired_buffers: HashMap<u64, usize>,
         // Live GPU-addressable upload buffers currently not yet destroyed (`gpu_va -> snapshot slice`).
         by_va: HashMap<u64, Arc<Mutex<Vec<[u64; 2]>>>>,
         next_va: u64,
@@ -112,6 +113,7 @@ pub(super) fn benches(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
                     upload_allocs: 0,
                     pool_reuses: 0,
                     retired: VecDeque::new(),
+                    retired_buffers: HashMap::new(),
                     by_va: HashMap::new(),
                     next_va: 0x1_0000_0000,
                 })),
@@ -153,30 +155,30 @@ pub(super) fn benches(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
         }
 
         fn retire_piece(&self, sub: u64, p: SimPiece) {
-            let b = p.bucket;
-            let mut inner = self.inner.lock().unwrap();
-            inner.retired_bytes += b;
-            let ret = inner.retired_bytes;
-            inner.peak_retired_bytes = inner.peak_retired_bytes.max(ret);
-            inner.retired.push_back((sub, b, Box::new(p)));
+            self.retire(sub, Some((p.gpu_va, p.bucket)), p);
         }
 
         fn retire_snap(&self, sub: u64, s: Arc<Snapshot<SimPiece, SimRefs>>) {
-            let b = s.bucket;
+            self.retire(sub, Some((s.gpu_va, s.bucket)), s);
+        }
+
+        fn retire(&self, sub: u64, buffer: Option<(u64, u64)>, item: impl Send + 'static) {
             let mut inner = self.inner.lock().unwrap();
-            // Account retired wrapper size cleanly without double-counting live_bytes.
-            inner.retired_bytes += b;
-            let ret = inner.retired_bytes;
-            inner.peak_retired_bytes = inner.peak_retired_bytes.max(ret);
-            inner.retired.push_back((sub, b, Box::new(s)));
+            if let Some((va, bytes)) = buffer {
+                // Cache and list references can retire the same snapshot
+                // separately. Its address cannot be recycled until both drop.
+                let count = inner.retired_buffers.entry(va).or_default();
+                *count += 1;
+                if *count == 1 {
+                    inner.retired_bytes += bytes;
+                    inner.peak_retired_bytes = inner.peak_retired_bytes.max(inner.retired_bytes);
+                }
+            }
+            inner.retired.push_back((sub, buffer, Box::new(item)));
         }
 
         fn retire_refs(&self, sub: u64, r: Arc<SimRefs>) {
-            self.inner
-                .lock()
-                .unwrap()
-                .retired
-                .push_back((sub, 0, Box::new(r)));
+            self.retire(sub, None, r);
         }
 
         fn read_gpu_table(&self, gpu_va: u64, mask: u32, key: u64) -> Option<Option<u64>> {
@@ -198,8 +200,15 @@ pub(super) fn benches(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
                         .front()
                         .is_some_and(|(sub, ..)| sub.saturating_add(BURY_LAG) <= finished);
                     if ready {
-                        let (_, b, obj) = inner.retired.pop_front().unwrap();
-                        inner.retired_bytes -= b;
+                        let (_, buffer, obj) = inner.retired.pop_front().unwrap();
+                        if let Some((va, bytes)) = buffer {
+                            let count = inner.retired_buffers.get_mut(&va).expect("retired buffer");
+                            *count -= 1;
+                            if *count == 0 {
+                                inner.retired_buffers.remove(&va);
+                                inner.retired_bytes -= bytes;
+                            }
+                        }
                         Some(obj)
                     } else {
                         None
@@ -499,7 +508,11 @@ pub(super) fn benches(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
             drop(tlas_refs);
             pool.bury(u64::MAX);
             let inner = pool.inner.lock().unwrap();
-            correct &= inner.retired.is_empty() && inner.spare_bytes <= POOL_SPARE_LIMIT;
+            correct &= inner.retired.is_empty()
+                && inner.retired_buffers.is_empty()
+                && inner.retired_bytes == 0
+                && inner.peak_retired_bytes <= inner.peak_live_bytes
+                && inner.spare_bytes <= POOL_SPARE_LIMIT;
         }
         let digest = hasher.finalize().to_hex().to_string();
 
