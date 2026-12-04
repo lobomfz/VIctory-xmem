@@ -64,6 +64,7 @@ fn cpu_smoke_suite_passes_correctness_and_reports_gpu_unsupported() {
             b.name == "sync/texture_barrier_planning" && !cfg!(has_barrier_planner);
         let rt_freed_unsupported =
             (b.name == "raytracing/rt_freed_invalidation" && !cfg!(has_rt_freed_batch))
+                || (b.name.starts_with("raytracing/rt_freed_gate_") && !cfg!(has_rt_freed_batch))
                 || (b.name.starts_with("raytracing/rt_freed_index_") && !cfg!(has_rt_freed_index));
         if b.is_gpu
             || (cfg!(not(windows)) && windows_only_com)

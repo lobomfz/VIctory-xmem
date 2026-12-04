@@ -2,12 +2,18 @@ use crate::protocol::{BenchmarkResult, SuiteId};
 use crate::suites::RunCtx;
 
 const WORKLOAD: &str = "raytracing/rt_freed_invalidation";
-const INDEX_WORKLOADS: [&str; 5] = [
+const INDEX_WORKLOADS: [&str; 6] = [
     "raytracing/rt_freed_index_sparse",
     "raytracing/rt_freed_index_dense",
     "raytracing/rt_freed_index_dense_middle",
     "raytracing/rt_freed_index_churn",
     "raytracing/rt_freed_index_empty_overlap",
+    "raytracing/rt_freed_index_scattered_churn",
+];
+const GATE_WORKLOADS: [&str; 3] = [
+    "raytracing/rt_freed_gate_quiet",
+    "raytracing/rt_freed_gate_contended",
+    "raytracing/rt_freed_gate_pending",
 ];
 
 #[cfg(not(has_rt_freed_batch))]
@@ -26,12 +32,58 @@ pub(super) fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
 #[allow(dead_code)]
 mod freed;
 
+#[cfg(has_rt_freed_gate)]
+use freed::Gate;
+
+#[cfg(all(has_rt_freed_batch, not(has_rt_freed_gate)))]
+use historical_gate::Gate;
+
+// Keep the mutex placement used by the historical production call sites.
+#[cfg(all(has_rt_freed_batch, not(has_rt_freed_gate)))]
+mod historical_gate {
+    use super::freed::{Pending, Span, Spans};
+    use std::sync::{Mutex, MutexGuard};
+
+    pub(super) struct Gate(Mutex<Pending>);
+
+    impl Gate {
+        pub(super) fn new() -> Self {
+            Self(Mutex::new(Pending::new()))
+        }
+
+        fn pending(&self) -> MutexGuard<'_, Pending> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        pub(super) fn gather(&self, span: Span) -> bool {
+            self.pending().gather(span)
+        }
+
+        pub(super) fn enter(&self, apply: impl FnOnce(Spans, &[Span])) -> Activity<'_> {
+            self.pending().enter(|spans| apply(spans, &[]));
+            Activity(self)
+        }
+
+        pub(super) fn flush(&self, apply: impl FnOnce(Spans, &[Span])) {
+            self.pending().flush(|spans| apply(spans, &[]));
+        }
+    }
+
+    pub(super) struct Activity<'a>(&'a Gate);
+
+    impl Drop for Activity<'_> {
+        fn drop(&mut self) {
+            self.0.pending().leave();
+        }
+    }
+}
+
 #[cfg(has_rt_freed_batch)]
 pub(super) fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
     use std::{collections::HashMap, hint::black_box, time::Instant};
 
     use crate::{env::current_rss_bytes, suites::make_micro_result};
-    use freed::{Pending, Spans, invalidate};
+    use freed::{Spans, invalidate};
 
     const PAGE: u64 = 65_536;
     const TABLES: usize = 4;
@@ -61,6 +113,7 @@ pub(super) fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
     let mut visits = 0;
     let mut samples = Vec::with_capacity(measured);
     let mut correct = true;
+    let gate = Gate::new();
     for pass in 0..warmup + measured {
         // Tap registry, both index caches and the submission ledger. Seeding
         // is outside the timer. Production supplies the range matching and
@@ -75,12 +128,11 @@ pub(super) fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
             }
         };
         if enabled {
-            let mut pending = Pending::new();
             for &range in black_box(&ranges) {
-                let accepted = pending.gather(range);
+                let accepted = gate.gather(range);
                 debug_assert!(accepted);
             }
-            pending.flush(apply);
+            gate.flush(|spans, _| apply(spans));
         } else {
             for &range in black_box(&ranges) {
                 apply(Spans::One(range));
@@ -126,13 +178,16 @@ pub(super) fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
         ("entries_per_registry".into(), entries.to_string()),
         ("ranges_per_batch".into(), RANGES.to_string()),
         ("registry_traversals".into(), visits.to_string()),
-        ("production_functions".into(), "crates/victory-gpu/src/hwrt/freed.rs::invalidate,crates/victory-gpu/src/hwrt/freed.rs::Pending::flush".into()),
+        (
+            "production_functions".into(),
+            "crates/victory-gpu/src/hwrt/freed.rs::invalidate and the revision's free queue".into(),
+        ),
     ]);
     result
 }
 
 #[cfg(not(has_rt_freed_index))]
-pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 5] {
+pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 6] {
     INDEX_WORKLOADS.map(|name| {
         super::make_unsupported_result(
             SuiteId::Raytracing,
@@ -144,8 +199,125 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 5] {
     })
 }
 
+#[cfg(not(has_rt_freed_batch))]
+pub(super) fn gate_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 3] {
+    GATE_WORKLOADS.map(|name| {
+        super::make_unsupported_result(
+            SuiteId::Raytracing,
+            name,
+            ctx.seed,
+            false,
+            "production RT free gate unavailable",
+        )
+    })
+}
+
+#[cfg(has_rt_freed_batch)]
+pub(super) fn gate_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 3] {
+    use std::{hint::black_box, sync::Barrier, thread, time::Instant};
+
+    use crate::{env::current_rss_bytes, suites::make_micro_result};
+
+    const ENTERS: usize = 8192;
+    const GROUPS: usize = 1024;
+    let (warmup, measured, _) = ctx.micro_counts(0, 0, 0);
+    GATE_WORKLOADS.map(|name| {
+        let gate = Gate::new();
+        let no_pending = |_, _: &[freed::Span]| panic!("unexpected batch in idle gate");
+        let quiet = || {
+            for _ in 0..ENTERS {
+                let active = gate.enter(no_pending);
+                black_box(&active);
+            }
+        };
+        let mut samples = Vec::with_capacity(measured);
+        let mut valid = true;
+        let contended = name == GATE_WORKLOADS[1];
+        let pending = name == GATE_WORKLOADS[2];
+        for pass in 0..warmup + measured {
+            let elapsed = if contended {
+                let barrier = Barrier::new(2);
+                thread::scope(|scope| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        barrier.wait();
+                        quiet();
+                        barrier.wait();
+                    });
+                    barrier.wait();
+                    let start = Instant::now();
+                    barrier.wait();
+                    quiet();
+                    barrier.wait();
+                    start.elapsed()
+                })
+            } else if pending {
+                let start = Instant::now();
+                let mut flushed = 0;
+                for n in 0..GROUPS as u64 {
+                    for j in 0..4 {
+                        valid &= gate.gather(black_box((8 * n + j, 8 * n + j + 1)));
+                    }
+                    let active = gate.enter(|spans, _| {
+                        flushed +=
+                            usize::from(spans.containing(8 * n + 3) == Some((8 * n, 8 * n + 4)));
+                    });
+                    black_box(&active);
+                }
+                valid &= flushed == GROUPS;
+                start.elapsed()
+            } else {
+                let start = Instant::now();
+                quiet();
+                start.elapsed()
+            };
+            if pass >= warmup {
+                samples.push(elapsed.as_secs_f64() * 1e3);
+            }
+        }
+        let count = if pending {
+            GROUPS
+        } else {
+            ENTERS * (1 + usize::from(contended))
+        };
+        let mut result = make_micro_result(
+            SuiteId::Raytracing,
+            name,
+            ctx.seed,
+            false,
+            0.0,
+            0.0,
+            warmup,
+            samples,
+            count as u64,
+            None,
+            valid,
+            blake3::hash(&(count as u64).to_le_bytes())
+                .to_hex()
+                .to_string(),
+            (!valid).then(|| "RT gate lost or misordered a batch".into()),
+            None,
+            None,
+            None,
+            None,
+            current_rss_bytes(),
+            None,
+        );
+        result.extra.insert(
+            "coordination".into(),
+            if cfg!(has_rt_freed_gate) {
+                "atomic"
+            } else {
+                "mutex"
+            }
+            .into(),
+        );
+        result
+    })
+}
+
 #[cfg(has_rt_freed_index)]
-pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 5] {
+pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 6] {
     use std::{hint::black_box, time::Instant};
 
     use crate::{env::current_rss_bytes, suites::make_micro_result};
@@ -158,6 +330,7 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 5] {
         Invalidate(Vec<(u64, u64)>),
         Churn,
         EmptyOverlap,
+        ScatteredChurn,
     }
     let (warmup, measured, entries) = ctx.micro_counts(4096, 12_288, 16_384);
     let entries = entries as u64;
@@ -179,15 +352,25 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 5] {
         (INDEX_WORKLOADS[2], Work::Invalidate(mid)),
         (INDEX_WORKLOADS[3], Work::Churn),
         (INDEX_WORKLOADS[4], Work::EmptyOverlap),
+        (INDEX_WORKLOADS[5], Work::ScatteredChurn),
     ]
     .map(|(name, work)| {
         let init = Instant::now();
+        let address = |n: u64| {
+            if matches!(work, Work::ScatteredChurn) {
+                // Distinct blocks in non-monotone order, with frequent
+                // singleton buckets. Bound the virtual address to 40 bits.
+                ((n * 104_729) & ((1 << 20) - 1)) << 20
+            } else {
+                address(n)
+            }
+        };
         let ranges = match &work {
             Work::Invalidate(ranges) => ranges.as_slice(),
             _ => &[],
         };
         let spans = Spans::joined(ranges.to_vec());
-        let churn = matches!(work, Work::Churn);
+        let churn = matches!(work, Work::Churn | Work::ScatteredChurn);
         let expected: Vec<_> = (0..entries + u64::from(churn) * NEW)
             .filter_map(|n| {
                 let va = address(n);
@@ -210,7 +393,7 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 5] {
             let now = Instant::now();
             let mut found = 0;
             match work {
-                Work::Churn => {
+                Work::Churn | Work::ScatteredChurn => {
                     for n in seed_offset..seed_offset + REPLACES {
                         black_box(map.get(&black_box(address(n))));
                         black_box(map.insert(address(n), n + 1));
@@ -244,7 +427,7 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 5] {
                 .update(&value.to_le_bytes());
         }
         let operations = match work {
-            Work::Churn => 2 * REPLACES + NEW,
+            Work::Churn | Work::ScatteredChurn => 2 * REPLACES + NEW,
             Work::Invalidate(_) => ranges.len() as u64,
             Work::EmptyOverlap => empty_probes.len() as u64,
         };

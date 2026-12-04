@@ -268,3 +268,33 @@ Standard CPU-only on Apple M5, four A/B/B/A blocks at `76ebe49`. Batching was en
 Five portable tests passed, including 4,000 deterministic mixed mutations and dense-to-sparse transitions. Windows-target all-target checks compile the RT integration and test targets using the existing check-only allocator shim. The synthetic fixture uses game-independent keys. The break-even point depends on the in-game balance of sparse frees, dense frees, overlap queries and new keys. Native hardware RT correctness, frame times and memory overhead remain to be measured.
 
 Reuse the preceding compare command with revision `76ebe4980e047fdfef8ae9dd047529d816c5ad34`, `VICTORY_HW_RT_FREED_GATHERED=1` on both sides, `--base-env VICTORY_HW_RT_FREED_INDEX=0`, `--cand-env VICTORY_HW_RT_FREED_INDEX=1`, and output `local/benchmarks/rt-freed-index`. Fetch PR #429's head first if the revision is absent locally.
+
+### #429 review follow-up
+
+[Kal0s-design's review](https://github.com/lobomfz/VIctory-xmem/pull/429#issuecomment-7399091729) identified the always-acquired free-queue mutex and the merged interval used in TLAS logs. The new gate uses one atomic word for registered RT operations and the pending bit. The empty path avoids the queue mutex. A waiter observing the bit still waits for the queue flush. TLAS diagnostics use the first original notice covering the address. The index now stores ordered keys in 1 MiB address blocks and can trim fully covered blocks without individual tree deletions. The local #374 integration keeps `reuse_step` as a flush boundary.
+
+Standard CPU-only on Apple M5, four A/B/B/A blocks, `76ebe49` versus `f7da811` with both switches enabled. All ten CPU workloads passed with identical correctness digests. The two GPU workloads were unsupported in CPU-only mode.
+
+| Case per sample | Previous | Updated | Paired change |
+| --- | ---: | ---: | ---: |
+| Empty queue, 8,192 operations | 57.500 µs | 27.125 µs | −52.35% |
+| Empty queue, two threads, 16,384 operations | 219.813 µs | 208.500 µs | −5.51% |
+| Pending queue, 1,024 groups of four adjacent notices | 35.250 µs | 24.167 µs | −31.78% |
+| Four-table batch of 64 free notices | 230.230 µs | 219.333 µs | −6.30% |
+| Sparse frees | 6.771 µs | 4.313 µs | −40.09% |
+| Dense free covering the first half | 70.104 µs | 68.167 µs | −2.20%, inconclusive |
+| Dense free covering the middle half | 133.396 µs | 69.584 µs | −47.17% |
+| Empty build-overlap queries | 0.667 µs | 0.500 µs | −25.90% |
+| Clustered lookup/replace and insert | 12.750 µs | 9.583 µs | −24.96% |
+| Scattered lookup/replace and insert | 15.063 µs | 15.625 µs | +4.05% |
+
+Eight portable tests passed, including concurrent flush visibility, original diagnostic notices and composite keys across address-block edges. Benchmark Suite CPU smoke and Windows-target all-target checks on #429 and the separate #374 integration passed. GPU execution, native linking and gameplay frame times remain unverified.
+
+```sh
+./tools/benchmark-suite/run compare 76ebe49 f7da811 --cpu-only --suite raytracing \
+  --profile standard --blocks 4 --base-env VICTORY_HW_RT_FREED_GATHERED=1 \
+  --cand-env VICTORY_HW_RT_FREED_GATHERED=1 --base-env VICTORY_HW_RT_FREED_INDEX=1 \
+  --cand-env VICTORY_HW_RT_FREED_INDEX=1 --out local/benchmarks/rt-freed-review-final
+```
+
+A second Standard comparison used `f7da811` on both sides, kept batching on and toggled only the index. All ten CPU workloads again passed with identical digests. Sparse eviction was 73.396 → 4.230 µs (−94.75%), and 32 empty overlap queries were 279.625 → 0.500 µs (−99.82%). The dense prefix was 56.334 → 67.646 µs (+15.70%), dense middle 58.021 → 69.250 µs (+16.87%), clustered churn 6.625 → 9.563 µs (+42.66%), and scattered churn 6.625 → 15.500 µs (+134.56%). Percentages use paired block estimates. The remaining tradeoff supports leaving the index off by default. Reuse the command with both revisions set to `f7da811`, baseline index set to `0` and output `local/benchmarks/rt-freed-review-index`.
