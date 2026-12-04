@@ -52,6 +52,12 @@ fn main() {
     );
 
     println!("cargo::rustc-check-cfg=cfg(has_pub_bvh)");
+    println!("cargo::rustc-check-cfg=cfg(has_rt_freed_batch)");
+    let rt_freed = Path::new("../../crates/victory-gpu/src/hwrt/freed.rs");
+    track_optional_source(rt_freed);
+    if rt_freed.is_file() {
+        println!("cargo::rustc-cfg=has_rt_freed_batch");
+    }
     println!("cargo::rustc-check-cfg=cfg(has_texture_policy)");
     println!("cargo::rustc-check-cfg=cfg(historical_bake_policy)");
     let texture_policy = Path::new("../../crates/victory-gpu/src/texture_policy.rs");

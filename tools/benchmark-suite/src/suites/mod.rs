@@ -8,6 +8,7 @@ use crate::stats::summarize_micro;
 
 mod asking_ranges_bench;
 mod barrier_plan_bench;
+mod rt_freed_bench;
 mod clean_watch_bench;
 pub mod descriptors;
 mod descriptor_spans;

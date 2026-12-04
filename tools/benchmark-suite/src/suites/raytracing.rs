@@ -12,6 +12,7 @@ const BVH_NONE: u32 = 0xffff_ffff;
 pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
     vec![
         bench_bvh_build_and_traverse(ctx),
+        super::rt_freed_bench::bench(ctx),
         bench_gpu_hw_node_probe(ctx),
     ]
 }

@@ -399,8 +399,20 @@ pub fn texture_queue(out: &Path) -> bool {
     };
     let wrapper = include_str!("historical_queue_fixture.rs");
     let indexed_scan = scan.contains(".by_due.range(");
+    let queue_held = if scan.contains("QUEUE_HELD[") {
+        // Historical RT branches also record held-slot census diagnostics.
+        let Some((_, declaration)) = source.split_once("\npub(crate) static QUEUE_HELD:") else {
+            return false;
+        };
+        let Some((declaration, _)) = declaration.split_once(";\n") else {
+            return false;
+        };
+        format!("static QUEUE_HELD:{declaration};")
+    } else {
+        String::new()
+    };
     let output = format!(
-        "type Due = [Vec<(u64, u32, u64)>; 2];\nconst INDEXED_SCAN: bool = {indexed_scan};\n#[allow(dead_code)]\n{waiting}\nimpl TextureQueue {{ {scan}\n{order} }}\n{generated}\n{ready_index}\n{wrapper}"
+        "type Due = [Vec<(u64, u32, u64)>; 2];\nconst INDEXED_SCAN: bool = {indexed_scan};\n{queue_held}\n#[allow(dead_code)]\n{waiting}\nimpl TextureQueue {{ {scan}\n{order} }}\n{generated}\n{ready_index}\n{wrapper}"
     );
     fs::write(out.join("historical_queue.rs"), output).expect("write historical texture queue");
     true
