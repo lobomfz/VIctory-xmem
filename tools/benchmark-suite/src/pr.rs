@@ -16,6 +16,16 @@ pub fn resolve_pr(
     pr_repo: &str,
     offline: bool,
 ) -> Result<PrSummary> {
+    resolve_pr_with_base(repo_root, pr_number, pr_repo, offline, None)
+}
+
+pub fn resolve_pr_with_base(
+    repo_root: &Path,
+    pr_number: u64,
+    pr_repo: &str,
+    offline: bool,
+    base_override: Option<&str>,
+) -> Result<PrSummary> {
     let (owner, name) = github_repo(pr_repo).context("expected a GitHub owner/repository")?;
     let repo = format!("{owner}/{name}").to_ascii_lowercase();
     let cache = repo_root
@@ -112,7 +122,11 @@ pub fn resolve_pr(
             bail!("verified PR commit {sha} is missing from this repository");
         }
     }
-    let base_sha = merge_base(repo_root, &base_oid, &head_sha)?;
+    let base_sha = if let Some(sha) = base_override {
+        pinned_base(repo_root, sha, &head_sha)?
+    } else {
+        merge_base(repo_root, &base_oid, &head_sha)?
+    };
     let changed_files = diff_files(repo_root, &base_sha, &head_sha)?;
     let changed_functions =
         changed_rust_functions(repo_root, &base_sha, &head_sha, &changed_files)?;
@@ -135,7 +149,10 @@ pub fn resolve_pr(
             .unwrap_or("Pull request")
             .to_owned(),
         url: format!("https://github.com/{pr_repo}/pull/{pr_number}"),
-        base_ref: base_branch.to_owned(),
+        base_ref: base_override.map_or_else(
+            || base_branch.to_owned(),
+            |_| format!("explicit ancestor {base_sha}"),
+        ),
         base_sha,
         head_ref: head_branch.to_owned(),
         head_sha,
@@ -353,6 +370,20 @@ fn rev_sha(repo_root: &Path, rev: &str) -> Result<String> {
 fn merge_base(repo_root: &Path, base: &str, head: &str) -> Result<String> {
     git_output(repo_root, &["merge-base", base, head])
         .context("PR revisions have no accessible common ancestor; fetch the full history")
+}
+
+fn pinned_base(repo_root: &Path, sha: &str, head: &str) -> Result<String> {
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("--base-commit requires a full 40-character commit SHA");
+    }
+    let resolved = rev_sha(repo_root, sha)?;
+    if !resolved.eq_ignore_ascii_case(sha)
+        || resolved == head
+        || merge_base(repo_root, &resolved, head)? != resolved
+    {
+        bail!("--base-commit must be a strict ancestor of the verified PR head");
+    }
+    Ok(resolved)
 }
 
 fn diff_files(repo_root: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<String>> {
@@ -1038,6 +1069,10 @@ pub fn select_suites(files: &[String], functions: &BTreeMap<String, Vec<String>>
         };
         let add: &[SuiteId] = if path == "patches/mesa.patch" {
             &[Mapping]
+        } else if path == "crates/victory-gpu/src/hwrt.rs"
+            || path.starts_with("crates/victory-gpu/src/hwrt/")
+        {
+            &[Raytracing]
         } else if path.starts_with("crates/victory-shader/src/bvh") {
             &[Raytracing]
         } else if path.contains("victory-shader/") || path.ends_with("/shader_cache.rs") {
@@ -1098,6 +1133,19 @@ pub fn select_suites(files: &[String], functions: &BTreeMap<String, Vec<String>>
 
 fn classify_file_coverage(file: &str, passed: &BTreeSet<&str>) -> (Vec<String>, Option<String>) {
     let has = |name: &str| passed.contains(name);
+
+    if file == "crates/victory-gpu/src/hwrt/freed.rs"
+        || file == "crates/victory-gpu/src/hwrt/remap.rs"
+    {
+        let prefix = if file.ends_with("/freed.rs") {
+            "raytracing/rt_freed_"
+        } else {
+            "raytracing/rt_remap_"
+        };
+        let ex: Vec<_> = passed.iter().filter(|name| name.starts_with(prefix))
+            .map(|name| (*name).to_owned()).collect();
+        return (ex, Some("portable production-module fixtures only; live HWRT submission and GPU execution not established".to_owned()));
+    }
 
     if file.starts_with("crates/victory-shader/src/bvh.rs") {
         let mut ex = Vec::new();
@@ -1392,6 +1440,28 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn explicit_baseline_must_be_a_full_strict_ancestor() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        git_output(root, &["init", "--quiet"]).unwrap();
+        let commit = |message| {
+            git_output(root, &[
+                "-c", "user.name=Benchmark Test", "-c", "user.email=test@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", message,
+            ]).unwrap();
+            rev_sha(root, "HEAD").unwrap()
+        };
+        let inherited = commit("inherited stack");
+        let parent = commit("pinned parent");
+        let head = commit("PR head");
+        assert_eq!(pinned_base(root, &parent, &head).unwrap(), parent);
+        assert!(pinned_base(root, &parent[..12], &head).is_err());
+        assert!(pinned_base(root, &head, &head).is_err());
+        assert!(pinned_base(root, &head, &parent).is_err());
+        assert_eq!(pinned_base(root, &inherited, &head).unwrap(), inherited);
+    }
+
+    #[test]
     fn detects_opt_in_pr_flags_from_diff() {
         let diff = r#"
 +++ b/crates/victory-shader/src/emit/mod.rs
@@ -1631,6 +1701,13 @@ mod revision_tests {
 
     #[test]
     fn suite_selection_and_coverage_cover_all_optimization_prs() {
+        for path in ["crates/victory-gpu/src/hwrt.rs", "crates/victory-gpu/src/hwrt/freed.rs", "crates/victory-gpu/src/hwrt/remap.rs"] {
+            assert_eq!(select_suites(&[path.into()], &BTreeMap::new()), [SuiteId::Raytracing]);
+        }
+        let rt_passed = BTreeSet::from(["raytracing/rt_freed_index_dense", "raytracing/rt_remap_unchanged"]);
+        let (ex, gap) = classify_file_coverage("crates/victory-gpu/src/hwrt/freed.rs", &rt_passed);
+        assert_eq!(ex, ["raytracing/rt_freed_index_dense".to_owned()]);
+        assert!(gap.is_some());
         assert_eq!(
             select_suites(&["patches/mesa.patch".into()], &BTreeMap::new()),
             [SuiteId::Mapping]

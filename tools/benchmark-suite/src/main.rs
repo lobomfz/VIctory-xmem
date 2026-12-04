@@ -32,6 +32,10 @@ struct Cli {
     #[arg(long, value_name = "NUMBER")]
     pr: Option<u64>,
 
+    /// Override PR merge-base with an explicitly pinned ancestor (stacked PRs).
+    #[arg(long, requires = "pr")]
+    base_commit: Option<String>,
+
     /// GitHub repository for PR metadata lookup (`owner/repo`).
     #[arg(long, default_value = "lobomfz/VIctory-xmem")]
     pr_repo: String,
@@ -341,7 +345,18 @@ fn main() -> Result<()> {
             .clone()
             .unwrap_or_else(|| default_out_dir(&repo_root, &format!("pr-{pr_num}")));
         let copts = build_compare_opts(&cli, suites, profile, None, false, &out_dir)?;
-        let comp = compare_pr(&repo_root, pr_num, &cli.pr_repo, !cli.no_auto_flags, copts)?;
+        let comp = if let Some(base) = cli.base_commit.as_deref() {
+            victory_benchmark_suite::compare::compare_pr_with_base(
+                &repo_root,
+                pr_num,
+                &cli.pr_repo,
+                !cli.no_auto_flags,
+                copts,
+                Some(base),
+            )?
+        } else {
+            compare_pr(&repo_root, pr_num, &cli.pr_repo, !cli.no_auto_flags, copts)?
+        };
         print_comparison_summary(&comp);
         write_comparison_artifacts(&out_dir, &comp)?;
         println!("\nArtifacts written to {}", out_dir.display());

@@ -121,9 +121,21 @@ pub fn compare_pr(
     pr_number: u64,
     pr_repo: &str,
     auto_flags: bool,
-    mut opts: CompareOptions,
+    opts: CompareOptions,
 ) -> Result<ComparisonReport> {
-    let pr_info: PrSummary = pr::resolve_pr(repo_root, pr_number, pr_repo, opts.offline)?;
+    compare_pr_with_base(repo_root, pr_number, pr_repo, auto_flags, opts, None)
+}
+
+pub fn compare_pr_with_base(
+    repo_root: &Path,
+    pr_number: u64,
+    pr_repo: &str,
+    auto_flags: bool,
+    mut opts: CompareOptions,
+    base_override: Option<&str>,
+) -> Result<ComparisonReport> {
+    let pr_info: PrSummary =
+        pr::resolve_pr_with_base(repo_root, pr_number, pr_repo, opts.offline, base_override)?;
     if opts.select_pr_suites {
         if pr::documentation_only(&pr_info.changed_files) {
             let mut baseline = crate::run_all(

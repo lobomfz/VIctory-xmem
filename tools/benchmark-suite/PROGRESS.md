@@ -381,3 +381,9 @@ Reproduce with:
 ```
 
 Six portable unit tests in `crates/victory-gpu/src/hwrt/remap.rs`, Windows MSVC `cargo clippy -p victory-gpu --all-targets`, local `#374` MSVC compile check against `e95cab7`, and `victory-benchmark-suite` unit/correctness/smoke tests passed. Actual vs. modeled caveats: `RemapBuf`/`TableCache`/`RemapRun` execution and `blake3` digests are measured from production Rust modules on CPU, whereas `SimPool`, `modeled_gpu_patch_dispatches`, `modeled_gpu_extra_barriers`, and delayed indirect-arg validation are modeled CPU proxies. Live Windows D3D12 / RADV GPU execution, real TLAS/BLAS trace hit correctness, `REMAP_DIAG[0..7]` residency under real titles, and end-to-end gameplay frame times require external hardware validation before enabling by default.
+# Portable GPU handoff — core integration
+
+- Applied the reviewed core stage over `53cc1a6`, preserving the existing remap benchmark accounting fix.
+- `--base-commit` accepts a verified full strict ancestor of the PR head. Native HWRT files select the ray-tracing suite and portable module workloads report their execution limits.
+- On Apple M5, `cargo check --locked -p victory-benchmark-suite` and 31 targeted unit, correctness and smoke tests passed. Windows MSVC cross-check passed with the local check-only allocator shim and portable BLAKE3.
+- A CPU Quick run on upstream #469 resolved baseline `0fd7614` and head `0ddf76c`. The seven shader CPU workload digests matched, timing was inconclusive and GPU execution reported unsupported.
