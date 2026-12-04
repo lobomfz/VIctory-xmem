@@ -2,7 +2,7 @@ use crate::protocol::{BenchmarkResult, SuiteId};
 use crate::suites::RunCtx;
 
 const WORKLOAD: &str = "raytracing/rt_freed_invalidation";
-const INDEX_WORKLOADS: [&str; 10] = [
+const INDEX_WORKLOADS: [&str; 12] = [
     "raytracing/rt_freed_index_sparse",
     "raytracing/rt_freed_index_dense",
     "raytracing/rt_freed_index_dense_middle",
@@ -13,6 +13,8 @@ const INDEX_WORKLOADS: [&str; 10] = [
     "raytracing/rt_freed_index_dense_refill",
     "raytracing/rt_freed_index_dense_aliased",
     "raytracing/rt_freed_index_dense_aliased_refill",
+    "raytracing/rt_freed_index_phased_churn",
+    "raytracing/rt_freed_index_iteration",
 ];
 const GATE_WORKLOADS: [&str; 3] = [
     "raytracing/rt_freed_gate_quiet",
@@ -35,6 +37,15 @@ pub(super) fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
 #[path = "../../../../crates/victory-gpu/src/hwrt/freed.rs"]
 #[allow(dead_code)]
 mod freed;
+
+#[cfg(has_rt_freed_batch)]
+fn switch_on(name: &str) -> bool {
+    let value = std::env::var_os(name);
+    #[cfg(has_rt_freed_defaults)]
+    return freed::enabled(value.as_deref());
+    #[cfg(not(has_rt_freed_defaults))]
+    return value.as_deref().is_some_and(|value| value != "0");
+}
 
 #[cfg(has_rt_freed_gate)]
 use freed::Gate;
@@ -94,7 +105,7 @@ pub(super) fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
     const RANGES: usize = 64;
     let (warmup, measured, entries) = ctx.micro_counts(4096, 12_288, 16_384);
     let init = Instant::now();
-    let enabled = std::env::var("VICTORY_HW_RT_FREED_GATHERED").as_deref() == Ok("1");
+    let enabled = switch_on("VICTORY_HW_RT_FREED_GATHERED");
     let ranges: Vec<_> = (0..RANGES as u64)
         .rev()
         .map(|n| {
@@ -191,7 +202,7 @@ pub(super) fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
 }
 
 #[cfg(not(has_rt_freed_index))]
-pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 10] {
+pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 12] {
     INDEX_WORKLOADS.map(|name| {
         super::make_unsupported_result(
             SuiteId::Raytracing,
@@ -321,7 +332,7 @@ pub(super) fn gate_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 3] {
 }
 
 #[cfg(has_rt_freed_index)]
-pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 10] {
+pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 12] {
     use std::{hint::black_box, time::Instant};
 
     use crate::{env::current_rss_bytes, suites::make_micro_result};
@@ -338,10 +349,12 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 10] {
         Refill(Vec<(u64, u64)>),
         Aliased(Vec<(u64, u64)>),
         AliasedRefill(Vec<(u64, u64)>),
+        PhasedChurn,
+        Iteration,
     }
     let (warmup, measured, entries) = ctx.micro_counts(4096, 12_288, 16_384);
     let entries = entries as u64;
-    let indexed = std::env::var("VICTORY_HW_RT_FREED_INDEX").as_deref() == Ok("1");
+    let indexed = switch_on("VICTORY_HW_RT_FREED_INDEX");
     let address = |n: u64| (n / 3) * PAGE + (n % 3) * 256;
     let sparse: Vec<_> = (0..16)
         .map(|n| (n * 64 * PAGE, (n * 64 + 4) * PAGE))
@@ -376,11 +389,15 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 10] {
         (INDEX_WORKLOADS[7], Work::Refill(mid)),
         (INDEX_WORKLOADS[8], Work::Aliased(aliased.clone())),
         (INDEX_WORKLOADS[9], Work::AliasedRefill(aliased)),
+        (INDEX_WORKLOADS[10], Work::PhasedChurn),
+        (INDEX_WORKLOADS[11], Work::Iteration),
     ]
     .map(|(name, work)| {
         let init = Instant::now();
         let address = |n: u64| {
-            if matches!(work, Work::ScatteredChurn) {
+            if matches!(work, Work::PhasedChurn) && n >= 256 {
+                (1 << 40) + (((n * 104_729) & ((1 << 20) - 1)) << 20)
+            } else if matches!(work, Work::ScatteredChurn) {
                 // Distinct blocks in non-monotone order, with frequent
                 // singleton buckets. Bound the virtual address to 40 bits.
                 ((n * 104_729) & ((1 << 20) - 1)) << 20
@@ -398,7 +415,7 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 10] {
             _ => &[],
         };
         let spans = Spans::joined(ranges.to_vec());
-        let churn = matches!(work, Work::Churn | Work::ScatteredChurn);
+        let churn = matches!(work, Work::Churn | Work::ScatteredChurn | Work::PhasedChurn);
         let refill = matches!(work, Work::Refill(_) | Work::AliasedRefill(_));
         let refilled = entries / 4..entries / 4 + NEW;
         let expected_removed_sum: u64 = (entries / 4..3 * entries / 4).sum();
@@ -426,8 +443,9 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 10] {
             }
             let now = Instant::now();
             let mut found = 0;
+            let mut iteration_sum = 0;
             match work {
-                Work::Churn | Work::ScatteredChurn => {
+                Work::Churn | Work::ScatteredChurn | Work::PhasedChurn => {
                     for n in seed_offset..seed_offset + REPLACES {
                         black_box(map.get(&black_box(address(n))));
                         black_box(map.insert(address(n), n + 1));
@@ -455,6 +473,20 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 10] {
                         found += black_box(map.keys_in(black_box(probe))).len();
                     }
                 }
+                Work::Iteration => {
+                    let mut sum = 0u64;
+                    let visit = |&key, &value| {
+                        sum = sum.wrapping_add(black_box(key ^ value));
+                    };
+                    #[cfg(has_rt_freed_visit)]
+                    map.visit(visit);
+                    #[cfg(not(has_rt_freed_visit))]
+                    {
+                        let mut visit = visit;
+                        map.iter().for_each(|(key, value)| visit(key, value));
+                    }
+                    iteration_sum = sum;
+                }
             }
             if pass >= warmup {
                 samples.push(now.elapsed().as_secs_f64() * 1e3);
@@ -464,6 +496,12 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 10] {
                 && expected
                     .iter()
                     .all(|(key, value)| map.get(key) == Some(value));
+            if matches!(work, Work::Iteration) {
+                correct &= iteration_sum
+                    == expected
+                        .iter()
+                        .fold(0u64, |sum, &(key, value)| sum.wrapping_add(key ^ value));
+            }
         }
         let mut digest = blake3::Hasher::new();
         for (va, value) in &expected {
@@ -472,10 +510,11 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 10] {
                 .update(&value.to_le_bytes());
         }
         let operations = match work {
-            Work::Churn | Work::ScatteredChurn => 2 * REPLACES + NEW,
+            Work::Churn | Work::ScatteredChurn | Work::PhasedChurn => 2 * REPLACES + NEW,
             Work::Invalidate(_) | Work::Aliased(_) => ranges.len() as u64,
             Work::Refill(_) | Work::AliasedRefill(_) => 1 + REPLACES + NEW,
             Work::EmptyOverlap => empty_probes.len() as u64,
+            Work::Iteration => entries,
         };
         let mut result = make_micro_result(
             SuiteId::Raytracing,

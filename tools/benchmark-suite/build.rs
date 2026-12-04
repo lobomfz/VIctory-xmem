@@ -55,6 +55,8 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_rt_freed_batch)");
     println!("cargo::rustc-check-cfg=cfg(has_rt_freed_index)");
     println!("cargo::rustc-check-cfg=cfg(has_rt_freed_gate)");
+    println!("cargo::rustc-check-cfg=cfg(has_rt_freed_visit)");
+    println!("cargo::rustc-check-cfg=cfg(has_rt_freed_defaults)");
     let rt_freed = Path::new("../../crates/victory-gpu/src/hwrt/freed.rs");
     track_optional_source(rt_freed);
     if rt_freed.is_file() {
@@ -65,6 +67,12 @@ fn main() {
             }
             if source.contains("struct Gate {") {
                 println!("cargo::rustc-cfg=has_rt_freed_gate");
+            }
+            if source.contains("fn visit(&self,") || source.contains("fn visit<'a>(") {
+                println!("cargo::rustc-cfg=has_rt_freed_visit");
+            }
+            if source.contains("fn enabled(value: Option<&std::ffi::OsStr>)") {
+                println!("cargo::rustc-cfg=has_rt_freed_defaults");
             }
         }
     }
