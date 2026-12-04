@@ -10,11 +10,13 @@ use crate::suites::{RunCtx, make_error_result, make_micro_result, make_unsupport
 const BVH_NONE: u32 = 0xffff_ffff;
 
 pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
-    vec![
+    let mut results = vec![
         bench_bvh_build_and_traverse(ctx),
         super::rt_freed_bench::bench(ctx),
         bench_gpu_hw_node_probe(ctx),
-    ]
+    ];
+    results.extend(super::rt_freed_bench::index_benches(ctx));
+    results
 }
 
 pub fn traverse_scene(

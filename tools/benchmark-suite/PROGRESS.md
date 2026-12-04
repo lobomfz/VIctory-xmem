@@ -250,3 +250,21 @@ rev=7de401d15520a0094dcd2bd3fcd7d94e92624061
 ```
 
 The fixture times CPU collection and eviction. Real submission order, lock contention, resource retirement, rendering parity, and frame times still need hardware RT validation on Windows and Linux.
+
+### #429 address index follow-up
+
+The new `VICTORY_HW_RT_FREED_INDEX=1` switch is independent of batching and off by default. It preserves hash lookups and adds an ordered index for range eviction and build overlap lookups. Sparse removals only visit matching keys. The dense fallback bounds tree probes, sweeps the hash table, and trims the index. New and removed keys maintain the index under the tables' existing locks.
+
+Standard CPU-only on Apple M5, four A/B/B/A blocks at `76ebe49`. Batching was enabled on both sides. Timings are fixture medians, with paired percent changes. All correctness digests matched.
+
+| Case per sample | Index off | Index on | Paired change |
+| --- | ---: | ---: | ---: |
+| Sparse frees, 192 keys out of 12,288 | 81.833 µs | 7.167 µs | −91.21% |
+| 32 build-overlap queries without hits | 302.000 µs | 0.542 µs | −99.78% |
+| Dense free, first half of the keys | 63.208 µs | 77.333 µs | +22.23% |
+| Dense free, middle half of the keys | 64.938 µs | 144.792 µs | +123.57% |
+| 256 lookup-and-replace pairs plus 192 new keys | 7.125 µs | 14.042 µs | +95.33% |
+
+Five portable tests passed, including 4,000 deterministic mixed mutations and dense-to-sparse transitions. Windows-target all-target checks compile the RT integration and test targets using the existing check-only allocator shim. The synthetic fixture uses game-independent keys. The break-even point depends on the in-game balance of sparse frees, dense frees, overlap queries and new keys. Native hardware RT correctness, frame times and memory overhead remain to be measured.
+
+Reuse the preceding compare command with revision `76ebe4980e047fdfef8ae9dd047529d816c5ad34`, `VICTORY_HW_RT_FREED_GATHERED=1` on both sides, `--base-env VICTORY_HW_RT_FREED_INDEX=0`, `--cand-env VICTORY_HW_RT_FREED_INDEX=1`, and output `local/benchmarks/rt-freed-index`. Fetch PR #429's head first if the revision is absent locally.
