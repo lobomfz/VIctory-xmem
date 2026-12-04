@@ -2,13 +2,17 @@ use crate::protocol::{BenchmarkResult, SuiteId};
 use crate::suites::RunCtx;
 
 const WORKLOAD: &str = "raytracing/rt_freed_invalidation";
-const INDEX_WORKLOADS: [&str; 6] = [
+const INDEX_WORKLOADS: [&str; 10] = [
     "raytracing/rt_freed_index_sparse",
     "raytracing/rt_freed_index_dense",
     "raytracing/rt_freed_index_dense_middle",
     "raytracing/rt_freed_index_churn",
     "raytracing/rt_freed_index_empty_overlap",
     "raytracing/rt_freed_index_scattered_churn",
+    "raytracing/rt_freed_index_dense_disjoint",
+    "raytracing/rt_freed_index_dense_refill",
+    "raytracing/rt_freed_index_dense_aliased",
+    "raytracing/rt_freed_index_dense_aliased_refill",
 ];
 const GATE_WORKLOADS: [&str; 3] = [
     "raytracing/rt_freed_gate_quiet",
@@ -187,7 +191,7 @@ pub(super) fn bench(ctx: &RunCtx<'_>) -> BenchmarkResult {
 }
 
 #[cfg(not(has_rt_freed_index))]
-pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 6] {
+pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 10] {
     INDEX_WORKLOADS.map(|name| {
         super::make_unsupported_result(
             SuiteId::Raytracing,
@@ -317,7 +321,7 @@ pub(super) fn gate_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 3] {
 }
 
 #[cfg(has_rt_freed_index)]
-pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 6] {
+pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 10] {
     use std::{hint::black_box, time::Instant};
 
     use crate::{env::current_rss_bytes, suites::make_micro_result};
@@ -331,6 +335,9 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 6] {
         Churn,
         EmptyOverlap,
         ScatteredChurn,
+        Refill(Vec<(u64, u64)>),
+        Aliased(Vec<(u64, u64)>),
+        AliasedRefill(Vec<(u64, u64)>),
     }
     let (warmup, measured, entries) = ctx.micro_counts(4096, 12_288, 16_384);
     let entries = entries as u64;
@@ -341,6 +348,18 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 6] {
         .collect();
     let dense = vec![(0, address(entries / 2))];
     let mid = vec![(address(entries / 4), address(3 * entries / 4))];
+    let disjoint: Vec<_> = (0..16)
+        .map(|i| {
+            (
+                address(i * entries / 16),
+                address((2 * i + 1) * entries / 32),
+            )
+        })
+        .collect();
+    // Blocks repeat their shard slot across a wide address space. The
+    // stride is odd so successive blocks visit every slot in one cycle.
+    let wide_address = |n: u64| (n / 3) * 65 * (1 << 20) + (n % 3) * 256;
+    let aliased = vec![(wide_address(entries / 4), wide_address(3 * entries / 4))];
     let seed_offset = ctx.seed % (entries - REPLACES);
     let empty_probes: Vec<_> = (seed_offset..seed_offset + 32)
         .map(|n| (address(n) + 1, address(n) + 128))
@@ -349,10 +368,14 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 6] {
     [
         (INDEX_WORKLOADS[0], Work::Invalidate(sparse)),
         (INDEX_WORKLOADS[1], Work::Invalidate(dense)),
-        (INDEX_WORKLOADS[2], Work::Invalidate(mid)),
+        (INDEX_WORKLOADS[2], Work::Invalidate(mid.clone())),
         (INDEX_WORKLOADS[3], Work::Churn),
         (INDEX_WORKLOADS[4], Work::EmptyOverlap),
         (INDEX_WORKLOADS[5], Work::ScatteredChurn),
+        (INDEX_WORKLOADS[6], Work::Invalidate(disjoint)),
+        (INDEX_WORKLOADS[7], Work::Refill(mid)),
+        (INDEX_WORKLOADS[8], Work::Aliased(aliased.clone())),
+        (INDEX_WORKLOADS[9], Work::AliasedRefill(aliased)),
     ]
     .map(|(name, work)| {
         let init = Instant::now();
@@ -361,19 +384,30 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 6] {
                 // Distinct blocks in non-monotone order, with frequent
                 // singleton buckets. Bound the virtual address to 40 bits.
                 ((n * 104_729) & ((1 << 20) - 1)) << 20
+            } else if matches!(work, Work::Aliased(_) | Work::AliasedRefill(_)) {
+                wide_address(n)
             } else {
                 address(n)
             }
         };
         let ranges = match &work {
-            Work::Invalidate(ranges) => ranges.as_slice(),
+            Work::Invalidate(ranges)
+            | Work::Refill(ranges)
+            | Work::Aliased(ranges)
+            | Work::AliasedRefill(ranges) => ranges.as_slice(),
             _ => &[],
         };
         let spans = Spans::joined(ranges.to_vec());
         let churn = matches!(work, Work::Churn | Work::ScatteredChurn);
+        let refill = matches!(work, Work::Refill(_) | Work::AliasedRefill(_));
+        let refilled = entries / 4..entries / 4 + NEW;
+        let expected_removed_sum: u64 = (entries / 4..3 * entries / 4).sum();
         let expected: Vec<_> = (0..entries + u64::from(churn) * NEW)
             .filter_map(|n| {
                 let va = address(n);
+                if refill && refilled.contains(&n) {
+                    return Some((va, n + 1));
+                }
                 if ranges.iter().any(|&(lo, hi)| lo <= va && va < hi) {
                     return None;
                 }
@@ -402,8 +436,19 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 6] {
                         black_box(map.insert(address(n), n + 1));
                     }
                 }
-                Work::Invalidate(_) => {
+                Work::Invalidate(_) | Work::Aliased(_) => {
                     black_box(map.invalidate(black_box(&spans), |_, _, _| {}));
+                }
+                Work::Refill(_) | Work::AliasedRefill(_) => {
+                    let mut sum = 0;
+                    let removed = map.invalidate(black_box(&spans), |_, value, _| sum += *value);
+                    correct &= removed as u64 == entries / 2 && sum == expected_removed_sum;
+                    for n in refilled.clone() {
+                        black_box(map.insert(address(n), n + 1));
+                    }
+                    for n in seed_offset..seed_offset + REPLACES {
+                        black_box(map.get(&black_box(address(n))));
+                    }
                 }
                 Work::EmptyOverlap => {
                     for &probe in &empty_probes {
@@ -428,7 +473,8 @@ pub(super) fn index_benches(ctx: &RunCtx<'_>) -> [BenchmarkResult; 6] {
         }
         let operations = match work {
             Work::Churn | Work::ScatteredChurn => 2 * REPLACES + NEW,
-            Work::Invalidate(_) => ranges.len() as u64,
+            Work::Invalidate(_) | Work::Aliased(_) => ranges.len() as u64,
+            Work::Refill(_) | Work::AliasedRefill(_) => 1 + REPLACES + NEW,
             Work::EmptyOverlap => empty_probes.len() as u64,
         };
         let mut result = make_micro_result(

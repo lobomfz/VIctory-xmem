@@ -298,3 +298,31 @@ Eight portable tests passed, including concurrent flush visibility, original dia
 ```
 
 A second Standard comparison used `f7da811` on both sides, kept batching on and toggled only the index. All ten CPU workloads again passed with identical digests. Sparse eviction was 73.396 → 4.230 µs (−94.75%), and 32 empty overlap queries were 279.625 → 0.500 µs (−99.82%). The dense prefix was 56.334 → 67.646 µs (+15.70%), dense middle 58.021 → 69.250 µs (+16.87%), clustered churn 6.625 → 9.563 µs (+42.66%), and scattered churn 6.625 → 15.500 µs (+134.56%). Percentages use paired block estimates. The remaining tradeoff supports leaving the index off by default. Reuse the command with both revisions set to `f7da811`, baseline index set to `0` and output `local/benchmarks/rt-freed-review-index`.
+
+### #429 dense invalidation redesign
+
+`06443ea` replaces the secondary address index with partitioned ownership of each RT hash table. The first 256 MiB address band uses direct 1 MiB partitions. Other bands have exact address keys. Small ranges probe the covered bands, while wide ranges walk the populated overflow directory. Fully covered partitions drain without a membership test per entry. Affected partial partitions still use the original half-open predicate. Hash-only mode keeps one flat table.
+
+The first partition prototype eliminated the previous dense overhead for localized frees. Its wide alias fixture still regressed by 9.95% (`c8fc107`) and 11.35% (`f2c841c`). Assigning distinct bands eliminated this regression. The final hashed band directory also reduced scattered churn relative to the intermediate ordered directory (`691c861`).
+
+Apple M5 Standard CPU-only, four A/B/B/A blocks, `06443ea` on both sides, with batching on and the partitioning switch off or on. The dense refill cases time the eviction callback checksum, 192 reinsertions and 256 lookups. Pure eviction cases use trivial values and empty callbacks.
+
+| Dense workload | Flat | Partitioned | Paired change |
+| --- | ---: | ---: | ---: |
+| Prefix | 56.980 µs | 0.417 µs | −99.29% |
+| Middle | 58.250 µs | 0.416 µs | −99.32% |
+| 16 disjoint ranges | 129.729 µs | 0.666 µs | −99.50% |
+| Wide address range | 58.208 µs | 10.375 µs | −82.19% |
+| Dense eviction and refill | 67.875 µs | 11.313 µs | −83.33% |
+| Wide eviction and refill | 67.813 µs | 27.833 µs | −58.97% |
+
+Sparse eviction was 73.167 → 6.083 µs (−92.05%). Clustered churn was 7.125 → 12.146 µs and scattered churn was 7.083 → 29.187 µs. The partitioned layout therefore remains off by default. All fourteen CPU workloads passed with identical digests. Ten portable tests and MSVC-target all-target checks on #429 and the separate #374 integration passed. No GPU execution or gameplay timings were available.
+
+```sh
+./tools/benchmark-suite/run compare 06443ea 06443ea --cpu-only --suite raytracing \
+  --profile standard --blocks 4 --base-env VICTORY_HW_RT_FREED_GATHERED=1 \
+  --cand-env VICTORY_HW_RT_FREED_GATHERED=1 --base-env VICTORY_HW_RT_FREED_INDEX=0 \
+  --cand-env VICTORY_HW_RT_FREED_INDEX=1 --out local/benchmarks/rt-dense-final
+```
+
+The Full profile repeated four paired blocks with 16,384 entries per table. All fourteen CPU workloads again had identical digests. The six dense workloads improved by 56.68–99.07%. The local refill case was 92.167 → 16.791 µs (−81.77%), the wide refill case 92.167 → 39.917 µs (−56.68%), and the 16 disjoint ranges 181.042 → 56.292 µs (−68.88%). Run the same command with `--profile full` and output `local/benchmarks/rt-dense-final-full`.
