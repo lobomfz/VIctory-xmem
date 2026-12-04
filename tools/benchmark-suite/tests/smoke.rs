@@ -60,10 +60,13 @@ fn cpu_smoke_suite_passes_correctness_and_reports_gpu_unsupported() {
                 b.name.as_str(),
                 "sync/write_watch_clean_ranges" | "sync/write_watch_mixed_ranges"
             );
+        let barrier_fixture_unsupported =
+            b.name == "sync/texture_barrier_planning" && !cfg!(has_barrier_planner);
         if b.is_gpu
             || (cfg!(not(windows)) && windows_only_com)
             || queue_shape_unsupported
             || watch_fixture_unsupported
+            || barrier_fixture_unsupported
         {
             assert_eq!(
                 b.status,

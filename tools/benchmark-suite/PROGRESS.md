@@ -225,3 +225,11 @@ git push fork tools/benchmark-suite
 
 
 
+
+## #408 correctness follow-up and production-planner comparison
+
+[PR #408](https://github.com/lobomfz/VIctory-xmem/pull/408) at `a56159f` supersedes the earlier permissive implementation noted above. It narrows only supported whole-texture dependency groups after successful host copy and tracked-state validation. Mixed dependencies, aliases, twins, unavailable copies, illegal or mismatched state, and malformed thin records fall back globally. Thin translation retains guest objects and checks that decoded references are present before using them. Six portable tests passed with one optional microbenchmark ignored. Targeted formatting and Windows-target Cargo check and diagnostics Clippy passed with the existing check-only allocator shim. The separate local shim lockfile edit stayed outside the commit.
+
+Apple M5 CPU-only Standard, four paired A/B/B/A blocks, upstream `dc9b7b5` with the switch off versus `a56159f` with `VICTORY_TEXTURE_BARRIERS=1`. Production parser, scope preflight, host-state predicate and thin decoder were compiled from the compared revisions. The fixture supplies synthetic resource availability and tracked states. It predicted 16 → 13 global barriers per 16 calls (3 narrowed, 18.75%), with two resource transitions and two resource UAV barriers on the candidate. Direct and thin plans matched on global masks and scoped counts. Rejected calls retained the original global masks. Median CPU planning was 4.980 → 37.959 µs per 1,024 calls (+676.38% paired, 95% CI +505.69% to +895.19%, baseline drift −9.3%). These costs exclude live host lookup, native state locks and GPU execution. Report: `local/benchmarks/pr408-barrier-planning/results.json`.
+
+Runtime work remains to measure global and resource barrier frequency with RT on and verify guest/host synchronization and image parity under the Windows D3D12 debug layer and Linux/vkd3d-proton on RDNA 3/4. The CPU fixture cannot establish an in-game narrowing rate or an FPS gain.

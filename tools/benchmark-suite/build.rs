@@ -72,6 +72,11 @@ fn main() {
     if historical::clean_watch_ranges(Path::new(&out)) {
         println!("cargo::rustc-cfg=has_clean_watch_ranges");
     }
+    println!("cargo::rustc-check-cfg=cfg(has_barrier_planner)");
+    println!("cargo::rustc-check-cfg=cfg(has_scoped_barrier_planner)");
+    if historical::texture_barriers(Path::new(&out)) {
+        println!("cargo::rustc-cfg=has_barrier_planner");
+    }
     track_optional_source(texture_policy);
     if texture_policy.is_file() {
         println!("cargo::rustc-cfg=has_texture_policy");

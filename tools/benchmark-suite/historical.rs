@@ -4,6 +4,49 @@
 
 use std::{fs, path::Path};
 
+pub fn texture_barriers(out: &Path) -> bool {
+    let path = Path::new("../../crates/victory-gpu/src/waits.rs");
+    let thin = Path::new("../../crates/victory-gpu/src/list/thin.rs");
+    let host = Path::new("../../crates/victory-gpu/src/host.rs");
+    for path in [path, thin, host] {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    let Ok(source) = fs::read_to_string(path) else {
+        return false;
+    };
+    let asked = "#[derive(Clone, Copy, PartialEq, Eq, Debug)]\npub(crate) struct Asked";
+    let Some((types, planner)) = source.split_once(asked) else {
+        return false;
+    };
+    let Some((_, types)) = types.split_once("pub(crate) const COMPUTE") else {
+        return false;
+    };
+    let types = types.split("#[cfg(windows)]").next().unwrap();
+    let Some((planner, _)) = planner.split_once("#[cfg(windows)]\npub(crate) fn precise") else {
+        return false;
+    };
+    let planner = planner.replace("all(windows, feature = \"diagnostics\")", "any()");
+    fs::write(
+        out.join("barrier_waits.rs"),
+        format!("pub(crate) const COMPUTE{types}{asked}{planner}"),
+    ).expect("write production barrier parser");
+    if source.contains("pub(crate) fn scope_textures")
+        && let (Ok(thin), Ok(host)) = (fs::read_to_string(thin), fs::read_to_string(host))
+        && let Some((_, codec)) = thin.split_once("const TEXTURE_WAIT_WORDS:")
+        && let Some((codec, _)) = codec.split_once("extern \"system\" fn viewports")
+        && let (Some(legal), Some(matches)) = (
+            item(&host, "pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {"),
+            item(&host, "pub(crate) fn barrier_state_matches(flags: u32, current: Option<u32>, before: u32, after: u32) -> bool {"),
+        )
+    {
+        let codec = codec.replace("crate::waits", "waits");
+        fs::write(out.join("barrier_codec.rs"), format!("const TEXTURE_WAIT_WORDS:{codec}\n{legal}\n{matches}"))
+            .expect("write production thin barrier decoder");
+        println!("cargo::rustc-cfg=has_scoped_barrier_planner");
+    }
+    true
+}
+
 pub fn clean_watch_ranges(out: &Path) -> bool {
     let path = Path::new("../../crates/victory-gpu/src/watch.rs");
     println!("cargo:rerun-if-changed={}", path.display());
