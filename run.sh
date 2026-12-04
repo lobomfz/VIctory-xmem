@@ -105,7 +105,8 @@ export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;wi
 # not reach the network namespace below: SDL is to watch /dev/input instead.
 export SDL_JOYSTICK_DISABLE_UDEV=1
 export VICTORY_GAME_DIR=$(win "$GAME") VICTORY_CACHE_DIR=$(win "$state/cache") VICTORY_DATA_DIR=$(win "$state/data")
-export VICTORY_DXC=$(win "$root/deps/dxc") VICTORY_DXIL=$(win "$root/deps/dxc/dxil.dll")
+dxc=${VICTORY_WIN_DLLS:-$root/deps}/dxc
+export VICTORY_DXC=$(win "$dxc") VICTORY_DXIL=$(win "$dxc/dxil.dll")
 if [ -f "$root/deps/fsr4/amd_fidelityfx_upscaler_dx12.dll" ]; then
   export VICTORY_FIDELITYFX_DIR=$(win "$root/deps/fsr4") FSR4_UPGRADE=1
 fi

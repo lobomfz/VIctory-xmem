@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 source "$(dirname "$(readlink -f "$0")")/env.sh"
-sdk=$root/deps/msvc
+sdk=${VICTORY_MSVC:-$root/deps/msvc}
 if [ ! -d "$sdk/VC" ]; then echo "no sdk: run $root/setup.sh sdk"; exit 1; fi
 # cargo and cc split RUSTFLAGS/CFLAGS on whitespace, so a space in the checkout path breaks /winsysroot
 if [[ "$sdk" == *[[:space:]]* ]]; then

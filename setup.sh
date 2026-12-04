@@ -101,7 +101,9 @@ step_tools() {
   for step in "$@"; do
     if [ "$step" = mesa ]; then need_mesa_deps=1; fi
   done
-  if (( need_mesa_deps )); then
+  # Under the flake, Mesa comes from the store (VICTORY_RADV_ICD) unless it is
+  # in dev mode, which puts these .pc files on PKG_CONFIG_PATH.
+  if (( need_mesa_deps )) && [ -z "${VICTORY_RADV_ICD:-}" ]; then
     for p in "libdrm >= 2.4.133" "libdrm_amdgpu >= 2.4.133" xcb xcb-randr x11-xcb \
              "xcb-dri3 >= 1.13" "xcb-present >= 1.13" xcb-shm xcb-sync "xshmfence >= 1.1" xcb-xfixes \
              "xrandr >= 1.3" "wayland-client >= 1.18" "wayland-server >= 1.18" \
@@ -116,13 +118,23 @@ step_tools() {
       exit 1
     fi
   fi
+  # The flake has meson, mako, pyyaml and packaging on PATH already.
+  if [ "${VICTORY_NIX:-0}" = 1 ]; then return; fi
   if ! "$deps/venv/bin/meson" --version >/dev/null 2>&1; then
     python3 -m venv --clear "$deps/venv"
     "$deps/venv/bin/pip" install -q --disable-pip-version-check meson mako pyyaml packaging
   fi
 }
 
+# The flake builds sdk, dlls, mesa, vkd3d and the wineserver into the Nix
+# store and exports where (VICTORY_*); those steps then have nothing to do.
+from_flake() {
+  if [ -n "${!1:-}" ]; then echo "$2: provided by the flake (${!1})"; return 0; fi
+  return 1
+}
+
 step_sdk() {
+  if from_flake VICTORY_MSVC sdk; then return; fi
   if [ -d "$deps/msvc/VC" ]; then return; fi
   fetch "${XWIN[@]}" "$deps/xwin.tar.gz"
   tar -xzf "$deps/xwin.tar.gz" -C "$deps" --strip-components 1 --wildcards '*/xwin'
@@ -132,6 +144,7 @@ step_sdk() {
 }
 
 step_dlls() {
+  if from_flake VICTORY_WIN_DLLS dlls; then return; fi
   if [ ! -f "$deps/dxc/dxil.dll" ]; then
     fetch "${DXC[@]}" "$deps/dxc.zip"
     unzip -q -o -j "$deps/dxc.zip" 'bin?x64?dxcompiler.dll' 'bin?x64?dxil.dll' -d "$deps/dxc" 2>/dev/null || [ -f "$deps/dxc/dxil.dll" ]
@@ -146,6 +159,7 @@ step_dlls() {
 }
 
 step_mesa() {
+  if from_flake VICTORY_RADV_ICD mesa; then return; fi
   source_of mesa "${MESA[@]}"
   local b=$deps/mesa/build
   if [ ! -f "$b/build.ninja" ]; then
@@ -159,6 +173,7 @@ step_mesa() {
 }
 
 step_vkd3d() {
+  if from_flake VICTORY_VKD3D vkd3d; then return; fi
   source_of vkd3d "${VKD3D[@]}"
   local b=$deps/vkd3d/build
   if [ ! -f "$b/build.ninja" ]; then
@@ -172,8 +187,13 @@ step_vkd3d() {
 }
 
 install_vkd3d() {
-  x86_64-w64-mingw32-strip -o "$sys/d3d12.dll" "$deps/vkd3d/build/libs/d3d12/d3d12.dll"
-  x86_64-w64-mingw32-strip -o "$sys/d3d12core.dll" "$deps/vkd3d/build/libs/d3d12core/d3d12core.dll"
+  if [ -n "${VICTORY_VKD3D:-}" ]; then
+    # From the flake: already stripped, plus any threading runtime the DLLs import.
+    install -m 644 "$VICTORY_VKD3D"/*.dll "$sys/"
+  else
+    x86_64-w64-mingw32-strip -o "$sys/d3d12.dll" "$deps/vkd3d/build/libs/d3d12/d3d12.dll"
+    x86_64-w64-mingw32-strip -o "$sys/d3d12core.dll" "$deps/vkd3d/build/libs/d3d12core/d3d12core.dll"
+  fi
 }
 
 step_wine() {
@@ -181,6 +201,7 @@ step_wine() {
     echo "using Proton (${PROTON_DIR}); skipping vanilla wineserver patch build"
     return
   fi
+  if from_flake VICTORY_WINESERVER wine; then return; fi
   local ver dir=$deps/wine patch=$root/patches/wine.patch b=$deps/wineserver
   ver=$("$WINE_BIN" --version)
   local ref="${ver%% *}"
@@ -222,7 +243,8 @@ step_prefix() {
   fi
   mkdir -p "$sys"
   install_vkd3d
-  install -m 644 "$deps/dxgi.dll" "$deps/d3dcompiler_47.dll" "$sys/"
+  local dlls=${VICTORY_WIN_DLLS:-$deps}
+  install -m 644 "$dlls/dxgi.dll" "$dlls/d3dcompiler_47.dll" "$sys/"
   if [ -d "$deps/fsr4/system32" ]; then install -m 644 "$deps/fsr4/system32"/*.dll "$sys/"; fi
 }
 
@@ -240,8 +262,16 @@ step_fsr4() {
     if [ -f "$proton/files/lib/wine/x86_64-windows/amdxc64.dll" ]; then bridge=$proton/files/lib/wine/x86_64-windows/amdxc64.dll; fi
   done
   if [ ! -f "$bridge" ]; then echo "amdxc64.dll comes from proton: point at one with PROTON=/path/to/proton"; exit 1; fi
-  fetch "${FSR4[@]}" "$deps/fsr4/amd_fidelityfx_upscaler_dx12.dll"
-  fetch "${FSR4_FG[@]}" "$deps/fsr4/amd_fidelityfx_framegeneration_dx12.dll"
+  if [ -n "${VICTORY_FSR4:-}" ]; then
+    # From the flake's store instead of the network; deps/fsr4 stays the
+    # opt-in run.sh looks for.
+    mkdir -p "$deps/fsr4/system32"
+    install -m 644 "$VICTORY_FSR4/amd_fidelityfx_upscaler_dx12.dll" "$VICTORY_FSR4/amd_fidelityfx_framegeneration_dx12.dll" "$deps/fsr4/"
+    install -m 644 "$VICTORY_FSR4/system32/amdxcffx64.dll" "$deps/fsr4/system32/"
+  else
+    fetch "${FSR4[@]}" "$deps/fsr4/amd_fidelityfx_upscaler_dx12.dll"
+    fetch "${FSR4_FG[@]}" "$deps/fsr4/amd_fidelityfx_framegeneration_dx12.dll"
+  fi
   if ! echo "${FSR4_DRIVER[1]}  $deps/fsr4/system32/amdxcffx64.dll" | sha256sum -c --status 2>/dev/null; then
     mkdir -p "$deps/fsr4/system32"
     echo "fetching amdxcffx64.dll"
