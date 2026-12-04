@@ -66,12 +66,15 @@ fn cpu_smoke_suite_passes_correctness_and_reports_gpu_unsupported() {
             (b.name == "raytracing/rt_freed_invalidation" && !cfg!(has_rt_freed_batch))
                 || (b.name.starts_with("raytracing/rt_freed_gate_") && !cfg!(has_rt_freed_batch))
                 || (b.name.starts_with("raytracing/rt_freed_index_") && !cfg!(has_rt_freed_index));
+        let rt_remap_unsupported =
+            b.name.starts_with("raytracing/rt_remap_") && !cfg!(has_rt_remap_snapshots);
         if b.is_gpu
             || (cfg!(not(windows)) && windows_only_com)
             || queue_shape_unsupported
             || watch_fixture_unsupported
             || barrier_fixture_unsupported
             || rt_freed_unsupported
+            || rt_remap_unsupported
         {
             assert_eq!(
                 b.status,

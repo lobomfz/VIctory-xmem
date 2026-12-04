@@ -57,6 +57,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_rt_freed_gate)");
     println!("cargo::rustc-check-cfg=cfg(has_rt_freed_visit)");
     println!("cargo::rustc-check-cfg=cfg(has_rt_freed_defaults)");
+    println!("cargo::rustc-check-cfg=cfg(has_rt_remap_snapshots)");
     let rt_freed = Path::new("../../crates/victory-gpu/src/hwrt/freed.rs");
     track_optional_source(rt_freed);
     if rt_freed.is_file() {
@@ -158,6 +159,10 @@ fn main() {
             "../../crates/victory-gpu/src/watch/asking_ranges.rs",
         ),
         ("has_mesa_patch", "../../patches/mesa.patch"),
+        (
+            "has_rt_remap_snapshots",
+            "../../crates/victory-gpu/src/hwrt/remap.rs",
+        ),
     ] {
         let p = Path::new(rel_path);
         track_optional_source(p);

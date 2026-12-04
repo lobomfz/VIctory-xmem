@@ -352,3 +352,27 @@ The before/after comparison used `06443ea` against `bb184d8` with both RT free v
 The upstream comparison used `main` at `0fd7614` against `bb184d8`, with default settings and the same paired schedule (`local/benchmarks/rt-layout-direct-upstream/results.json`). All five comparable `sync` workloads matched digests and classified `Inconclusive` (with chronological baseline drift of −10.0% to −22.9%, so timing equivalence is not claimed). Upstream `main` lacks #342's hardware RT implementation, so the RT workloads report `Unsupported` on that side. Use `compare 0fd7614 bb184d8 --cpu-only --suite raytracing,sync --profile standard --blocks 4 --out local/benchmarks/rt-layout-direct-upstream`.
 
 Sixteen portable unit tests in `crates/victory-gpu/src/hwrt/freed.rs`, the full `victory-benchmark-suite` test suite (20 unit + 9 correctness + 1 sensitivity + 1 CPU smoke), and the Windows MSVC-target `victory-gpu` all-targets check on `bb184d8` (using the check-only `libmimalloc-sys` shim) passed. Native GPU execution and total in-game FPS are unmeasured.
+
+### Hardware RT remap snapshot reuse (`perf/rt-remap-snapshots` on #429)
+
+`f9dc2c3` adds immutable GPU-readable BLAS remap snapshot reuse (`crates/victory-gpu/src/hwrt/remap.rs`), enabled by default when hardware RT is active (`VICTORY_HW_RT_REMAP_SNAPSHOTS=0` restores allocating/copying a fresh table per remap). Instead of a mutable GPU table with patch compute dispatches and extra barriers (reference: `Androtim/MiniVI#427`), `TableCache` caches the active `Arc<Snapshot<TablePiece, BlasRefs>>` keyed by `Ledger::version` (bounded to `REMAP_SNAPSHOT_MAX_BYTES = 16 MiB` per retained snapshot and `REMAP_TABLE_SPARE_BYTES = 16 MiB` in `HwRtManager::tables`). Unchanged `Ledger::version` across remaps reuses the same GPU table buffer with zero `memcpy`, zero pool allocations/takes, zero GPU patch dispatches/barriers, and skips indirect-argument rewrites when the same `RemapRun` re-executes the same snapshot. Superseded snapshots and `BlasRefs` retire through `host::retire` (`BURY_LAG = 128`). For `#374` (`VICTORY_HW_RT_NAMED`) compatibility, stamped per-remap runs must pass `reuse_snapshots = false`.
+
+Apple M5 CPU-only paired comparisons (`f9dc2c3` with `VICTORY_HW_RT_REMAP_SNAPSHOTS=0` vs defaults, four A/B/B/A blocks, `raytracing/rt_remap_*` via `src/suites/rt_remap_bench.rs`):
+
+| Workload | Standard (4,096 scale) | Standard paired (95% CI) | Full (8,192 / 16,384 scale) | Full paired (95% CI) | Copied bytes (Full, Off → On) | Allocs (Off → On) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| Unchanged (`rt_remap_unchanged`, 24 remaps) | 126 → 15 µs | −87.77% (−88.13% to −87.39%, Improvement) | 244 → 27 µs | −89.12% (−89.34% to −88.90%, Improvement) | 12,582,912 → 524,288 (−95.8%) | 24 → 1 |
+| Overlapping (`rt_remap_overlapping_submissions`, 32 remaps) | 194 → 60 µs | −69.19% (−69.64% to −68.74%, Improvement) | 370 → 106 µs | −71.23% (−71.35% to −71.10%, Improvement) | 16,777,216 → 2,097,152 (−87.5%) | 32 → 4 |
+| Sparse changes (`rt_remap_sparse_changes`, 24 remaps) | 181 → 94 µs | −47.84% (−48.37% to −47.31%, Improvement) | 336 → 164 µs | −51.28% (−51.92% to −50.64%, Improvement) | 12,582,912 → 3,145,728 (−75.0%) | 24 → 6 |
+| Growth & shrinkage (`rt_remap_growth_shrinkage`, 24 remaps) | 173 → 107 µs | −38.28% (−38.53% to −38.03%, Improvement) | 325 → 199 µs | −38.56% (−38.94% to −38.18%, Improvement) | 10,223,616 → 3,407,872 (−66.7%) | 24 → 8 |
+| Streaming invalidations (`rt_remap_streaming_invalidations`, 20 remaps) | 326 → 324 µs | −0.81% (−2.87% to +1.30%, Inconclusive) | 567 → 567 µs | +0.04% (−0.73% to +0.82%, No significant difference) | 10,485,760 → 10,485,760 | 20 → 20 |
+
+Additional observed metrics in Full (identical `gpu_patch_dispatches = 0`, `gpu_extra_barriers = 0`, and identical `blake3` lookup digests across all 21 comparable RT workloads, zero `Regression` classifications): `indirect_arg_writes` fell `24 → 4` on unchanged, `24 → 12` on sparse, and `24 → 16` on growth/shrinkage; `peak_retained_bytes` fell `12.58 MB → 0.52 MB` on unchanged, `16.78 MB → 2.10 MB` on overlapping, and drained with `retired.is_empty()` and bounded spare memory (`<= 16 MiB`).
+
+Reproduce with:
+```sh
+./tools/benchmark-suite/run compare f9dc2c3 f9dc2c3 --offline --cpu-only --suite raytracing --profile standard --blocks 4 --base-env VICTORY_HW_RT_REMAP_SNAPSHOTS=0 --out local/benchmarks/rt-remap-standard
+./tools/benchmark-suite/run compare f9dc2c3 f9dc2c3 --offline --cpu-only --suite raytracing --profile full --blocks 4 --base-env VICTORY_HW_RT_REMAP_SNAPSHOTS=0 --out local/benchmarks/rt-remap-full
+```
+
+Because immutable snapshot reuse already eliminates 66.7–95.8% of remap copies/allocations and delivers 38.6–89.1% speedups on unchanged/sparse/growth/overlapping workloads without regressing 100%-miss streaming, mutable GPU patching from `MiniVI#427` was not needed. Five portable tests in `hwrt/remap.rs`, Windows MSVC `cargo clippy -p victory-gpu --all-targets`, and `victory-benchmark-suite` unit/correctness/smoke tests passed. Live D3D12/RADV GPU execution, real TLAS hit behavior, and end-to-end gameplay frame times require external hardware validation.

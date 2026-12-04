@@ -17,6 +17,7 @@ pub fn run(ctx: &RunCtx<'_>) -> Vec<BenchmarkResult> {
     ];
     results.extend(super::rt_freed_bench::index_benches(ctx));
     results.extend(super::rt_freed_bench::gate_benches(ctx));
+    results.extend(super::rt_remap_bench::benches(ctx));
     results
 }
 
