@@ -571,6 +571,10 @@ fn measure_activation(
             ("zero_due_visits", "zero_due_visits"),
             ("false_backlog_avoided", "false_backlog_avoided"),
             ("slots_inspected", "slots_inspected"),
+            ("fresh_burst_within_2_frames", "fresh_burst_in_2"),
+            ("skipped_pass_fresh_delay", "skipped_fresh_delay"),
+            ("oldest_backlog_drained", "backlog_drained"),
+            ("index_mutations", "index_mutations"),
             ("disjoint_blocks", "disjoint_blocks"),
             ("tree_lookups", "tree_lookups"),
             ("sorts_executed", "sorts_executed"),
@@ -650,7 +654,7 @@ fn measure_activation(
                         .is_some_and(|value| value == "true")
                     && (more("cache_hits") || less("list_scans"))
             }
-            "textures/stream_queue_policy" => {
+            "textures/stream_queue_policy" | "textures/stream_queue_lifecycle" => {
                 let budget_act = base_r
                     .extra
                     .get("budgeted")
@@ -666,6 +670,8 @@ fn measure_activation(
                     .is_some_and(|value| value == "true")
                     && (less("zero_due_visits")
                         || more("false_backlog_avoided")
+                        || more("fresh_burst_within_2_frames")
+                        || less("skipped_pass_fresh_delay")
                         || less("slots_inspected"));
                 budget_act || cursor_act
             }
@@ -1209,7 +1215,7 @@ fn classify_file_coverage(file: &str, passed: &BTreeSet<&str>) -> (Vec<String>, 
     }
 
     if file == "crates/victory-gpu/src/descriptor/stream_policy.rs" {
-        let ex: Vec<_> = ["textures/stream_queue_policy"]
+        let ex: Vec<_> = ["textures/stream_queue_policy", "textures/stream_queue_lifecycle"]
             .into_iter()
             .filter(|name| has(name))
             .map(str::to_owned)
@@ -1222,7 +1228,11 @@ fn classify_file_coverage(file: &str, passed: &BTreeSet<&str>) -> (Vec<String>, 
 
     if file == "crates/victory-gpu/src/descriptor/host.rs" {
         let mut ex = Vec::new();
-        for name in ["textures/stream_queue_policy", "descriptors/d3d12x_heap_and_copy"] {
+        for name in [
+            "textures/stream_queue_policy",
+            "textures/stream_queue_lifecycle",
+            "descriptors/d3d12x_heap_and_copy",
+        ] {
             if has(name) {
                 ex.push(name.to_owned());
             }

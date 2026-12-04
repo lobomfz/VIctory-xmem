@@ -18,11 +18,36 @@ pub(super) type Selections = Vec<(u32, u64)>;
 
 impl TextureQueue {
     pub(super) fn set(&mut self, slot: u32, due: u64, written: u64, write: u64, state: u32) {
+        self.upsert(
+            slot,
+            due,
+            written,
+            write,
+            (state % 3) as u8,
+            state.is_multiple_of(17),
+            state.is_multiple_of(23),
+            true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn upsert(
+        &mut self,
+        slot: u32,
+        due: u64,
+        written: u64,
+        write: u64,
+        looks: u8,
+        active: bool,
+        held: bool,
+        track_ready: bool,
+    ) {
         if let Some(old) = self.slots.get(&slot) {
             self.by_due.remove(&(old.due, slot));
-            update_ready(&mut self.stream_ready, slot, old.due, old.written, false);
+            if track_ready {
+                update_ready(&mut self.stream_ready, slot, old.due, old.written, false);
+            }
         }
-        let looks = (state % 3) as u8;
         self.slots.insert(
             slot,
             Waiting {
@@ -38,13 +63,39 @@ impl TextureQueue {
             },
         );
         self.by_due.insert((due, slot));
-        update_ready(&mut self.stream_ready, slot, due, written, true);
-        self.kinds[0] = self.slots.len() as u64;
-        if state.is_multiple_of(17) {
-            self.active.insert(slot);
+        if track_ready {
+            update_ready(&mut self.stream_ready, slot, due, written, true);
         }
-        if state.is_multiple_of(23) {
+        self.kinds[0] = self.slots.len() as u64;
+        if active {
+            self.active.insert(slot);
+        } else {
+            self.active.remove(&slot);
+        }
+        if held {
             self.held.insert(slot, write);
+        } else {
+            self.held.remove(&slot);
+        }
+    }
+
+    pub(super) fn remove(&mut self, slot: u32, track_ready: bool) {
+        self.active.remove(&slot);
+        self.held.remove(&slot);
+        if let Some(old) = self.slots.remove(&slot) {
+            self.by_due.remove(&(old.due, slot));
+            if track_ready {
+                update_ready(&mut self.stream_ready, slot, old.due, old.written, false);
+            }
+        }
+        self.kinds[0] = self.slots.len() as u64;
+    }
+
+    pub(super) fn set_active(&mut self, slot: u32, active: bool) {
+        if active {
+            self.active.insert(slot);
+        } else {
+            self.active.remove(&slot);
         }
     }
 

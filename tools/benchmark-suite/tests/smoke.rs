@@ -50,7 +50,11 @@ fn cpu_smoke_suite_passes_correctness_and_reports_gpu_unsupported() {
             b.name.as_str(),
             "descriptors/d3d12x_heap_and_copy" | "sync/xasync_and_d3d12x_fence"
         );
-        let queue_shape_unsupported = b.name == "textures/stream_queue_policy" && !cfg!(has_texture_queue);
+        let queue_shape_unsupported = !cfg!(has_texture_queue)
+            && matches!(
+                b.name.as_str(),
+                "textures/stream_queue_policy" | "textures/stream_queue_lifecycle"
+            );
         let watch_fixture_unsupported = !cfg!(has_clean_watch_ranges)
             && matches!(
                 b.name.as_str(),

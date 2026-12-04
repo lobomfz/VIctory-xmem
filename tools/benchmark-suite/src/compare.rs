@@ -886,6 +886,7 @@ pub fn check_equivalence(
         "residency/vram_pressure_budget" => Some("vram_pressure_hysteresis_bounds"),
         "textures/gpu_written_staging_policy" => Some("staging_coverage_and_refresh"),
         "textures/stream_queue_policy" => Some("due_queue_membership_and_budget"),
+        "textures/stream_queue_lifecycle" => Some("due_queue_lifecycle_fairness"),
         _ => None,
     };
     if let Some(oracle) = decision_oracle
