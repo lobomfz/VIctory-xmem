@@ -65,7 +65,7 @@
 - `tools/benchmark-suite/src/{adapter.rs,adapters/xmem.rs,compare.rs,fixtures.rs,json.rs,lib.rs,main.rs,pr.rs,protocol.rs,report.rs,sensitivity.rs,stats.rs}`
 - `tools/benchmark-suite/src/suites/{frame.rs,mapping.rs,raytracing.rs,residency.rs,shaders.rs}`
 - `tools/benchmark-suite/tests/{sensitivity.rs,smoke.rs}`
-- `tools/benchmark-suite/README.md`, `README.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/workflows/benchmark-smoke.yml`
+- `tools/benchmark-suite/README.md`, `README.md`, `.github/workflows/benchmark-smoke.yml`
 
 ---
 
