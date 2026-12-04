@@ -63,6 +63,8 @@ pub struct Summary {
     pub average: f64,
     /// The frame rate of the frame 99% are quicker than.
     pub low_1pct: f64,
+    pub p99_ms: f64,
+    pub over_200_ms: usize,
     /// The slowest and quickest whole second.
     pub lowest: f64,
     pub highest: f64,
@@ -115,6 +117,8 @@ impl Recorder {
             frames: frames.len(),
             average,
             low_1pct: 1.0 / slow,
+            p99_ms: slow * 1000.0,
+            over_200_ms: frames.iter().filter(|&&dt| dt > 0.2).count(),
             lowest,
             highest,
         })
@@ -124,6 +128,30 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p99_and_low_one_percent_use_the_same_frame_at_one_hundred_samples() {
+        let mut r = Recorder::default();
+        (0..98).for_each(|_| r.add(0.01));
+        r.add(0.02);
+        r.add(0.125);
+        let s = r.summary().unwrap();
+        assert_eq!(s.frames, 100);
+        assert_eq!(s.p99_ms, 125.0);
+        assert_eq!(s.low_1pct, 8.0);
+    }
+
+    #[test]
+    fn hitches_exclude_warmup_and_use_a_strict_threshold() {
+        let mut r = Recorder::default();
+        (0..60).for_each(|_| r.add(1.0));
+        (0..300).for_each(|_| r.add(0.2));
+        (0..4).for_each(|_| r.add(0.25));
+        let summary = r.summary().unwrap();
+        assert_eq!(summary.frames, 304);
+        assert_eq!(summary.over_200_ms, 4);
+        assert_eq!(summary.p99_ms, 250.0);
+    }
 
     #[test]
     fn the_first_minute_of_a_long_run_is_left_out() {
