@@ -302,7 +302,7 @@ impl Module {
             { continue; }
             let mut in_loop = vec![false; n];
             in_loop[head] = true;
-            let mut work = latches;
+            let mut work = latches.clone();
             let mut valid = true;
             while let Some(b) = work.pop() {
                 if in_loop[b] { continue; }
@@ -322,12 +322,17 @@ impl Module {
                 if parent[p] == usize::MAX { break; }
                 p = parent[p];
             }
+            // A conservative bound on newly loop-live scalar words, not an ISA register count.
+            const LIVE_WORD_BUDGET: u32 = 8;
+            let mut moved_words = 0u32;
             let mut moved = Vec::new();
             for &b in &tree.order {
-                if !in_loop[b] { continue; }
+                if !in_loop[b] || !latches.iter().all(|&latch| dominates(b, latch)) { continue; }
                 for &i in &self.blocks[b].body {
                     let inst = &self.insts[i as usize];
-                    if self.tags.contains_key(&i) || self.int_bits(inst.ty).is_none() {
+                    let Some(bits) = self.int_bits(inst.ty) else { continue; };
+                    let words = bits.div_ceil(32);
+                    if self.tags.contains_key(&i) || moved_words.saturating_add(words) > LIVE_WORD_BUDGET {
                         continue;
                     }
                     if !matches!(inst.op, Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, _, _)) {
@@ -342,6 +347,7 @@ impl Module {
                         };
                     });
                     if invariant {
+                        moved_words += words;
                         moved.push(i);
                         owner[i as usize] = preheader;
                     }
@@ -1558,6 +1564,37 @@ mod tests {
         let V::Inst(i) = invariant else { panic!() };
         m.optimise(LOOP_HOIST);
         assert!(m.blocks[head].body.contains(&i));
+        m.write();
+    }
+
+    #[test]
+    fn natural_loop_caps_new_live_words_and_refuses_conditional_arm() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let one = m.i32(1);
+        let input = m.call(b, reads, vec![one, one]);
+        let head = m.new_block();
+        let conditional = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        m.terminate(b, Term::Br(head));
+        let cond = m.cmp(head, pred::EQ, input, one);
+        let values: Vec<_> = (0..12).map(|k| {
+            let constant = m.i32(k + 2);
+            let value = m.bin(head, Bin::Mul, input, constant);
+            m.call(head, writes, vec![value, constant]);
+            match value { V::Inst(i) => i, _ => panic!() }
+        }).collect();
+        m.terminate(head, Term::CondBr(cond, conditional, latch));
+        let rare = m.bin(conditional, Bin::Xor, input, one);
+        m.call(conditional, writes, vec![rare, one]);
+        m.terminate(conditional, Term::Br(latch));
+        m.terminate(latch, Term::CondBr(cond, head, exit));
+        m.terminate(exit, Term::Ret);
+        let V::Inst(rare) = rare else { panic!() };
+        m.optimise(LOOP_HOIST);
+        assert!(values[..8].iter().all(|i| m.blocks[b].body.contains(i)));
+        assert!(values[8..].iter().all(|i| m.blocks[head].body.contains(i)));
+        assert!(m.blocks[conditional].body.contains(&rare));
         m.write();
     }
 
