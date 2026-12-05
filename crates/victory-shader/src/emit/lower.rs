@@ -624,6 +624,8 @@ struct Lower<'a> {
     records_table: Option<V>,
     records_places: Option<V>,
     record_slots: HashMap<(usize, V), V>,
+    // resolved slot phi dominates only its join block, not the original entry
+    resolved_slots: HashMap<(usize, Site, u8), V>,
     /// Slots found at places hashed from the key, and at places the record
     /// carries ([`Self::record_slot`]).
     #[cfg(test)]
@@ -2685,6 +2687,7 @@ impl<'a> Lower<'a> {
             records_table: None,
             records_places: None,
             record_slots: HashMap::new(),
+            resolved_slots: HashMap::new(),
             #[cfg(test)]
             record_places_hashed: 0,
             #[cfg(test)]
@@ -12115,13 +12118,25 @@ impl<'a> Lower<'a> {
                 }
                 if let Some(locator) = self.fixed_locator(*load, *first, sampler) {
                     if let Some((table, dword)) = self.resolved_texture(*load, *first, props) {
-                        let resolved = self.host_word(RootType::Other(super::shader::USER_RESOLVED_RECORD), table, dword);
-                        let zero = self.s.m.i32(0);
-                        let missing = self.s.m.cmp(self.cur, pred::EQ, resolved, zero);
-                        let at = self.begin_guarded(Some(missing));
-                        let slow = self.record_slot(locator, super::shader::records_carry_places() != 0);
-                        let slot = self.end_guarded(at, &[(slow, resolved)])[0];
-                        return Ok(self.s.heap_handle_at(self.cur, slot, false, false, props, false));
+                        let key = (self.cur, *load, *first, sampler, props);
+                        if let Some(&h) = self.handles.get(&key) {
+                            return Ok(h);
+                        }
+                        let slot = if let Some(&slot) = self.resolved_slots.get(&(self.cur, *load, *first)) {
+                            slot
+                        } else {
+                            let resolved = self.host_word(RootType::Other(super::shader::USER_RESOLVED_RECORD), table, dword);
+                            let zero = self.s.m.i32(0);
+                            let missing = self.s.m.cmp(self.cur, pred::EQ, resolved, zero);
+                            let at = self.begin_guarded(Some(missing));
+                            let slow = self.record_slot(locator, super::shader::records_carry_places() != 0);
+                            let slot = self.end_guarded(at, &[(slow, resolved)])[0];
+                            self.resolved_slots.insert((self.cur, *load, *first), slot);
+                            slot
+                        };
+                        let h = self.s.heap_handle_at(self.cur, slot, false, false, props, false);
+                        self.handles.insert((self.cur, *load, *first, sampler, props), h);
+                        return Ok(h);
                     }
                     let here = std::mem::replace(&mut self.cur, entry);
                     let h = self.view_handle(src, locator, sampler, false, props);
