@@ -41,7 +41,9 @@ The full tool and `pkg-config` lists are in [docs/BUILD.md](docs/BUILD.md).
 `setup.sh` fetches and builds Mesa, vkd3d-proton, a patched Wine server (unless
 Proton is used), the Windows SDK and VIctory itself. `./setup.sh fsr4` is the
 optional FSR 4 step. `build.sh` builds the Windows target; `update.sh` merges
-the latest `origin/main` and rebuilds.
+the latest `origin/main` and rebuilds. Before merging, it backs up the title's
+saves and settings to `saves-backup/` in this checkout, keeping the newest 10
+per data directory.
 
 See [docs/BUILD.md](docs/BUILD.md) for versions, required packages and the
 single-step rebuild commands.
@@ -79,6 +81,13 @@ It fits in 16 GB, but tightly:
   only profile with FSR 4 output and frame generation.
 - Frame generation and ray tracing add to memory use: turn them off first when
   it is too tight.
+
+### SteamOS game mode
+
+Launching from a Steam library shortcut in game mode needs Steam's Vulkan and
+overlay environment cleaned out, and the display left as Steam passes it, or the
+swap chain never builds — the window stays black with audio playing. Steps and an
+example wrapper: [docs/STEAMOS.md](docs/STEAMOS.md).
 
 ## Configuration
 
@@ -119,7 +128,7 @@ existing `local/menu.conf` is migrated once, with a backup at
 | `VICTORY_FULLSCREEN` | unset | `1`: borderless fullscreen |
 | `VICTORY_FRAME_INTERVAL_MS` | unset | 16.667 is 60 fps, 33.333 is 30 fps, 0 is no wait |
 | `VICTORY_FSR_4K` | unset | FSR 4 (or FSR 3.1 fallback on RDNA 2/3) to the output size; requires `CONSOLE=series-x` and `./setup.sh fsr4` |
-| `VICTORY_FIDELITYFX_FRAMEGEN` | unset | AMD frame generation over FSR 4 (or FSR 3.1 fallback on RDNA 2/3) |
+| `VICTORY_FIDELITYFX_FRAMEGEN` | unset | AMD frame generation over FSR 4 (or FSR 3.1 fallback on RDNA 2/3); `4`: experimental ML frame generation (FSR FG 4.x from the driver, direct path only; RDNA 4, run `./setup.sh win11` once for a Windows 11 prefix, and an amdxc64.dll shim with MLFG support from GE-Proton 11, Proton-EM 10.0-33+ or proton-cachyos (`./setup.sh fsr4` picks it); without it, falls back to the built-in 3.x generator on the direct path, never the proxy) |
 | `VICTORY_BVH_BUILDER` | `1` | `0`: no ray tracing |
 | `VICTORY_CARD_PULL` | unset | `0`: CPU reads GPU memory; `1`: GPU copies; unset auto |
 | `VICTORY_PANEL` | `full` | `full`, `compact`, `fps`, `off`; `F3` hides, `Shift+F3` steps |
@@ -132,7 +141,7 @@ existing `local/menu.conf` is migrated once, with a backup at
 
 The full reference, including ranges, defaults and diagnostics-only switches, is
 in [docs/SETTINGS.md](docs/SETTINGS.md). `run.conf.default` is the source for
-the menu and descriptions.
+the menu: its sections, names and descriptions.
 
 ## Presets
 
