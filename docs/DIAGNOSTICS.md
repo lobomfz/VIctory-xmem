@@ -82,6 +82,38 @@ Shader cache keys include `VICTORY_SHADER_OPT`. When comparing `63` with `191`,
 use the same capture with warm pipelines and check both the image and the GPU
 frame time.
 
+### Check a translator change against a session's shaders
+
+`VICTORY_SHADER_SAVE=<dir>` makes a session write each shader it prepares,
+from its cache or not, to `<dir>`. The container the title gave goes to
+`<hash>.<stage>.cdxil`, and the session's translation goes beside it to
+`<hash>.<stage>.dxil`. The directory must be outside the source tree.
+
+The `retranslate` example translates those containers offline, with the
+translator set up as a session sets it up. It compares each translation byte
+for byte with the session's and times it. This shows which shaders a change
+alters, and what it does to translation time, without running the game:
+
+```sh
+cargo run --release -p victory-shader --example retranslate -- --card-tests ~/shader-save
+cargo run --release -p victory-shader --example retranslate -- --list --repeat 3 --out ~/after ~/shader-save
+cargo run --release -p victory-shader --example retranslate -- --ref ~/after ~/shader-save
+```
+
+- Give the same `VICTORY_*` translator settings the session had. Give
+  `--card-tests` when the session logged `the ray-tracing node test by the
+  card's own instruction on=true`.
+- Without `--list`, only containers that differ, fail or are unstable are
+  listed, followed by a summary. `--repeat N` reports the fastest of N
+  translations and flags any container whose translation is not the same
+  every time.
+- `--ref DIR` compares with an earlier run's `--out` instead of the session's
+  files, for example a build before and after a change.
+- The exit status is 0 when nothing differs, fails or is unstable, 1 otherwise,
+  and 2 for a usage or file error.
+- Everything it writes is game-derived. It refuses an `--out` inside the
+  source tree.
+
 ### Compare BVH arena update batching
 
 The arena update prelude batches independent page updates by default.
