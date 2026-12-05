@@ -5553,6 +5553,9 @@ impl HostList {
             .iter()
             .filter_map(|(&key, view)| Some((key, view.submitted_copy()?)))
             .collect();
+        // Submission order, not recording order, establishes the first upload.
+        let geometry: Vec<_> = self.deferred().geometry_generations.values()
+            .filter(|g| g.pending()).cloned().collect();
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
@@ -5672,6 +5675,7 @@ impl HostList {
             && uploads.is_empty()
             && arena.is_empty()
             && placed_views.is_empty()
+            && geometry.is_empty()
         {
             return None;
         }
@@ -5695,6 +5699,9 @@ impl HostList {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 crate::memory::card::record(self, list, &arena);
+                for generation in &geometry {
+                    generation.record_upload(self, list);
+                }
                 {
                     #[cfg(feature = "diagnostics")]
                     let _port = (!uploads.is_empty())
@@ -5812,7 +5819,8 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.texture_backs.is_empty())
+                && deferred.texture_backs.is_empty()
+                && deferred.geometry_generations.is_empty())
             {
                 return false;
             }

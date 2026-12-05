@@ -27,9 +27,34 @@ impl Span {
 pub(crate) struct Generation {
     span: Span,
     resource: ID3D12Resource,
+    // taken only under the serialized Host submission lock
+    upload: std::sync::Mutex<Option<ID3D12Resource>>,
     charged: u64,
     live: Arc<AtomicU64>,
 }
+impl Generation {
+    pub(crate) fn pending(&self) -> bool {
+        self.upload.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// The first *submitted* reader uploads once in its ordinary prelude.
+    /// The caller holds the host submission lock. The upload is retained
+    /// by that reader until its fence; later submissions use queue ordering.
+    pub(crate) fn record_upload(&self, owner: &HostList, prelude: &ID3D12GraphicsCommandList) {
+        let Some(upload) = self.upload.lock().unwrap_or_else(|e| e.into_inner()).take() else { return; };
+        owner.keep(&upload);
+        unsafe {
+            prelude.CopyBufferRegion(&self.resource, 0, &upload, 0, self.span.len);
+            prelude.ResourceBarrier(&[crate::host::transition(&self.resource,
+                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)]);
+        }
+        #[cfg(test)]
+        UPLOADS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+#[cfg(test)]
+static UPLOADS: AtomicU64 = AtomicU64::new(0);
+
 impl Drop for Generation {
     fn drop(&mut self) { self.live.fetch_sub(self.charged, Ordering::AcqRel); }
 }
@@ -48,9 +73,9 @@ impl GeometryGenerations {
     }
 
     /// The caller transfers an owned immutable byte snapshot, not an
-    /// unprotected title pointer. A new generation is published only after
-    /// its single copy has landed. This first version waits at publication;
-    /// do not call it from an active title submission/translation lock.
+    /// unprotected title pointer. Publication does not submit or wait.
+    /// The first submitted reader's prelude makes the generation visible.
+    /// Unsubmitted/invalidated generations never consume GPU copy work.
     pub(crate) fn publish(&mut self, host: &Host, span: Span, bytes: Vec<u8>) -> Option<Token> {
         if span.len == 0 || span.end().is_none() || span.len != bytes.len() as u64
             || self.entries.values().any(|g| g.span.overlaps(span)) { return None; }
@@ -74,17 +99,8 @@ impl GeometryGenerations {
             upload.Unmap(0,None);
         }
         let resource = resource?;
-        let list = host.new_list().ok()?;
-        list.keep(&upload); list.keep(&resource);
-        unsafe {
-            list.list.CopyBufferRegion(&resource,0,&upload,0,span.len);
-            list.list.ResourceBarrier(&[crate::host::transition(&resource,
-                D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_GENERIC_READ)]);
-        }
-        list.close(); host.execute(&[&list]);
-        unsafe { host.device.GetDeviceRemovedReason().ok()?; }
         self.live.fetch_add(charged,Ordering::AcqRel);
-        self.entries.insert(token,Arc::new(Generation{span,resource,charged,live:self.live.clone()}));
+        self.entries.insert(token,Arc::new(Generation{span,resource,upload:std::sync::Mutex::new(Some(upload)),charged,live:self.live.clone()}));
         self.next=next;
         Some(token)
     }
@@ -138,19 +154,28 @@ mod tests {
         let alias=Span{allocation:19,start:65536+100,len:4};
         let mut store=GeometryGenerations::new(2*65536);
         let old=vec![0x31;span.len as usize];let new=vec![0xa7;span.len as usize];
+        let before=UPLOADS.load(Ordering::Relaxed);
         let first=store.publish(host,span,old.clone()).unwrap();
+        assert_eq!(UPLOADS.load(Ordering::Relaxed),before,"publication must not submit");
+        let (abandoned,_)=record_read(host,&store,first,span.len);
+        abandoned.reset();
+        assert_eq!(UPLOADS.load(Ordering::Relaxed),before);
         assert!(store.publish(host,span,new.clone()).is_none());
         let (old_list,old_back)=record_read(host,&store,first,span.len);
         store.invalidate(alias);
         assert!(store.bind_read(&old_list,first,0,1).is_none());
         let second=store.publish(host,span,new.clone()).unwrap();
         let (new_list,new_back)=record_read(host,&store,second,span.len);
+        let (other_list,other_back)=record_read(host,&store,second,span.len);
         store.invalidate(span);
         // Both retired resources are still charged while their lists hold them.
         assert_eq!(store.live.load(Ordering::Acquire),2*65536);
         assert!(store.publish(host,span,old.clone()).is_none());
-        host.execute(&[&new_list,&old_list]);verify(&old_back,&old);verify(&new_back,&new);
-        old_list.reset();new_list.reset();
+        assert_eq!(UPLOADS.load(Ordering::Relaxed),before);
+        host.execute(&[&other_list,&old_list,&new_list]);
+        verify(&old_back,&old);verify(&new_back,&new);verify(&other_back,&new);
+        assert_eq!(UPLOADS.load(Ordering::Relaxed)-before,2,"one actual prelude copy per generation");
+        old_list.reset();new_list.reset();other_list.reset();
         assert_eq!(store.live.load(Ordering::Acquire),0);
         assert_eq!(host.log_messages(),None);
         println!("GEOMETRY_GENERATIONS_EXACT alias stale-token overlap budget fence old/new");
@@ -165,6 +190,7 @@ mod tests {
                         let candidate=((a==1||a==2)^(b%2==1));
                         let mut store=GeometryGenerations::new(4*size);
                         let mut token=None;let mut uploads=0;
+                        let actual_before=UPLOADS.load(Ordering::Relaxed);
                         let start=Instant::now();
                         for i in 0..16 {
                             let data=&inputs[i/period];
@@ -176,6 +202,7 @@ mod tests {
                             host.execute(&[&list]);verify(&back,data);list.reset();
                         }
                         assert_eq!(uploads,if candidate{16/period}else{16});
+                        assert_eq!(UPLOADS.load(Ordering::Relaxed)-actual_before,uploads as u64);
                         println!("GEOMETRY_SAMPLE size={size} period={period} block={b} arm={a} candidate={} uploads={uploads} bytes={} ms={:.6}",candidate as u8,uploads as u64*size,start.elapsed().as_secs_f64()*1000.0);
                     }
                 }
