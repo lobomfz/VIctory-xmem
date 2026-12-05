@@ -157,6 +157,7 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_MOUSE_SENS` | Scales mouse look |
 | `VICTORY_MOUSE_INVERT_Y=1` | Inverts mouse Y |
 | `VICTORY_HAPTICS_LOG=1` | Logs haptic levels |
+| `VICTORY_BENCH=rt\|nort\|custom` | A benchmark run: PortWatch's settings with ray tracing on or off, or your own |
 | `VICTORY_BENCH_MINUTES` | Benchmark length: 1 to 240, default 5 |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |
 | `LSFG_PROCESS=<entry>` | The equivalent for lsfg-vk 1.0 |

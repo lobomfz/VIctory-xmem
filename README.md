@@ -188,19 +188,22 @@ mouse-lock keys, DualSense/DualShock details and controller settings are in
 ```sh
 ./run.sh play VICTORY_BENCH=rt
 ./run.sh play VICTORY_BENCH=nort
+./run.sh play VICTORY_BENCH=custom
 ```
 
-`rt` runs with ray tracing on, `nort` with it off. `VICTORY_BENCH_MINUTES` sets
-the length: 1 to 240, default 5. The run uses Series X, FSR 4 Quality to
-3840x2160, no frame generation, intro skipped and the full panel.
+`rt` and `nort` run PortWatch's comparison settings, with ray tracing on or off:
+Series X, FSR 4 Quality to 3840x2160 and no frame generation. `custom` keeps your
+own settings (preset, `run.conf` and the command line). All three skip the intro
+movies and show the full panel. `VICTORY_BENCH_MINUTES` sets the length: 1 to
+240, default 5. The report in `local/benchmark/` lists the settings of the run.
 The `F1` menu's benchmark rows start the same run.
 
 Enter (and the first controller's A) is pressed once a second from 5 to 65
-seconds. The game closes after the requested time. For runs of 2 minutes or
+seconds, and no longer once the world is drawn. The game closes after the requested time. For runs of 2 minutes or
 more, stats leave out the first 60 seconds.
 
 `screenshot.png`, `bench_stats.txt` and `bench_results.txt` are saved under
-`local/benchmark/<date>-rt|nort/`. Reported figures are average, slowest and
+`local/benchmark/<date>-rt|nort|custom/`. Reported figures are average, slowest and
 quickest whole second, 1% low, peak video memory and working set; no frame-time
 log is made. The game restarts with your settings; a crash also writes results
 and restarts. Uploading to the [PortWatch](https://portwatch-vi.xyz/lab/#report)

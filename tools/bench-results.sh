@@ -1,7 +1,8 @@
 #!/bin/bash
 # bench_results.txt for a benchmark run: the answers to PortWatch's report
 # form that can be known here, and where to find the others.
-# usage: bench-results.sh FOLDER rt|nort EXIT_CODE ROOT
+# usage: bench-results.sh FOLDER rt|nort|custom EXIT_CODE ROOT
+# (custom: the user's own settings, read from the environment the run had)
 dir=$1 rt=$2 code=$3 root=$4
 declare -A s
 if [ -f "$dir/bench_stats.txt" ]; then
@@ -16,10 +17,48 @@ else
   if (( code != 0 )); then crashes="yes, the game crashed or was killed (exit code $code); see local/run/last.log"
   else crashes="none seen (the game was closed before the time was up)"; fi
 fi
-fsr="FSR (FSR 4), on Quality"
-if grep -q '^VICTORY_FSR_4K=' "$root/local/attention" 2>/dev/null; then
-  fsr="INVALID RUN: FSR 4 was turned off ($(sed -n 's/^VICTORY_FSR_4K=//p' "$root/local/attention"))"
+off=$(sed -n 's/^VICTORY_FSR_4K=//p' "$root/local/attention" 2>/dev/null)
+output=${VICTORY_OUTPUT:-}
+if [ "$rt" != custom ]; then
+  fsr="FSR (FSR 4), on Quality"
+  [ -z "$off" ] || fsr="INVALID RUN: FSR 4 was turned off ($off)"
+  render="2560x1440 upscaled to a 3840x2160 output"
+  rays=$([ "$rt" = rt ] && echo On || echo Off)
+  framegen="none
+              you: also check nothing in your driver or desktop adds them
+              (AFMF, lsfg-vk, gamescope upscaling)."
+  at="at a 4K output"
+  kind="RT $([ "$rt" = rt ] && echo on || echo off) benchmark run"
+  summary="FSR 4 Quality, 1440p to 4K, no frame generation, intro movies skipped."
+else
+  if [ -z "${VICTORY_FSR_4K:-}" ]; then fsr="you: the title's own upscaling (no FSR 4 setting); name what the game's menu uses"
+  elif [ -n "$off" ]; then fsr="none: FSR 4 was asked for but turned off ($off)"
+  else fsr="FSR (FSR 4), on ${VICTORY_FSR_4K^}"; fi
+  # The size the screenshot has is the output's, whatever set it.
+  [ -z "${s[width]:-}" ] || [ -z "${s[height]:-}" ] || output=${s[width]}x${s[height]}
+  output=${output:-the default size}
+  render="you: the internal resolution; output $output"
+  rays=$([ "${VICTORY_BVH_BUILDER:-1}" = 0 ] && echo Off || echo On)
+  framegen=none
+  [ "${VICTORY_FIDELITYFX_FRAMEGEN:-0}" != 1 ] || framegen="FSR frame generation"
+  [ -z "${LSFGVK_PROFILE:-}${LSFG_PROCESS:-}" ] || framegen="lsfg-vk"
+  framegen="$framegen
+              you: add anything your driver or desktop does (AFMF, gamescope upscaling)."
+  at="at a $output output"
+  kind="benchmark run with custom settings (not PortWatch's comparison settings), RT ${rays,,},"
+  summary="Preset: ${VICTORY_PRESET:-none}; FSR 4: ${VICTORY_FSR_4K:-not set}; output $output; intro movies skipped."
 fi
+# The run's settings, for a report posted in public: only the ones run.conf.default
+# or a preset names, and never a value with a path in it.
+allowed=$({ printf '%s\n' CONSOLE KEEP_FREE
+  cat "$root/run.conf.default" "$root"/presets/*.conf 2>/dev/null \
+    | sed -nE 's/^#?(VICTORY_[A-Z0-9_]+)=.*/\1/p'; } | grep -vE '^VICTORY_(MENU|BENCH)' | sort -u)
+all=$(env | grep -E '^(VICTORY_[A-Z0-9_]+|CONSOLE|KEEP_FREE)=' | grep -vE '^VICTORY_(MENU|BENCH)' | sort)
+settings=$(awk -F= 'NR==FNR { ok[$1]; next } $1 in ok && !/[\/\\]/' <(echo "$allowed") <(echo "$all"))
+left=$(($(grep -c . <<< "$all") - $(grep -c . <<< "$settings")))
+settings=$(sed 's/^/  /' <<< "$settings")
+[ "$left" = 0 ] || settings="$settings
+  ($left more not listed: paths, or not in run.conf.default or a preset)"
 if [ -f "$dir/screenshot.png" ]; then shot="$dir/screenshot.png (${s[width]:-?}x${s[height]:-?})"
 else shot="none saved: take one in the world at 4K with the panel showing"; fi
 gpu=$(lspci 2>/dev/null | sed -nE 's/.*(VGA compatible controller|3D controller): //p' | paste -sd ';')
@@ -43,18 +82,16 @@ Version:  ${version:-you: git log -1 in the build folder}
 
 == Your settings ==
 Upscaler:     $fsr
-Render:       2560x1440 upscaled to a 3840x2160 output
-Ray tracing:  $([ "$rt" = rt ] && echo On || echo Off)
-Frame generation, RSR, NIS: none
-              you: also check nothing in your driver or desktop adds them
-              (AFMF, lsfg-vk, gamescope upscaling).
+Render:       $render
+Ray tracing:  $rays
+Frame generation, RSR, NIS: $framegen
 
 == How far it got ==
 you: Doesn't start / Exe runs / First frame / Main menu / In the world / Playable (you controlled a character)
 Time played:  $played
 Crashes:      $crashes
 
-== Frame rate (at a 4K output) ==
+== Frame rate ($at) ==
 Average:      $(get average)
 Lowest:       $(get lowest)    (slowest whole second)
 Highest:      $(get highest)    (quickest whole second)
@@ -76,7 +113,10 @@ you: compare each part of the picture with the Series X.
 Screenshot:   $shot
               you: post it in #evidence on PortWatch's Fluxer; the bot reacts to a 4K image. Right-click your
               message -> Copy message link, and paste that into "Screenshot link".
-              The game draws its own 3840x2160 output, so no gamescope was used, whatever the screen's size.
-Notes:        $([ "$rt" = rt ] && echo "RT on" || echo "RT off") benchmark run of VIctory-xmem ${version}: average $(get average) fps, 1% low $(get low_1pct) fps over $(get seconds) s. FSR 4 Quality, 1440p to 4K, no frame generation, intro movies skipped.
+              The picture is the game's own output, so no gamescope was used, whatever the screen's size.
+Notes:        $kind of VIctory-xmem ${version}: average $(get average) fps, 1% low $(get low_1pct) fps over $(get seconds) s. $summary
+
+== All settings of this run ==
+$settings
 TXT
 echo "Benchmark results: $dir/bench_results.txt"

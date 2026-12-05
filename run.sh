@@ -124,21 +124,35 @@ if [ -f "$root/run.conf" ]; then
 fi
 export VICTORY_MENU_FILE=$(win "$root/run.conf") VICTORY_MENU_STATE=$(win "$root/local") VICTORY_MENU_DEFS=$(win "$root/run.conf.default")
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
-# A benchmark run (VICTORY_BENCH=rt|nort): PortWatch's settings over the
-# user's for this run only.
+# A benchmark run: VICTORY_BENCH=rt|nort puts PortWatch's settings over the
+# user's for this run only; custom keeps the user's own.
 bench=
-if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
+if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort|custom)$ ]]; then
   bench=$VICTORY_BENCH
-  unset VICTORY_FIDELITYFX_FRAMEGEN VICTORY_FSR_HOST VICTORY_UI_PLANE VICTORY_RENDER_SCALE VICTORY_PILLARBOX \
-    VICTORY_LOD_SCALE VICTORY_SMALL_CULL VICTORY_VEHICLE_LOD_BIAS VICTORY_QUAD_GUARD VICTORY_BVH_HARDWARE \
-    VICTORY_PLACED_COPIED VICTORY_KEEP_GPU_WRITTEN VICTORY_WARM LSFGVK_PROFILE LSFG_PROCESS
-  export CONSOLE=series-x VICTORY_FSR_4K=quality VICTORY_OUTPUT=3840x2160 VICTORY_SKIP_BINK=1 VICTORY_PANEL=full
-  export VICTORY_BVH_BUILDER=$([ "$bench" = rt ] && echo 1 || echo 0)
+  if [ "$bench" != custom ]; then
+    unset VICTORY_FIDELITYFX_FRAMEGEN VICTORY_FSR_HOST VICTORY_UI_PLANE VICTORY_RENDER_SCALE VICTORY_PILLARBOX \
+      VICTORY_LOD_SCALE VICTORY_SMALL_CULL VICTORY_VEHICLE_LOD_BIAS VICTORY_QUAD_GUARD VICTORY_BVH_HARDWARE \
+      VICTORY_PLACED_COPIED VICTORY_KEEP_GPU_WRITTEN VICTORY_WARM LSFGVK_PROFILE LSFG_PROCESS
+    # And whatever a preset sets (the user's preset was applied above).
+    preset_names=$(cat "$root"/presets/*.conf 2>/dev/null | grep -o '^VICTORY_[A-Z0-9_]*' | sort -u || true)
+    if [ -z "$preset_names" ]; then
+      echo "No preset settings found in $root/presets: a PortWatch run would keep yours." >&2
+      exit 1
+    fi
+    unset VICTORY_PRESET $preset_names
+    export CONSOLE=series-x VICTORY_FSR_4K=quality VICTORY_OUTPUT=3840x2160
+    export VICTORY_BVH_BUILDER=$([ "$bench" = rt ] && echo 1 || echo 0)
+    about="PortWatch's settings, ray tracing $([ "$bench" = rt ] && echo on || echo off)"
+  else
+    about="your settings"
+  fi
+  # Both: no movies in the way of the automatic Enter, and the panel in the screenshot.
+  export VICTORY_SKIP_BINK=1 VICTORY_PANEL=full
   export VICTORY_BENCH_MINUTES=${VICTORY_BENCH_MINUTES:-5}
   benchdir=$root/local/benchmark/$(date +%Y%m%d-%H%M%S)-$bench
   mkdir -p "$benchdir"
   export VICTORY_BENCH_DIR=$(win "$benchdir")
-  echo "Benchmark (ray tracing $([ "$bench" = rt ] && echo on || echo off)): the game closes itself after $VICTORY_BENCH_MINUTES min of frames. Results: $benchdir"
+  echo "Benchmark ($about): the game closes itself after $VICTORY_BENCH_MINUTES min of frames. Results: $benchdir"
 fi
 if [ "${MUTE:-0}" = 1 ]; then source "$root/tools/mute.sh"; mute; fi
 # lsfg-vk (Lossless Scaling frame generation, a Vulkan layer) only when asked for, by naming the profile
@@ -308,7 +322,7 @@ fi
 if [ -n "$again" ]; then
   restart_args=()
   for kv in "$@"; do case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*) ;; *) restart_args+=("$kv");; esac; done
-  [[ $next =~ ^(rt|nort):([0-9]+)$ ]] && restart_args+=("VICTORY_BENCH=${BASH_REMATCH[1]}" "VICTORY_BENCH_MINUTES=${BASH_REMATCH[2]}")
+  [[ $next =~ ^(rt|nort|custom):([0-9]+)$ ]] && restart_args+=("VICTORY_BENCH=${BASH_REMATCH[1]}" "VICTORY_BENCH_MINUTES=${BASH_REMATCH[2]}")
   echo "Restarting the game..."
   # Let the old session give its memory back first: the RAM cap of the next
   # one is taken from what is available now. Wait for its unit to end, then

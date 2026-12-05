@@ -1,7 +1,7 @@
 //! The benchmark run the menu starts: `run.sh` restarts the game with
-//! `VICTORY_BENCH=rt` or `nort` over the user's settings, and the game
-//! closes itself after `VICTORY_BENCH_MINUTES`. Here: what was asked, and
-//! the frame rate figures.
+//! `VICTORY_BENCH=rt` or `nort` (PortWatch's settings over the user's) or
+//! `custom` (the user's own), and the game closes itself after
+//! `VICTORY_BENCH_MINUTES`. Here: what was asked, and the frame rate figures.
 
 /// Minutes at the start left out of the figures (loading and menus), in
 /// runs of at least twice this.
@@ -9,7 +9,7 @@ pub const SKIPPED_SECONDS: f64 = 60.0;
 
 /// Whether this process is a benchmark run.
 pub fn running() -> bool {
-    std::env::var("VICTORY_BENCH").is_ok_and(|v| v == "rt" || v == "nort")
+    std::env::var("VICTORY_BENCH").is_ok_and(|v| matches!(v.as_str(), "rt" | "nort" | "custom"))
 }
 
 /// How long the run lasts: `VICTORY_BENCH_MINUTES`, 5 without it.
@@ -22,7 +22,8 @@ pub fn minutes() -> u64 {
 }
 
 /// The seconds from the title's first look at the input in which a benchmark
-/// run presses Enter, to get past the start screens.
+/// run presses Enter, to get past the start screens: no longer once the world
+/// is drawn ([`drew`]).
 const ENTER_SECONDS: std::ops::Range<f64> = 5.0..65.0;
 
 /// Whether Enter is down at `seconds`: briefly, once a second.
@@ -31,6 +32,42 @@ fn enter_down(seconds: f64) -> bool {
 }
 
 static FIRST_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The world draws thousands of times a frame, the start and loading screens
+/// a few dozen at most.
+const WORLD_DRAWS: f64 = 1000.0;
+
+/// So many seconds in a row like that, and the world is up.
+const WORLD_SECONDS: u32 = 3;
+
+#[derive(Default)]
+struct World {
+    seconds: u32,
+}
+
+impl World {
+    /// Takes a second's draws per frame; whether the world is up.
+    fn drew(&mut self, draws: f64) -> bool {
+        self.seconds = if draws >= WORLD_DRAWS {
+            self.seconds.saturating_add(1)
+        } else {
+            0
+        };
+        self.seconds >= WORLD_SECONDS
+    }
+}
+
+static WORLD: std::sync::Mutex<World> = std::sync::Mutex::new(World { seconds: 0 });
+static IN_WORLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The draws per frame of the second just presented. Once the world is up,
+/// Enter is not pressed again.
+pub fn drew(draws: f64) {
+    let mut world = WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    if world.drew(draws) {
+        IN_WORLD.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// This is a first run that gets into the world by itself.
 pub fn set_first_run() {
@@ -41,6 +78,7 @@ pub fn set_first_run() {
 pub fn presses_enter() -> bool {
     static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     (running() || FIRST_RUN.load(std::sync::atomic::Ordering::Relaxed))
+        && !IN_WORLD.load(std::sync::atomic::Ordering::Relaxed)
         && enter_down(
             SINCE
                 .get_or_init(std::time::Instant::now)
@@ -143,6 +181,17 @@ mod tests {
         assert!(!enter_down(1.05));
         assert!(enter_down(5.05) && !enter_down(5.5) && enter_down(64.1));
         assert!(!enter_down(65.05));
+    }
+
+    #[test]
+    fn the_world_is_up_after_seconds_of_many_draws_in_a_row() {
+        let mut w = World::default();
+        assert!(
+            ![14.0, 22.7, 7073.0, 6374.0, 13.0, 4416.0, 4746.0]
+                .into_iter()
+                .any(|d| w.drew(d))
+        );
+        assert!(w.drew(4552.0));
     }
 
     #[test]

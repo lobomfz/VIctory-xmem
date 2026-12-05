@@ -80,7 +80,7 @@ pub enum Line<'a> {
 /// The rows below the settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
-    /// Whether the benchmark runs with ray tracing: Left/Right.
+    /// What the benchmark runs with ([`BENCH_MODES`]): Left/Right.
     BenchMode,
     /// How long the benchmark runs (Left/Right); Enter saves and restarts as
     /// one.
@@ -99,6 +99,14 @@ const ACTIONS: [Action; 4] = [
     Action::Quit,
 ];
 
+/// What a benchmark can run with, as `VICTORY_BENCH` says it and as the menu
+/// does: the user's own settings, or PortWatch's comparison ones.
+const BENCH_MODES: [(&str, &str); 3] = [
+    ("custom", "custom settings"),
+    ("rt", "PortWatch RT ON"),
+    ("nort", "PortWatch RT OFF"),
+];
+
 /// The lengths a benchmark can be given, in minutes.
 const BENCH_MINUTES: [u32; 5] = [5, 10, 20, 30, 60];
 
@@ -115,7 +123,7 @@ impl Action {
     pub fn help(self) -> &'static str {
         match self {
             Action::BenchMode => {
-                "Left/Right: benchmark with ray tracing or without it. Results are saved in local/benchmark/."
+                "Left/Right: your settings, or PortWatch's comparison settings with ray tracing on or off. All write a report."
             }
             Action::BenchStart => {
                 "Left/Right: length. Enter: runs it, then restarts. Results are saved in local/benchmark/<date>/."
@@ -220,9 +228,9 @@ pub struct Menu {
     /// Settings the game turned off at this start, and why.
     pub attention: Vec<(String, String)>,
     pub selected: usize,
-    /// The benchmark asked for: without ray tracing, and which of the
+    /// The benchmark asked for: which of [`BENCH_MODES`], and which of the
     /// lengths.
-    bench_without_rt: bool,
+    bench_mode: usize,
     bench_length: usize,
 }
 
@@ -239,7 +247,7 @@ impl Menu {
             presets: Vec::new(),
             attention: Vec::new(),
             selected: 0,
-            bench_without_rt: false,
+            bench_mode: 0,
             bench_length: 0,
         }
     }
@@ -374,8 +382,7 @@ impl Menu {
     /// What is chosen on an action row that takes a value.
     pub fn action_value(&self, action: Action) -> Option<String> {
         match action {
-            Action::BenchMode if self.bench_without_rt => Some("ray tracing off".into()),
-            Action::BenchMode => Some("ray tracing on".into()),
+            Action::BenchMode => Some(BENCH_MODES[self.bench_mode].1.into()),
             Action::BenchStart => Some(match BENCH_MINUTES[self.bench_length] {
                 60 => "1 h".into(),
                 m => format!("{m} min"),
@@ -390,8 +397,8 @@ impl Menu {
         match self.action()? {
             Action::BenchMode => None,
             Action::BenchStart => {
-                let rt = if self.bench_without_rt { "nort" } else { "rt" };
-                Some(Some(format!("{rt}:{}", BENCH_MINUTES[self.bench_length])))
+                let mode = BENCH_MODES[self.bench_mode].0;
+                Some(Some(format!("{mode}:{}", BENCH_MINUTES[self.bench_length])))
             }
             Action::Restart => Some(Some(String::new())),
             Action::Quit => Some(None),
@@ -416,7 +423,10 @@ impl Menu {
             .map(|s| (s.name.clone(), s.choices.clone()))
         else {
             match self.action() {
-                Some(Action::BenchMode) => self.bench_without_rt = !self.bench_without_rt,
+                Some(Action::BenchMode) => {
+                    let n = BENCH_MODES.len() as i32;
+                    self.bench_mode = (self.bench_mode as i32 + step).rem_euclid(n) as usize;
+                }
                 Some(Action::BenchStart) => {
                     let n = BENCH_MINUTES.len() as i32;
                     self.bench_length = (self.bench_length as i32 + step).rem_euclid(n) as usize;
@@ -848,6 +858,17 @@ mod tests {
         assert_eq!(m.enter(), None);
         m.selected = m.settings.len();
         assert_eq!(m.enter(), None);
+        assert_eq!(
+            m.action_value(Action::BenchMode).as_deref(),
+            Some("custom settings")
+        );
+        m.down();
+        assert_eq!(m.enter(), Some(Some("custom:5".into())));
+        m.up();
+        m.change(1);
+        m.down();
+        assert_eq!(m.enter(), Some(Some("rt:5".into())));
+        m.up();
         m.change(1);
         m.down();
         m.change(-1);
