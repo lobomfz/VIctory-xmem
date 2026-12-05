@@ -480,6 +480,31 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
         .collect()
 }
 
+// Fence-held prepared table cache; only read-only fully covered groups qualify.
+struct PreparedRecordReuse {
+    count: u32,
+    slots: Vec<(u32, u32)>,
+}
+
+impl PreparedRecordReuse {
+    fn matches(&self, count: u32, capture: &[u32]) -> bool {
+        self.count == count && self.slots.len() == capture.len()
+            && self.slots.iter().zip(capture).all(|(&(k, slot), &want)| k == want && slot != 0)
+    }
+}
+
+/// Compare all copied words, not only the requested descriptor's key.
+/// The caller has already checked that the whole source range is readable.
+unsafe fn same_prepared_table(source: u64, pinned: u64, count: u32) -> bool {
+    (0..count).all(|k| {
+        let at = u64::from(k) * 32;
+        unsafe {
+            ((source + at) as *const [u32; 8]).read_volatile()
+                == ((pinned + at) as *const [u32; 8]).read_volatile()
+        }
+    })
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -551,7 +576,7 @@ pub(crate) struct State {
     tables_gone: bool,
     scanned: std::collections::HashMap<
         (u64, usize, bool, usize),
-        (u64, u32, bool, Option<(u32, u32)>),
+        (u64, u32, bool, Option<Box<PreparedRecordReuse>>),
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
     ready: std::collections::HashMap<
@@ -2783,21 +2808,25 @@ impl State {
     ) -> Option<(u32, Vec<(u32, u32)>)> {
         let tested = TESTED_DEPTH.get();
         let key = (table, std::ptr::from_ref(group) as usize, STORES.get(), tested.0);
-        let reusable = capture.first().copied().filter(|_| capture.len() == 1
-            && group.uavs.is_empty() && group.indexed.is_empty());
-        if let Some(k) = reusable
-            && let Some(&(epoch, offset, depth, Some((saved_k, slot)))) = self.scanned.get(&key)
-            && epoch == list.epoch() && saved_k == k && slot != 0
+        // Bound comparison cost and admit only fully covered read-only groups.
+        // Partial groups may contain buffers or unprepared descriptors.
+        let reusable = !capture.is_empty() && capture.len() <= 4 && n <= 64
+            && group.uavs.is_empty() && group.indexed.is_empty()
+            && group.by_descriptor.iter().all(|(k, _)| capture.contains(k));
+        if reusable
+            && let Some((epoch, offset, depth, Some(saved))) = self.scanned.get(&key)
+            && *epoch == list.epoch() && saved.matches(n, capture)
         {
-            // The saved offset belongs to the fence-held snapshot, not the aside ring.
-            let pinned = u64::from(victory_shader::emit::RECORDS_SPACE) + u64::from(offset);
-            let unchanged = unsafe {
-                ((table + u64::from(k) * 32) as *const [u32; 8]).read_volatile()
-                    == ((pinned + u64::from(k) * 32) as *const [u32; 8]).read_volatile()
-            };
-            if unchanged {
-                if depth { TESTED_DEPTH.set((tested.0, true)); }
-                return Some((offset, vec![(k, slot)]));
+            let pinned = u64::from(victory_shader::emit::RECORDS_SPACE) + u64::from(*offset);
+            let unchanged = unsafe { same_prepared_table(table, pinned, n) };
+            if unchanged && saved.slots.iter().all(|&(k, slot)| {
+                let words = unsafe { ((pinned + u64::from(k) * 32) as *const [u32; 8]).read_volatile() };
+                crate::records::snapshot_record_key(&words, victory_shader::emit::records_carry_places() != 0)
+                    .is_some_and(|record| c.host.quick_key(slot) == record
+                        && self.ready.get(&record).is_some_and(|v| v.0 == *epoch && v.1 == tested.0))
+            }) {
+                if *depth { TESTED_DEPTH.set((tested.0, true)); }
+                return Some((*offset, saved.slots.clone()));
             }
         }
         // A newly prepared table must not resolve against a cached scan of a different copy.
@@ -2809,13 +2838,11 @@ impl State {
         let slots: Vec<_> = if offset == copy {
             snapshot.into_iter().map(|(k, words)| (k, self.resolve_snapshot(list, c, table, Some(k), Some(words)))).collect()
         } else { Vec::new() };
-        if let Some(k) = reusable
-            && let Some(&(_, slot)) = slots.first()
-            && slot != 0
+        if reusable && slots.len() == capture.len() && slots.iter().all(|&(_, slot)| slot != 0)
             && let Some((epoch, scanned_offset, _, saved)) = self.scanned.get_mut(&key)
             && *epoch == list.epoch() && *scanned_offset == copy
         {
-            *saved = Some((k, slot));
+            *saved = Some(Box::new(PreparedRecordReuse { count: n, slots: slots.clone() }));
         }
         Some((offset, slots))
     }
@@ -2870,10 +2897,10 @@ impl State {
         }
         let start_epoch = list.epoch();
         let hit = (picked.is_empty() && (group.uavs.is_empty() || is_direct))
-            .then(|| self.scanned.get(&key).copied())
+            .then(|| self.scanned.get(&key).map(|(epoch, offset, depth, _)| (*epoch, *offset, *depth)))
             .flatten()
-            .filter(|&(epoch, _, _, _)| epoch == start_epoch);
-        if let Some((_, offset, depth, _)) = hit
+            .filter(|&(epoch, _, _)| epoch == start_epoch);
+        if let Some((_, offset, depth)) = hit
             && group.uavs.is_empty()
         {
             if depth {
@@ -2886,7 +2913,7 @@ impl State {
             self.counts[0] += 1;
         }
         let mut uncovered: Few<u32, 8> = Few::default();
-        let mut read_depth = hit.is_some_and(|(_, _, depth, _)| depth);
+        let mut read_depth = hit.is_some_and(|(_, _, depth)| depth);
         let uavs = uav_only.then_some(group.uavs.iter().map(|&k| (k, Some(ResourceType::Uav))));
         let full = (!uav_only).then(|| {
             group
@@ -2999,7 +3026,7 @@ impl State {
             self.ready.insert(record, (list.epoch(), tested.0, depth));
         }
         TESTED_DEPTH.set((tested.0, tested.1 || read_depth));
-        if let Some((_, offset, _, _)) = hit {
+        if let Some((_, offset, _)) = hit {
             return offset;
         }
         let offset = if uncovered.is_empty() {
@@ -6620,6 +6647,27 @@ fn plan_bindless_slot(
 #[cfg(test)]
 mod tests {
     use super::{BindlessSlotAction, plan_bindless_slot, staging_budget_per_frame};
+
+    #[test]
+    fn prepared_record_reuse_requires_full_table_and_exact_capture() {
+        use super::{PreparedRecordReuse, same_prepared_table};
+        let saved = PreparedRecordReuse { count: 3, slots: vec![(0, 7), (2, 9)] };
+        assert!(saved.matches(3, &[0, 2]));
+        assert!(!saved.matches(3, &[2, 0]));
+        assert!(!saved.matches(2, &[0, 2]));
+        assert!(!saved.matches(3, &[0]));
+        let pinned = [[1u32; 8], [2u32; 8], [3u32; 8]];
+        let mut current = pinned;
+        let compare = |a: &[[u32; 8]; 3]| unsafe {
+            same_prepared_table(a.as_ptr() as u64, pinned.as_ptr() as u64, 3)
+        };
+        assert!(compare(&current));
+        current[1][7] ^= 1; // uncaptured word must invalidate the entire copy
+        assert!(!compare(&current));
+        current[1][7] ^= 1;
+        current[2][2] ^= 1; // late generation update
+        assert!(!compare(&current));
+    }
 
     #[test]
     fn bindless_alias_routes_through_readable_and_skips_cpu_upload() {
