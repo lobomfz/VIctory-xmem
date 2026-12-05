@@ -28,6 +28,15 @@ const PLACE: usize = 16;
 const KICKS: usize = 64;
 const MOST: u64 = 64 << 10;
 
+// A failed acquisition must never increment BUSY: reclamation may publish
+// zero before a failed fetch_add's compensating decrement.
+fn acquire_record_ref(refs: &AtomicU32) -> bool {
+    refs.fetch_update(AcqRel, Acquire, |n| {
+        (n < BUSY - 1).then_some(n + 1)
+    }).is_ok()
+}
+
+
 type Shard = Mutex<HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>>;
 
 pub(crate) struct Canon {
@@ -209,6 +218,41 @@ impl Canon {
         }
         Some(lease)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_lease_excludes_reclaim_and_rest() {
+    // Exercise the same atomic transitions used by Canon::hold and reclaim.
+    let refs = AtomicU32::new(0);
+    assert!(acquire_record_ref(&refs));
+    assert!(refs.compare_exchange(0, BUSY, AcqRel, Acquire).is_err());
+    assert_eq!(refs.fetch_sub(1, AcqRel), 1);
+    assert!(refs.compare_exchange(0, BUSY, AcqRel, Acquire).is_ok());
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            let refs = &refs;
+            s.spawn(move || {
+                for _ in 0..4096 {
+                    assert!(!acquire_record_ref(refs));
+                }
+            });
+        }
+    });
+    assert_eq!(refs.load(Acquire), BUSY);
+    refs.store(0, Release);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            let refs = &refs;
+            s.spawn(move || {
+                for _ in 0..4096 {
+                    assert!(acquire_record_ref(refs));
+                    assert!(refs.fetch_sub(1, AcqRel) < BUSY);
+                }
+            });
+        }
+    });
+    assert_eq!(refs.load(Acquire), 0);
 }
 
 #[cfg(test)]
@@ -631,7 +675,10 @@ impl Canon {
         let Some(refs) = self.refs.get(slot as usize) else {
             return false;
         };
-        if refs.fetch_add(1, AcqRel) < BUSY && self.keys[slot as usize].load(Acquire) == key {
+        if !acquire_record_ref(refs) {
+            return false;
+        }
+        if self.keys[slot as usize].load(Acquire) == key {
             return true;
         }
         refs.fetch_sub(1, AcqRel);
@@ -666,9 +713,20 @@ impl Canon {
                     continue;
                 }
                 if let Some(view) = crate::descriptor::view_of(key as u32, (key >> 32) as u32) {
-                    self.host.rest(slot);
-                    STATS[RESTED].fetch_add(1, Relaxed);
-                    if self.refs[slot as usize].load(Acquire) != 0 || aged(slot) < rest {
+                    // Resting also rewrites the descriptor to null. Exclude
+                    // lease acquisition while the descriptor is being changed.
+                    let refs = &self.refs[slot as usize];
+                    if refs.compare_exchange(0, BUSY, AcqRel, Acquire).is_err() {
+                        continue;
+                    }
+                    if aged(slot) >= rest {
+                        self.host.rest(slot);
+                        STATS[RESTED].fetch_add(1, Relaxed);
+                    }
+                    // Release the exclusive state before the normal remirror:
+                    // a new lease will see quick_key=0 and fail until ready.
+                    refs.store(0, Release);
+                    if refs.load(Acquire) != 0 || aged(slot) < rest {
                         self.host.mirror(
                             slot,
                             self.handle(slot),

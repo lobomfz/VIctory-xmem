@@ -2116,14 +2116,14 @@ impl State {
             let t = stage.translated();
             STORES.set(t.stores);
             WRITE_PAGES.set(stage.page_param.is_some());
-            let request: Vec<(u8, u32)> = if compute && victory_shader::emit::records_resolved() {
-                t.host.user_data.iter()
-                    .filter(|u| u.root == RootType::Other(victory_shader::emit::USER_RESOLVED_RECORD))
-                    .map(|u| (u.slot, u.dword))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let mut request: Few<(u8, u32), 4> = Few::default();
+            if compute && victory_shader::emit::records_resolved() {
+                for u in &t.host.user_data {
+                    if u.root == RootType::Other(victory_shader::emit::USER_RESOLVED_RECORD) {
+                        request.push((u.slot, u.dword));
+                    }
+                }
+            }
             #[cfg(feature = "diagnostics")]
             let resolved_started = (!request.is_empty()).then(crate::clock::Instant::now);
             let (made, resolved) = self.record_tables(list, canon, &t.tables, compute, &request);
@@ -2741,11 +2741,18 @@ impl State {
         let mut made = Few::default();
         let mut resolved = Vec::new();
         for group in &plan.groups {
-            let capture: Vec<u32> = request.iter().copied().filter(|&(slot, dword)| {
-                slot == group.slot && dword % 8 == 0 && group.indexed.is_empty()
+            let mut capture: Few<u32, 4> = Few::default();
+            for &(slot, dword) in request {
+                if slot == group.slot && dword % 8 == 0 && group.indexed.is_empty()
                     && group.entry(dword / 8).is_some_and(|u| u.kind == ResourceType::Srv
                         && u.table_offset_dwords == dword && u.dwords == 8)
-            }).map(|(_, dword)| dword / 8).collect();
+                    && group.entries.iter().filter(|u| u.table_offset_dwords / 8 == dword / 8)
+                        .all(|u| u.kind == ResourceType::Srv && u.dwords == 8 && u.table_offset_dwords == dword)
+                    && !capture.contains(&(dword / 8))
+                {
+                    capture.push(dword / 8);
+                }
+            }
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot))
             else {
                 continue;
@@ -2812,7 +2819,8 @@ impl State {
         // Partial groups may contain buffers or unprepared descriptors.
         let reusable = !capture.is_empty() && capture.len() <= 4 && n <= 64
             && group.uavs.is_empty() && group.indexed.is_empty()
-            && group.by_descriptor.iter().all(|(k, _)| capture.contains(k));
+            && group.entries.iter().all(|u| u.kind == ResourceType::Srv && u.dwords == 8
+                && u.table_offset_dwords % 8 == 0 && capture.contains(&(u.table_offset_dwords / 8)));
         if reusable
             && let Some((epoch, offset, depth, Some(saved))) = self.scanned.get(&key)
             && *epoch == list.epoch() && saved.matches(n, capture)
