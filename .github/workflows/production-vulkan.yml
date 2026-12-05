@@ -1,5 +1,7 @@
 name: Production Vulkan validation
 on:
+  push:
+    branches: [tools/benchmark-vulkan-upstream]
   pull_request:
     paths:
       - 'tools/benchmark-suite/**'
