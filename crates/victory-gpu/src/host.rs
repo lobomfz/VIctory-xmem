@@ -1491,6 +1491,30 @@ fn take_prelude(host: &Host) -> Option<Pooled> {
     })
 }
 
+/// The list of a submission's hardware RT compactions
+/// ([`crate::hwrt::interlude`]), a pooled prelude list (in `pooled`), if
+/// any was recorded. Under the submission lock, before its lists' steps.
+fn hwrt_interlude(pooled: &mut Vec<Pooled>) -> Option<ID3D12CommandList> {
+    if !crate::hwrt::interlude_due() {
+        return None;
+    }
+    let Some(taken) = host().and_then(take_prelude) else {
+        fail(format_args!("no host list for the hardware RT compactions"));
+    };
+    // SAFETY: a pooled list not executing (its fence has passed).
+    if let Err(e) = unsafe { taken.list.Reset(&taken.allocator.0, None) } {
+        fail(format_args!("the hardware RT compactions' list did not reset ({e})"));
+    }
+    let recorded = crate::hwrt::interlude(&taken.list);
+    // SAFETY: the list was reset above.
+    if let Err(e) = unsafe { taken.list.Close() } {
+        fail(format_args!("the hardware RT compactions' list did not record ({e})"));
+    }
+    let out = (recorded > 0).then(|| taken.list.cast().ok()).flatten();
+    pooled.push(taken);
+    out
+}
+
 fn preludes_sent(sent: Vec<Pooled>, fence: u64, completed: u64) {
     if sent.is_empty() {
         return;
@@ -2387,6 +2411,10 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// What of ours the list's commands use and that may be used again only
+    /// once the list has run its last time: let go when it is reset
+    /// ([`HostList::hold`]; the scratch memory of `crate::hwrt`'s builds).
+    held: Vec<Box<dyn Send>>,
 }
 
 impl Deferred {
@@ -4554,6 +4582,14 @@ impl Host {
         batch.refresh_front(runs);
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
+        // Hardware RT compactions decided at this card point: after every
+        // list submitted before, before the first list's steps
+        // (`crate::hwrt::interlude`). Before them, the structures the title
+        // wrote another over go (`VICTORY_HW_RT_REUSE`).
+        crate::hwrt::reuse_step();
+        if let Some(interlude) = hwrt_interlude(&mut pooled) {
+            lists.push(Some(interlude));
+        }
         for list in runs {
             let uploads = list.run_deferred(&mut batch, &air);
             firsts.push(lists.len());
@@ -6313,6 +6349,13 @@ impl HostList {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
     }
 
+    /// Keeps `object` until the list is reset, after its last execution:
+    /// what it gives back when dropped is used again only then (the scratch
+    /// memory of `crate::hwrt`'s structure builds).
+    pub(crate) fn hold(&self, object: Box<dyn Send>) {
+        self.deferred().held.push(object);
+    }
+
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
@@ -7403,6 +7446,16 @@ fn zero(to: *mut u8, n: usize) {
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     let ok = read(src, dst.as_mut_ptr(), dst.len());
     ok
+}
+
+/// Reads title memory directly into an existing mapped allocation.
+///
+/// # Safety
+/// Destination must be writable for len bytes and not alias source; it
+/// must remain mapped and unavailable to GPU readers until this returns.
+#[track_caller]
+pub(crate) unsafe fn read_into_mapped(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    read(src, dst, len)
 }
 
 /// Reads what is there of the `dst.len()` bytes of title memory at `src`,
