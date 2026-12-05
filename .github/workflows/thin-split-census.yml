@@ -1,0 +1,30 @@
+name: Thin split census and correctness
+on:
+  push:
+    branches: [perf/phase8-thin-split-20261205]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --lib split_checkpoint -- --nocapture
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - name: Native render oracle with census enabled
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_THIN_SPLIT: '1'
+          VICTORY_THIN_SPLIT_CENSUS: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib phase8_thin_translation_baseline -- --ignored --test-threads=1 --nocapture 2>&1 | tee thin.txt
+          grep -q 'PHASE8_THIN_BASELINE draws=4096 .*oracle=exact' thin.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: thin-census
+          path: thin.txt
+          if-no-files-found: warn
