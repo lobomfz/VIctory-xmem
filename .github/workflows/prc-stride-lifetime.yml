@@ -12,9 +12,10 @@ jobs:
       - run: cargo test --locked --release -p victory-gpu --lib rebound_stride_tables_gpu_readback_exact -- --ignored --nocapture --test-threads=1
       - run: cargo test --locked --release -p victory-gpu --lib stride_guard_recording_cost -- --ignored --nocapture --test-threads=1
       - name: Restore original guard ordering and require regression failure
-        shell: pwsh
+        shell: bash
         run: |
-          @'
+          set -euo pipefail
+          python - <<'PY'
           from pathlib import Path
           p = Path("crates/victory-gpu/src/draw.rs")
           s = p.read_text(encoding="utf-8")
@@ -24,8 +25,16 @@ jobs:
           # move only the retention block behind the original once guard
           block = s[start:end]
           p.write_text(s[:start] + s[end:guard_end] + block + s[guard_end:], encoding="utf-8")
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          cargo test --locked --release -p victory-gpu --lib rebound_stride_tables_gpu_readback_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath regression.log
-          if ($LASTEXITCODE -eq 0) { throw "Original ordering unexpectedly passed" }
-          if (-not (Select-String -Quiet -Path regression.log -Pattern 'stride retention at rebind 1')) { throw "Expected missing second retain, not a compile or device failure" }
+          PY
+          set +e
+          cargo test --locked --release -p victory-gpu --lib rebound_stride_tables_gpu_readback_exact -- --ignored --nocapture --test-threads=1 > regression.log 2>&1
+          rc=$?
+          set -e
+          cat regression.log
+          test "$rc" -ne 0
+          grep -q 'stride retention at rebind 1' regression.log
+          grep -q 'left: 1' regression.log
+          grep -q 'right: 2' regression.log
+          grep -q 'test result: FAILED. 0 passed; 1 failed' regression.log
+          git restore -- crates/victory-gpu/src/draw.rs
+          echo "STRIDE_ORIGINAL_ORDER_REGRESSION confirmed"
