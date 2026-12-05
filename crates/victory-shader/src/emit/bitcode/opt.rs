@@ -48,8 +48,8 @@ thread_local! {
 fn exact_folds(rule: u8) -> bool {
     #[cfg(test)]
     if let Some(mask) = EXACT_FOLDS_TEST.get() { return mask & rule != 0; }
-    let _ = rule;
-    true
+    // only the inverted-select rule was directionally positive across all standard cases.
+    rule == 4
 }
 fn exact_fold_hit() {
     #[cfg(test)]
@@ -1550,6 +1550,9 @@ mod tests {
 
     #[test]
     fn exact_integer_folds_preserve_values_and_remove_work() {
+        assert!(!exact_folds(1));
+        assert!(!exact_folds(2));
+        assert!(exact_folds(4));
         let Kit { mut m, b, reads, writes, .. } = kit();
         let one = m.i32(1);
         let zero = m.i32(0);
@@ -1570,7 +1573,10 @@ mod tests {
         m.call(b, writes, vec![sub, xor]);
         m.call(b, writes, vec![select, x]);
         m.terminate(b, Term::Ret);
+        // retain the historical semantic oracle for the parked rules.
+        EXACT_FOLDS_TEST.set(Some(7));
         m.optimise(FOLD | DEAD);
+        EXACT_FOLDS_TEST.set(None);
         let out = stores(&m, b);
         assert_eq!(out[0], [shifted, required]);
         assert_eq!(out[1], [zero, zero]);
