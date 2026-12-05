@@ -18,6 +18,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p victory-shader --lib empty_edge_blocks_are_left_out
+      - if: runner.os == 'Windows' && matrix.enabled == '1'
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-shader --lib empty_edge_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee exact.log
+          test "$(grep -c EMPTY_EDGE_EXACT exact.log)" -eq 56
       - run: cargo test --locked -p victory-shader --lib
-      - if: runner.os == 'Windows'
+      - if: always() && runner.os == 'Windows'
         run: cargo check --locked -p victory-gpu

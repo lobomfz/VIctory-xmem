@@ -1143,7 +1143,7 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
-        if std::env::var("VICTORY_JOIN_EDGES").as_deref() == Ok("1") {
+        if super::join_edges() {
             self.m.skip_empty_edges();
         }
         self.m.single_latches();

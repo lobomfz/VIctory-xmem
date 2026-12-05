@@ -699,7 +699,12 @@ impl Module {
                 preds[s].push(b);
             }
         }
-        for t in 1..n {
+        // Revisit only candidates affected by a contraction. A former
+        // critical edge can become removable when its other target contracts.
+        let mut work: std::collections::VecDeque<_> = (1..n).collect();
+        let mut queued = vec![true; n];
+        while let Some(t) = work.pop_front() {
+            queued[t] = false;
             if !reached[t] || !self.blocks[t].phis.is_empty() || !self.blocks[t].body.is_empty() {
                 continue;
             }
@@ -731,6 +736,12 @@ impl Module {
                 preds[target][k] = p;
             }
             self.blocks[t].term = Some(Term::Ret);
+            for b in std::iter::once(p).chain(self.successors(p).iter().copied()) {
+                if b != 0 && !queued[b] {
+                    queued[b] = true;
+                    work.push_back(b);
+                }
+            }
         }
     }
 
@@ -1613,6 +1624,40 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_edge_revisits_critical_edges_and_ignores_dead_predecessors() {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let first = m.new_block();
+        let second = m.new_block();
+        let join = m.new_block();
+        let dead = m.new_block();
+        let c = m.bool(true);
+        m.terminate(entry, Term::CondBr(c, first, second));
+        m.terminate(first, Term::Br(second));
+        m.terminate(second, Term::Br(join));
+        m.terminate(dead, Term::Br(first));
+        m.terminate(join, Term::Ret);
+        // first initially cannot contract because entry already reaches second.
+        m.skip_empty_edges();
+        assert!(matches!(m.blocks[entry].term, Some(Term::CondBr(_, a, b)) if a == first && b == second));
+        // second has two reachable predecessors and must also stay.
+        assert!(matches!(m.blocks[second].term, Some(Term::Br(t)) if t == join));
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let end = m.new_block();
+        let tail = m.new_block();
+        let head = m.new_block();
+        let dead = m.new_block();
+        m.terminate(entry, Term::Br(head));
+        m.terminate(head, Term::Br(tail));
+        m.terminate(tail, Term::Br(end));
+        m.terminate(dead, Term::Br(tail));
+        m.terminate(end, Term::Ret);
+        m.skip_empty_edges();
+        assert!(matches!(m.blocks[entry].term, Some(Term::Br(t)) if t == end));
+    }
 
     #[test]
     fn empty_edge_blocks_are_left_out() {
