@@ -2328,6 +2328,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Immutable detile snapshots retain their allocation lease until reset.
+    detile_snapshots: Vec<std::sync::Arc<crate::gpudetile::Prepared>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6323,6 +6325,13 @@ impl HostList {
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
+        }
+    }
+
+    pub(crate) fn keep_detile_snapshot(&self, snapshot: &std::sync::Arc<crate::gpudetile::Prepared>) {
+        let mut deferred = self.deferred();
+        if !deferred.detile_snapshots.iter().any(|held| std::sync::Arc::ptr_eq(held, snapshot)) {
+            deferred.detile_snapshots.push(snapshot.clone());
         }
     }
 

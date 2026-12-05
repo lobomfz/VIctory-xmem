@@ -1,6 +1,7 @@
 //! Experimental kernel and byte-exact native tests adapted from ReTerryDavis/ReVIctory#89 (GPL-3.0).
 //! The first production path is restricted to fully copied single-level 2D textures.
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use victory_formats::texture::{Dimension, Layout};
 #[cfg(test)]
 use victory_formats::texture::Swizzle;
@@ -387,11 +388,42 @@ unsafe fn emit_buffer_barrier(
 
 /// The immutable tiled snapshot and a distinct linear UAV for this refresh.
 /// Both are kept by the submitting HostList until its last execution.
+// Count the aligned committed-buffer requests until all recording and
+// staging owners are gone. This is a conservative budget, not measured VRAM.
+const STAGING_BUDGET: u64 = 256 << 20;
+static STAGING_LIVE: AtomicU64 = AtomicU64::new(0);
+
+struct BudgetLease<'a> {
+    counter: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl<'a> BudgetLease<'a> {
+    fn reserve(counter: &'a AtomicU64, bytes: u64, limit: u64) -> Option<Self> {
+        counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            used.checked_add(bytes).filter(|&next| next <= limit)
+        }).ok()?;
+        Some(Self { counter, bytes })
+    }
+}
+
+impl Drop for BudgetLease<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+fn staging_charge(source: u64, linear: u64) -> Option<u64> {
+    let aligned = |n: u64| n.checked_add(65535).map(|v| v & !65535);
+    aligned(source)?.checked_add(aligned(linear)?)
+}
+
 pub(crate) struct Prepared {
     source: ID3D12Resource,
     linear: ID3D12Resource,
     constants: DispatchConsts,
     pipeline: &'static DetilerPipeline,
+    _budget: BudgetLease<'static>,
 }
 
 pub(crate) fn enabled() -> bool {
@@ -465,16 +497,16 @@ impl Prepared {
         let host = crate::host::host()?;
         static PIPELINE: OnceLock<Option<DetilerPipeline>> = OnceLock::new();
         let pipeline = PIPELINE.get_or_init(|| DetilerPipeline::new(&host.device).ok()).as_ref()?;
+        let budget = BudgetLease::reserve(&STAGING_LIVE, staging_charge(layout.size, bytes)?, STAGING_BUDGET)?;
         let (source, ptr) = host.upload_buffer(layout.size)?;
         let linear = host.uav_buffer(bytes)?;
         // SAFETY: immutable source copy, checked length, private upload allocation.
         unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), ptr, layout.size as usize) };
-        Some(Self { source, linear, constants, pipeline })
+        Some(Self { source, linear, constants, pipeline, _budget: budget })
     }
 
-    pub(crate) fn keep(&self, list: &crate::host::HostList) {
-        list.keep(&self.source);
-        list.keep(&self.linear);
+    pub(crate) fn keep(self: &Arc<Self>, list: &crate::host::HostList) {
+        list.keep_detile_snapshot(self);
     }
 
     /// The prelude owns this compute state. Return the linear buffer in
@@ -1330,6 +1362,8 @@ mod tests {
                 }
                 _ => unreachable!(),
             };
+            let prepared = prepared.map(Arc::new);
+            let charge = STAGING_LIVE.load(Ordering::Acquire);
             let cpu = if prepared.is_some() { None } else {
                 let (buffer, ptr) = host.texture_staging(total).expect("CPU staging");
                 let dst = unsafe { std::slice::from_raw_parts_mut(ptr, total as usize) };
@@ -1373,6 +1407,7 @@ mod tests {
             }
             // Only list-held resource references may be needed after recording.
             drop(prepared);
+            assert_eq!(STAGING_LIVE.load(Ordering::Acquire), charge, "list retains budget lease");
             drop(cpu);
             list.close();
             host.execute(&[&list]);
@@ -1388,6 +1423,8 @@ mod tests {
                 }
                 readback.Unmap(0,None);
             }
+            list.reset();
+            assert_eq!(STAGING_LIVE.load(Ordering::Acquire), 0, "reset releases snapshot budget");
             (prep_ns, elapsed_ns)
         };
         // WARP diagnostic correctness only; do not re-time the known slow GPU route.
@@ -1424,4 +1461,19 @@ fn gpu_detile_admission_bounds_transfer_and_dispatch() {
     assert!(!profitable_shape(n, n, n, n / 256 + 1));
     assert!(!profitable_shape(n, n, n, 0));
     assert!(!profitable_shape(64 * n, 64 * n, 64 * n, 1));
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_detile_budget_rejects_overcommit_and_recovers() {
+    let used = AtomicU64::new(0);
+    assert_eq!(staging_charge(1, 65537), Some(3 * 65536));
+    assert_eq!(staging_charge(u64::MAX, 1), None);
+    let first = BudgetLease::reserve(&used, 64, 128).unwrap();
+    let second = BudgetLease::reserve(&used, 64, 128).unwrap();
+    assert!(BudgetLease::reserve(&used, 1, 128).is_none());
+    drop(first);
+    let third = BudgetLease::reserve(&used, 64, 128).unwrap();
+    drop((second, third));
+    assert_eq!(used.load(Ordering::Acquire), 0);
 }
