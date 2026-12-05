@@ -2951,9 +2951,15 @@ impl State {
         &mut self, list: &HostList, table: u64, n: u32, uncovered: &[u32], capture: Option<u32>,
     ) -> Option<(u32, Option<[u32; 8]>)> {
         let bytes = n as usize * 32;
-        let to = crate::records::aside(bytes)?;
+        // Only a fence-tracked table can bypass runtime descriptor lookup.
+        // On pool exhaustion, preserve the existing copying path without resolving.
+        let pinned = capture.and_then(|_| list.resolved_table(bytes));
+        let to = match pinned {
+            Some(at) => at,
+            None => crate::records::aside(bytes)?,
+        };
         unsafe { std::ptr::copy_nonoverlapping(table as *const u8, to as *mut u8, bytes) };
-        let snapshot = capture.filter(|k| *k < n && !uncovered.contains(k))
+        let snapshot = capture.filter(|k| pinned.is_some() && *k < n && !uncovered.contains(k))
             .map(|k| unsafe { ((to + k as usize * 32) as *const [u32; 8]).read_unaligned() });
         for &k in uncovered {
             let record = (to + k as usize * 32) as *mut [u32; 4];

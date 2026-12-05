@@ -25,6 +25,8 @@ jobs:
           fi
       - name: Record key oracle
         run: cargo test --locked -p victory-gpu --lib snapshot_record_key_validation
+      - name: Fence-held snapshot range allocator
+        run: cargo test --locked -p victory-gpu --lib snapshot_aside_ranges_do_not_overlap_live_lists
       - name: Production compile
         run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - uses: actions/upload-artifact@v4

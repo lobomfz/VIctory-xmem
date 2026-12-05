@@ -933,9 +933,90 @@ pub(crate) fn round(required: bool) {
     }
 }
 
+// Keep snapshot tables separate from the existing wrapping aside ring.
+const SNAPSHOT_SIDE: usize = 16 << 20;
+
 struct Side {
     at: usize,
     next: AtomicUsize,
+    ring: usize,
+    snapshots: Mutex<Vec<(usize, usize)>>,
+}
+
+fn take_snapshot_range(free: &mut Vec<(usize, usize)>, bytes: usize) -> Option<usize> {
+    let i = free.iter().position(|&(_, len)| len >= bytes)?;
+    let (at, len) = free[i];
+    if len == bytes {
+        free.remove(i);
+    } else {
+        free[i] = (at + bytes, len - bytes);
+    }
+    Some(at)
+}
+
+fn return_snapshot_range(free: &mut Vec<(usize, usize)>, at: usize, bytes: usize) {
+    let i = free.partition_point(|&(start, _)| start < at);
+    free.insert(i, (at, bytes));
+    let i = if i > 0 && free[i - 1].0 + free[i - 1].1 == at {
+        free[i - 1].1 += bytes;
+        free.remove(i);
+        i - 1
+    } else {
+        i
+    };
+    if i + 1 < free.len() && free[i].0 + free[i].1 == free[i + 1].0 {
+        free[i].1 += free[i + 1].1;
+        free.remove(i + 1);
+    }
+}
+
+pub(crate) struct SnapshotAside {
+    side: &'static Side,
+    offset: usize,
+    bytes: usize,
+}
+
+impl SnapshotAside {
+    pub(crate) fn address(&self) -> usize {
+        self.side.at + self.side.ring + self.offset
+    }
+}
+
+impl Drop for SnapshotAside {
+    fn drop(&mut self) {
+        let mut free = self.side.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        return_snapshot_range(&mut free, self.offset, self.bytes);
+    }
+}
+
+pub(crate) fn snapshot_aside(bytes: usize) -> Option<SnapshotAside> {
+    let side = side()?;
+    let bytes = bytes.checked_add(31)? & !31;
+    if bytes == 0 || bytes > SNAPSHOT_SIDE / 4 {
+        return None;
+    }
+    let mut free = side.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+    let offset = take_snapshot_range(&mut free, bytes)?;
+    Some(SnapshotAside { side, offset, bytes })
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_aside_ranges_do_not_overlap_live_lists() {
+    let mut free = vec![(0, 256)];
+    let a = take_snapshot_range(&mut free, 96).unwrap();
+    let b = take_snapshot_range(&mut free, 128).unwrap();
+    assert_eq!((a, b), (0, 96));
+    assert_eq!(take_snapshot_range(&mut free, 64), None);
+    return_snapshot_range(&mut free, a, 96);
+    let c = take_snapshot_range(&mut free, 64).unwrap();
+    assert_eq!(c, 0);
+    return_snapshot_range(&mut free, b, 128);
+    assert_eq!(free, vec![(64, 192)]);
+    return_snapshot_range(&mut free, c, 64);
+    assert_eq!(free, vec![(0, 256)]);
+    assert_eq!(take_snapshot_range(&mut free, 256), Some(0));
+    assert!(free.is_empty());
 }
 
 fn side() -> Option<&'static Side> {
@@ -947,7 +1028,14 @@ fn side() -> Option<&'static Side> {
                 Some(at) => tracing::info!(at = format_args!("{at:#x}"), mb = SIDE >> 20, "records: memory of ours among the title's, for what it keeps outside the card's reach"),
                 None => tracing::warn!("records: no memory of ours among the title's; what it keeps outside the card's reach reads nothing"),
             }
-            at.map(|at| Side { at, next: AtomicUsize::new(0) })
+            at.map(|at| {
+                let enabled = victory_shader::emit::records_resolved();
+                Side {
+                    at, next: AtomicUsize::new(0),
+                    ring: if enabled { SIDE - SNAPSHOT_SIDE } else { SIDE },
+                    snapshots: Mutex::new(if enabled { vec![(0, SNAPSHOT_SIDE)] } else { Vec::new() }),
+                }
+            })
         })
         .as_ref()
 }
@@ -960,7 +1048,7 @@ pub(crate) fn aside(bytes: usize) -> Option<usize> {
     }
     loop {
         let at = side.next.load(Relaxed);
-        let (from, to) = if at + bytes > SIDE {
+        let (from, to) = if at + bytes > side.ring {
             (0, bytes)
         } else {
             (at, at + bytes)
