@@ -236,8 +236,16 @@ pub fn cluster_guest_loads() -> bool {
 
 /// Join proven compute loop exits while keeping safety-abort termination.
 pub fn join_loop_aborts() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_JOIN_LOOP_ABORTS.get() { return on; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_JOIN_LOOP_ABORTS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_JOIN_LOOP_ABORTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_LOOP_ABORT_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Share guest page-directory entries across proven in-page offsets.

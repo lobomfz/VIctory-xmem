@@ -2163,3 +2163,58 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+#[test]
+#[ignore = "strict translated execution on the selected D3D12 adapter"]
+fn loop_abort_join_native_exact() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(true).expect("WARP");
+    let host_wave = host.translation_caps().expect("wave caps").0;
+    for wave64 in [false,true] {
+        let lanes = if wave64 {64} else {32};
+        let words = [
+            0xBE90_0380, // s16 = 0
+            0xBF06_0010, // header: s_cmp_eq_u32 s16, s0
+            0xBF85_0002, // s_cbranch_scc1 to normal exit
+            0x8110_8110, // s_add_i32 s16, s16, 1
+            0xBF82_FFFC, // s_branch header
+            0x8110_8110, // normal exit: s16 += 1
+            0x7E02_0210, // v1 = s16
+            0x340C_0082, // v6 = lane * 4
+            0xE070_1000, 0x8002_0106, // buffer_store_dword
+        ];
+        let native = native_of(&words,wave64,lanes);
+        let p = ir::build(&native.code,wave64,native.vgprs).expect("IR");
+        let make = |enabled| {
+            let old = super::TEST_JOIN_LOOP_ABORTS.replace(Some(enabled));
+            super::TEST_LOOP_ABORT_JOINS.set(0);
+            let (_,mut shader)=lowered_sized(&native,&p,&HashSet::new(),host_wave,false).expect("lower");
+            let joins=super::TEST_LOOP_ABORT_JOINS.get();
+            super::TEST_JOIN_LOOP_ABORTS.set(old);
+            assert_eq!(joins, if enabled {1} else {0}, "must exercise the actual CFG transformation");
+            validator::Validator::load(validator::Validator::default_path().as_deref()).expect("DXIL validator").validate(&mut shader.dxil).expect("strict DXIL");
+            shader
+        };
+        let shaders=[make(false),make(true)];
+        assert_eq!(shaders[0].user_data,shaders[1].user_data);
+        let pipelines=shaders.each_ref().map(|shader|host.compute_pipeline(shader).expect("actual PSO"));
+        for stop in [0u32,1,7,4094,4095,4096,4097] {
+            for arm in [0usize,1] {
+                let shader=&shaders[arm];
+                let mut ud=vec![0;shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    if u.root==RootType::Constants && u.dword==0 {ud[u.index as usize]=stop;}
+                }
+                let (root,pso)=&pipelines[arm];
+                let out=host.dispatch(root,pso,&Dispatch {
+                    roots:vec![(0,Root::Constants(ud))], views:&[View::RawUav(lanes)],samplers:&[],groups:[1,1,1],
+                }).expect("actual dispatch");
+                let expected=if stop<4096 {stop+1} else {0};
+                for lane in 0..lanes {
+                    assert_eq!(out[0][lane as usize],expected,"wave64={wave64} stop={stop} arm={arm} lane={lane}");
+                }
+                println!("LOOP_ABORT_JOIN_EXACT wave64={wave64} stop={stop} arm={arm}");
+            }
+        }
+    }
+}
