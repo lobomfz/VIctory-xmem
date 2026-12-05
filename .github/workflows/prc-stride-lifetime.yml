@@ -10,3 +10,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked --release -p victory-gpu --lib rebound_stride_tables_gpu_readback_exact -- --ignored --nocapture --test-threads=1
+      - run: cargo test --locked --release -p victory-gpu --lib stride_guard_recording_cost -- --ignored --nocapture --test-threads=1
+      - name: Restore original guard ordering and require regression failure
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p = Path("crates/victory-gpu/src/draw.rs")
+          s = p.read_text(encoding="utf-8")
+          start = s.index("        // Every bound table must outlive the list, even after rebinding.")
+          end = s.index("        // One key per list", start)
+          guard_end = s.index("        //", end + len("        // One key per list"))
+          # move only the retention block behind the original once guard
+          block = s[start:end]
+          p.write_text(s[:start] + s[end:guard_end] + block + s[guard_end:], encoding="utf-8")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cargo test --locked --release -p victory-gpu --lib rebound_stride_tables_gpu_readback_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath regression.log
+          if ($LASTEXITCODE -eq 0) { throw "Original ordering unexpectedly passed" }
+          if (-not (Select-String -Quiet -Path regression.log -Pattern 'stride retention at rebind 1')) { throw "Expected missing second retain, not a compile or device failure" }
