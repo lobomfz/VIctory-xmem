@@ -36,6 +36,11 @@ jobs:
         run: cargo test --locked -p victory-gpu --lib prepared_record_reuse_requires_full_table_and_exact_capture
       - name: Compile real-UM binder benchmark (execution requires patched AMD RADV)
         run: cargo test --locked -p victory-gpu --features diagnostics --lib resolved_records_production_binder --no-run
+      - name: Verify the real-UM fixture's static ABI
+        env:
+          VICTORY_RECORD_RESOLVED: '1'
+          VICTORY_RECORD_PLACES: '1'
+        run: cargo test --locked -p victory-gpu --features diagnostics --lib resolved_records_fixture_translates -- --ignored --nocapture --test-threads=1
       - name: Production compile
         run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - uses: actions/upload-artifact@v4
