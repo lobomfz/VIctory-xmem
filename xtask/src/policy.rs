@@ -12,11 +12,14 @@ use anyhow::{Context, Result, bail};
 
 // (The translator's one file is 570 KiB of source.)
 const MAX_FILE_SIZE: usize = 640 * 1024;
+/// Rust sources are reviewable text, and the shader translator's generated
+/// lowering tables are one 929 KiB `.rs` file; other types keep the cap above.
+const MAX_SOURCE_SIZE: usize = 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
-    "patch",
+    "patch", "html", "conf", "default", "c", "py",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -27,8 +30,9 @@ const ALLOWED_NAMES: &[&str] = &[
     "LICENSE",
     "LICENSE-MIT",
     "LICENSE-APACHE",
-    "run",
 ];
+
+const PORTABLE_GPU_SOURCE_ROOT: &str = "tools/benchmark-suite/portable-gpu/";
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[(
@@ -149,16 +153,28 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    // The portable Vulkan runner and its original shader fixtures are text
+    // sources. They still go through all of the content checks below.
+    let portable_gpu_source = path.starts_with(PORTABLE_GPU_SOURCE_ROOT)
+        && (name == "CMakeLists.txt"
+            || matches!(ext.as_deref(), Some("cpp" | "comp" | "mesh" | "frag")));
     let allowed = ALLOWED_NAMES.contains(&name)
+        || path == "tools/benchmark-suite/run"
+        || portable_gpu_source
         || ext
             .as_deref()
             .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
-    if content.len() > MAX_FILE_SIZE {
+    let limit = if ext.as_deref() == Some("rs") {
+        MAX_SOURCE_SIZE
+    } else {
+        MAX_FILE_SIZE
+    };
+    if content.len() > limit {
         problems.push(format!(
-            "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
+            "{} bytes exceeds the {limit}-byte limit",
             content.len()
         ));
     }
@@ -238,6 +254,36 @@ mod tests {
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
         assert!(check("tools/benchmark-suite/run", b"#!/usr/bin/env sh\n").is_empty());
+        assert!(!check("tools/unrelated/run", b"#!/usr/bin/env sh\n").is_empty());
+        assert!(!check("tools/benchmark-suite/run", b"DXBC\0").is_empty());
+    }
+
+    #[test]
+    fn portable_gpu_source_types_are_scoped_and_checked() {
+        let root = super::PORTABLE_GPU_SOURCE_ROOT;
+        for path in [
+            "CMakeLists.txt",
+            "src/main.cpp",
+            "nextgen/fixtures/test.comp",
+            "nextgen/fixtures/test.mesh",
+            "nextgen/fixtures/test.frag",
+        ] {
+            assert!(check(&format!("{root}{path}"), b"// original source").is_empty());
+        }
+        assert!(!check("tools/unrelated.cpp", b"// source").is_empty());
+        assert!(
+            !check(
+                "tools/benchmark-suite/portable-gpu-copy/test.comp",
+                b"// source"
+            )
+            .is_empty()
+        );
+        assert!(!check(&format!("{root}fixture.spv"), b"generated shader").is_empty());
+        assert!(!check(&format!("{root}fixture.comp"), b"DXBC\0").is_empty());
+        let encoded = format!("// {}", "AB".repeat(300));
+        assert!(!check(&format!("{root}fixture.comp"), encoded.as_bytes()).is_empty());
+        let oversized = vec![b' '; super::MAX_FILE_SIZE + 1];
+        assert!(!check(&format!("{root}fixture.comp"), &oversized).is_empty());
     }
 
     #[test]
@@ -252,7 +298,7 @@ mod tests {
             "extension not allowed"
         );
         assert!(
-            !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
+            !check("presets/tex.conf", &b"a\n".repeat(400 * 1024)).is_empty(),
             "too big"
         );
     }
@@ -298,5 +344,20 @@ mod tests {
             table.join(",\n    ")
         );
         assert!(check("src/table.rs", src.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn allows_large_rust_sources_only() {
+        // 900 KiB of ordinary code: the translator's lowering tables are like this.
+        let src = b"fn a() {}\n".repeat(90 * 1024);
+        assert!(check("crates/x/src/big.rs", &src).is_empty());
+        assert!(
+            !check("presets/big.conf", &src).is_empty(),
+            "the larger cap is for Rust sources only"
+        );
+        assert!(
+            !check("crates/x/src/huge.rs", &b"fn a() {}\n".repeat(160 * 1024)).is_empty(),
+            "even Rust sources have a cap"
+        );
     }
 }

@@ -27,7 +27,7 @@ jobs:
       - name: Check documented switches
         run: cargo test -p xtask -- switches
       - name: Run benchmark suite unit and smoke tests
-        run: cargo test -p victory-benchmark-suite --lib --test correctness --test smoke
+        run: cargo test -p victory-benchmark-suite --lib --bin victory-bench --test correctness --test smoke
       - name: Verify controlled benchmark sensitivity
         run: cargo test -p victory-benchmark-suite --release --test sensitivity
       - name: Run quick CPU-only benchmark suite
@@ -51,7 +51,7 @@ jobs:
       - name: Lint native Windows benchmark targets
         run: cargo clippy --locked -p victory-benchmark-suite --all-targets --no-deps -- -D clippy::needless_return
       - name: Run benchmark suite unit and smoke tests
-        run: cargo test --locked -p victory-benchmark-suite --lib --test correctness --test smoke
+        run: cargo test --locked -p victory-benchmark-suite --lib --bin victory-bench --test correctness --test smoke
       - name: Build native Windows runner
         run: cargo build --locked --release -p victory-benchmark-suite
       - name: Run quick CPU-only benchmark suite
@@ -74,6 +74,38 @@ jobs:
         with:
           name: benchmark-windows-smoke-artifacts
           path: local/benchmarks/ci-windows-smoke/
+
+  macos-cpu-smoke:
+    name: macOS ARM64 Benchmark Smoke
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run native ARM64 CPU and protocol tests
+        run: |
+          test "$(uname -m)" = arm64
+          cargo test --locked -p victory-benchmark-suite --lib --bin victory-bench --test correctness --test smoke
+
+  portable-vulkan-smoke:
+    name: Vulkan Software Correctness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Provision software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers spirv-tools
+      - name: Run portable regression tests
+        run: python3 -m unittest discover -s tools/benchmark-suite/portable-gpu/tests -v
+      - name: Build and verify the Vulkan controls on lavapipe
+        run: |
+          cmake -S tools/benchmark-suite/portable-gpu -B "$RUNNER_TEMP/victory-vk" -DCMAKE_BUILD_TYPE=Release -DBENCH_ENABLE_VULKAN_SELFTEST=ON -DBENCH_VULKAN_SELFTEST_MODE=software
+          cmake --build "$RUNNER_TEMP/victory-vk" --config Release
+          ctest --test-dir "$RUNNER_TEMP/victory-vk" -C Release --output-on-failure
 
   gpu-bench:
     name: Self-Hosted GPU Benchmarks

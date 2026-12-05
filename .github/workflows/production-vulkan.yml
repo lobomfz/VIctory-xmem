@@ -1,0 +1,49 @@
+name: Production Vulkan validation
+on:
+  pull_request:
+    paths:
+      - 'tools/benchmark-suite/**'
+      - 'crates/victory-shader/**'
+      - '.github/workflows/production-vulkan.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  production:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      CONVERTER_REV: b540c8a2484eecc7c2155994c806bbd8a8706f41
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Provision software Vulkan and validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers spirv-tools b3sum ninja-build
+      - name: Build exact pinned dxil-spirv CLI
+        run: |
+          git clone --no-checkout https://github.com/HansKristian-Work/dxil-spirv.git "$RUNNER_TEMP/dxil-spirv"
+          git -C "$RUNNER_TEMP/dxil-spirv" checkout --detach "$CONVERTER_REV"
+          test "$(git -C "$RUNNER_TEMP/dxil-spirv" rev-parse HEAD)" = "$CONVERTER_REV"
+          git -C "$RUNNER_TEMP/dxil-spirv" submodule update --init --recursive
+          cmake -S "$RUNNER_TEMP/dxil-spirv" -B "$RUNNER_TEMP/dxil-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DDXIL_SPIRV_CLI=ON
+          cmake --build "$RUNNER_TEMP/dxil-build" --target dxil-spirv --parallel 2
+      - name: Build production translator and Vulkan runner
+        run: |
+          cargo build --locked --release -p victory-benchmark-suite
+          cmake -S tools/benchmark-suite/portable-gpu -B "$RUNNER_TEMP/victory-vk" -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/victory-vk"
+      - name: Execute distinct production shaders and reject wrong output
+        run: |
+          python3 tools/benchmark-suite/portable-gpu/ci_production.py --repo "$GITHUB_WORKSPACE" --binary "$GITHUB_WORKSPACE/target/release/victory-bench" --runner "$RUNNER_TEMP/victory-vk/victory-vk-bench" --converter "$RUNNER_TEMP/dxil-build/dxil-spirv" --mode software --out "$RUNNER_TEMP/production-validation"
+      - name: Retain validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-vulkan-validation
+          path: ${{ runner.temp }}/production-validation/
+          if-no-files-found: warn

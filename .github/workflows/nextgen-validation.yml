@@ -1,0 +1,64 @@
+name: Nextgen native validation
+on:
+  pull_request:
+    paths:
+      - 'tools/benchmark-suite/portable-gpu/**'
+      - '.github/workflows/nextgen-validation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native build and shader dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers spirv-tools glslang-tools b3sum cmake ninja-build
+      - name: Original portable and nextgen regressions
+        run: |
+          python3 -m unittest discover -s tools/benchmark-suite/portable-gpu/tests -v
+          python3 -m unittest discover -s tools/benchmark-suite/portable-gpu/nextgen/tests -v
+      - name: Build pinned converter, patched runner and run CTest
+        run: |
+          python3 tools/benchmark-suite/portable-gpu/nextgen/setup_tools.py --repo . --cache "$RUNNER_TEMP/nextgen-tools" --fetch --jobs 2 --budget 1800
+      - name: Run real subgroup and descriptor controls on software Vulkan
+        run: |
+          set +e
+          python3 tools/benchmark-suite/portable-gpu/nextgen/ci_nextgen.py --repo . --tools "$RUNNER_TEMP/nextgen-tools/tools.json" --out "$RUNNER_TEMP/nextgen-validation" --mode software --budget 360
+          code=$?
+          set -e
+          if [ "$code" -eq 5 ]; then
+            echo '::warning::Incomplete feature coverage; inspect validation.json. Unsupported is not a passing control.'
+            cat "$RUNNER_TEMP/nextgen-validation/validation.json"
+          else
+            exit "$code"
+          fi
+      - name: Retain validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextgen-native-validation
+          path: |
+            ${{ runner.temp }}/nextgen-validation/
+            ${{ runner.temp }}/nextgen-tools/tools.json
+          if-no-files-found: warn
+  repository-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Asset policy
+        run: cargo xtask policy
+      - name: Documented switches
+        if: always()
+        run: cargo test --locked -p xtask -- switches

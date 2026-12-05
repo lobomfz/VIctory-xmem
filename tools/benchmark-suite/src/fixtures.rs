@@ -71,6 +71,25 @@ pub fn build_fspx_compute_container_full(
     sampler_sgpr: Option<u8>,
     root_constants: Option<(u8, u8)>,
 ) -> Vec<u8> {
+    build_fspx_compute_with_root_uav(
+        words, user_sgprs, wave64, table_sgpr, srv_table_offset_dwords,
+        uav_table_offset_dwords, sampler_sgpr, root_constants, None, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_fspx_compute_with_root_uav(
+    words: &[u32],
+    user_sgprs: u8,
+    wave64: bool,
+    table_sgpr: Option<u8>,
+    srv_table_offset_dwords: Option<u32>,
+    uav_table_offset_dwords: Option<u32>,
+    sampler_sgpr: Option<u8>,
+    root_constants: Option<(u8, u8)>,
+    root_uav: Option<u8>,
+    group_id_x: bool,
+) -> Vec<u8> {
     const FSPX_VERSION: u32 = 1;
     const FSPX_HEADER: usize = 0x10;
     const FSPX_PACKET: u32 = 0;
@@ -95,8 +114,8 @@ pub fn build_fspx_compute_container_full(
     }
     // 7 VGPR granules -> 32/64 VGPRs
     packet[PACKET_RSRC1..PACKET_RSRC1 + 4].copy_from_slice(&7u32.to_le_bytes());
-    packet[PACKET_RSRC2..PACKET_RSRC2 + 4]
-        .copy_from_slice(&(u32::from(user_sgprs) << 1).to_le_bytes());
+    let rsrc2 = (u32::from(user_sgprs) << 1) | (u32::from(group_id_x) << 7);
+    packet[PACKET_RSRC2..PACKET_RSRC2 + 4].copy_from_slice(&rsrc2.to_le_bytes());
 
     let mut records = Vec::<[u8; FSPX_RECORD]>::new();
     let push_rec = |records: &mut Vec<[u8; FSPX_RECORD]>,
@@ -134,6 +153,9 @@ pub fn build_fspx_compute_container_full(
     }
     if let Some((sgpr, dwords)) = root_constants {
         push_rec(&mut records, 2, 0, 0, 0, 0, dwords, sgpr, 2);
+    }
+    if let Some(sgpr) = root_uav {
+        push_rec(&mut records, 3, 1, 0, 0, 1, 4, sgpr, 0);
     }
 
     let mut metadata = vec![0u8; FSPX_RECORDS];
@@ -175,6 +197,68 @@ pub fn build_fspx_compute_container_full(
     fspx[12..16].copy_from_slice(&total_size.to_le_bytes());
 
     dxbc::build(&[(FourCC(*b"ACCC"), &fspx)])
+}
+
+/// Writes lane + 1 at each of 32 consecutive dwords of a raw root UAV.
+pub(crate) fn portable_root_uav() -> Vec<u8> {
+    let words = [
+        0xBE82_03C1, // s_mov_b32 s2, -1
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0x4A02_0081, // v_add_nc_u32 v1, 1, v0
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0xE070_1000, 0x8000_0102, // buffer_store_dword v1, v2, s[0:3], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    build_fspx_compute_with_root_uav(&words, 2, false, None, None, None, None, None, Some(0), false)
+}
+
+#[test]
+fn portable_root_uav_uses_the_production_root_view_abi() {
+    let shader = victory_shader::emit::translate(&portable_root_uav()).unwrap();
+    assert_eq!(shader.root_uavs, [0]);
+}
+
+/// Each group gets its own guest page and each lane its own 64-byte record.
+/// The crossing case accesses the end of the preceding page in lane zero.
+pub(crate) fn portable_guest_pages(crosses_page: bool) -> Vec<u8> {
+    let mut words = vec![
+        0x7E02_0200, // v_mov_b32 v1, s0 (workgroup X)
+        0x4A02_0281, // v_add_nc_u32 v1, 1, v1 (leave room for the preceding page)
+        0x3402_028A, // v_lshlrev_b32 v1, 10, v1 (records per page)
+        0x3804_0300, // v_or_b32 v2, v0, v1 (record index)
+        0x3404_0486, // v_lshlrev_b32 v2, 6, v2 (byte offset)
+        0x7E06_0284, // v_mov_b32 v3, 4 (upper guest address bits)
+    ];
+    let offsets = [0, if crosses_page { -4 } else { 8 }, 24, 8];
+    for offset in offsets {
+        let imm = (offset as u32) & 0x1fff;
+        words.extend([
+            0xDC30_8000 | imm,
+            0x047D_0002, // global_load_dword v4, v[2:3], off
+            0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+            0x4A08_0881, // v_add_nc_u32 v4, 1, v4
+            0xDC70_8000 | imm,
+            0x007D_0402, // global_store_dword v[2:3], v4, off
+            0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        ]);
+    }
+    words.push(0xBF81_0000); // s_endpgm
+    build_fspx_compute_with_root_uav(&words, 0, false, None, None, None, None, None, None, true)
+}
+
+#[test]
+fn portable_guest_pages_uses_the_production_memory_abi() {
+    use victory_shader::RootType;
+
+    for crosses_page in [false, true] {
+        let shader = victory_shader::emit::translate(&portable_guest_pages(crosses_page)).unwrap();
+        assert_eq!(shader.root_srvs, [254]); // Guest-page directory
+        assert_eq!(shader.root_uavs, [253]); // Missing-page faults
+        assert!(shader.user_data.iter().any(|d| d.root == RootType::Other(0x100))); // Memory heap base
+        let dxil = crate::dxil_inspect::inspect_dxil(&shader.dxil).unwrap();
+        assert!(dxil.structural_valid);
+        assert!(dxil.directory_loads > 0);
+    }
 }
 
 pub struct SyntheticShaderCorpus {

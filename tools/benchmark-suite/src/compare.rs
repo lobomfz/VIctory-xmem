@@ -883,9 +883,17 @@ pub fn check_equivalence(
         c.extra.get("rejected_digest"),
     ) && br != cr
     {
+        // Keep the rejection gate. An independently enabled optimization can
+        // change a case rejected by a different optimization; identify the cases
+        // instead of treating changed code as proven semantically equivalent.
+        let names: std::collections::BTreeSet<&str> = b.extra.keys().chain(c.extra.keys())
+            .map(String::as_str).filter(|key| key.starts_with("rejected_case/")).collect();
+        let changed: Vec<&str> = names.into_iter().filter(|key| b.extra.get(*key) != c.extra.get(*key))
+            .map(|key| key.trim_start_matches("rejected_case/")).collect();
+        let detail = if changed.is_empty() { String::new() } else { format!("; changed cases: {}", changed.join(", ")) };
         return (
             OutputEquivalence::Diverged,
-            Some(format!("rejected fallback DXIL changed ({br} vs {cr})")),
+            Some(format!("rejected fallback DXIL changed ({br} vs {cr}){detail}; isolate switches and verify affected fixtures")),
         );
     }
     if b.correctness_digest == c.correctness_digest {

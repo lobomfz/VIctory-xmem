@@ -1,0 +1,13 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(set=0, binding=0, std430) readonly buffer Input { uint words[]; } src;
+layout(set=0, binding=1, std430) writeonly buffer Output { uint words[]; } dst;
+void main() {
+	uint i = gl_GlobalInvocationID.x;
+	uint n = subgroupAdd(1u);
+	uint sum = subgroupAdd(src.words[i]);
+	// Uniform input within every subgroup makes the oracle independent of subgroup layout.
+	dst.words[i] = n != 0u && sum == n * src.words[i] ? src.words[i] + 1u : 0u;
+}

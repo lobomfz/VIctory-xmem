@@ -155,18 +155,20 @@ fn inspect_shader_batch(
     ctx: &RunCtx<'_>,
     qualifying: &[(&'static str, Vec<u8>)],
     rejected: &[(&'static str, Vec<u8>)],
-) -> Result<(DxilMetrics, String, String, bool), String> {
+) -> Result<(DxilMetrics, String, String, bool, Vec<(String, String)>), String> {
     let mut qual_agg = DxilMetrics {
         structural_valid: true,
         ..DxilMetrics::default()
     };
     let mut qual_hash = blake3::Hasher::new();
+    let mut case_digests = Vec::new();
     for (label, bytes) in qualifying {
         let dxil = ctx
             .adapter
             .translate_shader_dxil(bytes)
             .map_err(|e| format!("inspect `{label}` failed: {e:#}"))?;
         qual_hash.update(&dxil);
+        case_digests.push((format!("qualifying_case/{label}"), blake3::hash(&dxil).to_hex().to_string()));
         let m = inspect_dxil(&dxil).map_err(|e| format!("bitcode `{label}` invalid: {e:#}"))?;
         qual_agg.accumulate(&m);
     }
@@ -182,6 +184,7 @@ fn inspect_shader_batch(
             .translate_shader_dxil(bytes)
             .map_err(|e| format!("inspect `{label}` failed: {e:#}"))?;
         rej_hash.update(&dxil);
+        case_digests.push((format!("rejected_case/{label}"), blake3::hash(&dxil).to_hex().to_string()));
         let m = inspect_dxil(&dxil).map_err(|e| format!("bitcode `{label}` invalid: {e:#}"))?;
         rej_agg.accumulate(&m);
     }
@@ -189,7 +192,7 @@ fn inspect_shader_batch(
     let valid = qual_agg.structural_valid && rej_agg.structural_valid;
     let qd = qual_hash.finalize().to_hex()[..16].to_owned();
     let rd = rej_hash.finalize().to_hex()[..16].to_owned();
-    Ok((qual_agg, qd, rd, valid))
+    Ok((qual_agg, qd, rd, valid, case_digests))
 }
 
 fn record_dxil_extra(
@@ -313,7 +316,7 @@ fn bench_dxil_batch(
 
     // Separate un-timed verification & instruction/handle inspection pass.
     let inspect = inspect_shader_batch(ctx, &qualifying, &rejected);
-    let (metrics, qual_digest, rejected_digest, structural_valid) = match inspect {
+    let (metrics, qual_digest, rejected_digest, structural_valid, case_digests) = match inspect {
         Ok(v) => v,
         Err(msg) => {
             return make_error_result(SuiteId::Shaders, name, ctx.seed, false, msg);
@@ -357,6 +360,7 @@ fn bench_dxil_batch(
         &rejected_digest,
         structural_valid,
     );
+    res.extra.extend(case_digests);
     res
 }
 
@@ -567,6 +571,12 @@ fn bench_node_probe_emit(ctx: &RunCtx<'_>) -> BenchmarkResult {
 }
 
 fn bench_gpu_execute(ctx: &RunCtx<'_>) -> BenchmarkResult {
+    if let Some(root) = std::env::var_os("BENCH_EXPORT_DXIL_DIR") {
+        if let Err(e) = export_portable_dxil(ctx, std::path::Path::new(&root)) {
+            return make_error_result(SuiteId::Shaders, "shaders/gpu_execute", ctx.seed, true,
+                format!("portable DXIL export failed: {e:#}"));
+        }
+    }
     make_unsupported_result(
         SuiteId::Shaders,
         "shaders/gpu_execute",
@@ -574,4 +584,79 @@ fn bench_gpu_execute(ctx: &RunCtx<'_>) -> BenchmarkResult {
         true,
         "translated shader execution and output parity are not wired; the separate hardware node probe checks only its own shader",
     )
+}
+
+
+// opt-in export only: the GPU workload remains unsupported until a real execution oracle is wired
+fn export_portable_dxil(ctx: &RunCtx<'_>, root: &std::path::Path) -> anyhow::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(root)?;
+    let run = tempfile::Builder::new().prefix("dxil-").tempdir_in(root)?;
+    let revision = crate::env::git_revision(ctx.repo_root);
+    anyhow::ensure!(revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()), "export requires a known revision");
+    let source_evidence = if std::env::var_os("BENCH_GIT_COMMIT").is_some() {
+        anyhow::ensure!(std::env::var("BENCH_GIT_DIRTY").is_ok_and(|value| value == "0"), "export requires a clean pinned snapshot");
+        "harness_pinned_clean_snapshot"
+    } else {
+        let status = std::process::Command::new("git")
+            .args(["status", "--porcelain", "--untracked-files=normal"])
+            .current_dir(ctx.repo_root).output()?;
+        anyhow::ensure!(status.status.success() && status.stdout.is_empty(), "export requires a clean git checkout");
+        "clean_git_checkout"
+    };
+    let selected = std::env::var("BENCH_EXPORT_DXIL_FIXTURE").ok();
+    let mut files = Vec::new();
+    let mut add = |group: &str, label: &str, container: &[u8]| -> anyhow::Result<()> {
+        let name = format!("{group}-{label}");
+        anyhow::ensure!(name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "unsafe fixture name");
+        if selected.as_ref().is_some_and(|s| s != &name) { return Ok(()); }
+        let dxil = ctx.adapter.translate_shader_dxil(container)
+            .map_err(|e| anyhow::anyhow!("translate {name}: {e:#}"))?;
+        let path = run.path().join(format!("{name}.dxil"));
+        anyhow::ensure!(!path.exists(), "duplicate fixture {name}");
+        std::fs::write(&path, &dxil)?;
+        std::fs::write(run.path().join(format!("{name}.guest.bin")), container)?;
+        files.push(format!("{name}\t{}\t{}\t{}", container.len(), dxil.len(), blake3::hash(&dxil).to_hex()));
+        Ok(())
+    };
+    for (label, container) in synthetic_shader_corpus().items {
+        add("corpus", label, &container)?;
+    }
+    add("portable", "root_uav", &crate::fixtures::portable_root_uav())?;
+    for (name, crosses_page) in [("guest_pages", false), ("guest_pages_crossing", true)] {
+        if selected.as_deref().is_some_and(|s| s.strip_prefix("portable-") == Some(name)) {
+            add("portable", name, &crate::fixtures::portable_guest_pages(crosses_page))?;
+        }
+    }
+    for (group, items) in [
+        ("cluster-eligible", guest_load_cluster_qualifying_containers()),
+        ("cluster-rejected", guest_load_cluster_rejected_containers()),
+        ("extended-eligible", guest_load_cluster_extended_qualifying_containers()),
+        ("extended-rejected", guest_load_cluster_extended_rejected_containers()),
+        ("uniform-eligible", uniform_guest_load_qualifying_containers()),
+        ("uniform-rejected", uniform_guest_load_rejected_containers()),
+        ("smem-eligible", uniform_smem_wide_qualifying_containers()),
+        ("smem-rejected", uniform_smem_wide_rejected_containers()),
+    ] {
+        for (label, container) in items {
+            add(group, label, &container)?;
+        }
+    }
+    anyhow::ensure!(!files.is_empty(), "no selected DXIL fixture matched");
+    std::fs::write(run.path().join("revision.txt"), format!("{revision}\n"))?;
+    std::fs::write(run.path().join("seed.txt"), format!("{}\n", ctx.seed))?;
+    std::fs::write(run.path().join("source-evidence.txt"), format!("{source_evidence}\n"))?;
+    let mut switches: Vec<_> = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).filter(|(k, _)| k.to_ascii_uppercase().starts_with("VICTORY_")).collect();
+    switches.sort();
+    let mut switch_file = std::fs::File::create(run.path().join("shader-switches.txt"))?;
+    for (key, value) in switches { writeln!(switch_file, "{key}={value}")?; }
+    drop(switch_file);
+    let mut index = std::fs::File::create(run.path().join("index.tsv"))?;
+    writeln!(index, "fixture\tguest_bytes\tdxil_bytes\tdxil_blake3")?;
+    for row in files { writeln!(index, "{row}")?; }
+    drop(index);
+    // persist only after every fixture and index was written
+    let path = run.keep();
+    eprintln!("Portable DXIL fixtures: {}", path.display());
+    Ok(())
 }
