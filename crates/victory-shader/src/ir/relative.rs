@@ -1,0 +1,211 @@
+//! Conservative range proof before rebuilding register SSA.
+//! Inspired by CNF/Larp's PrescalarizeLightLoop analysis (85b5b41).
+//! No shader hash, title-specific register assumption or changed safety limit.
+
+use super::*;
+
+pub(super) fn supported(name: &str) -> bool {
+    matches!(name, "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32")
+}
+
+const UNKNOWN: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+enum Def<'a> {
+    Inst(usize, &'a Inst),
+    Phi(&'a Phi),
+}
+
+// An active-lane proof is valid only in the same block under the same EXEC.
+// Never propagate that proof through a phi or across a block boundary.
+#[derive(Clone, Copy)]
+struct Scope {
+    block: usize,
+    lo: Value,
+    hi: Option<Value>,
+}
+
+impl Scope {
+    fn at(block: usize, inst: &Inst, wave64: bool) -> Option<Self> {
+        Some(Self {
+            block,
+            lo: inst.read(Reg::S(EXEC))?,
+            hi: if wave64 { Some(inst.read(Reg::S(EXEC + 1))?) } else { None },
+        })
+    }
+
+    fn matches(self, block: usize, inst: &Inst) -> bool {
+        self.block == block
+            && inst.read(Reg::S(EXEC)) == Some(self.lo)
+            && self.hi.is_none_or(|hi| inst.read(Reg::S(EXEC + 1)) == Some(hi))
+    }
+}
+
+fn operand(
+    op: Operand, inst: &Inst, defs: &HashMap<Value, Def<'_>>,
+    scope: Option<Scope>, budget: &mut u32, depth: u32,
+) -> u32 {
+    match op {
+        Operand::Literal(n) => n,
+        Operand::Const(n) => crate::resource::inline(n).unwrap_or(UNKNOWN),
+        Operand::Scalar { code, dwords: 1 } => inst.read(Reg::S(code))
+            .map_or(UNKNOWN, |v| bound(v, defs, scope, budget, depth)),
+        Operand::Vector { reg, dwords: 1 } => inst.read(Reg::V(reg))
+            .map_or(UNKNOWN, |v| bound(v, defs, scope, budget, depth)),
+        _ => UNKNOWN,
+    }
+}
+
+fn upper(name: &str, a: u32, b: u32, c: u32) -> u32 {
+    match name {
+        "s_mov_b32" | "v_mov_b32" | "v_readfirstlane_b32" => a,
+        "s_and_b32" | "v_and_b32" | "s_min_u32" | "v_min_u32" => a.min(b),
+        "s_max_u32" | "v_max_u32" | "s_cselect_b32" | "v_cndmask_b32" => a.max(b),
+        "s_add_u32" | "v_add_nc_u32" => a.checked_add(b).unwrap_or(UNKNOWN),
+        "v_min3_u32" => a.min(b).min(c),
+        "v_max3_u32" => a.max(b).max(c),
+        "v_med3_u32" => a.min(b).max(a.max(b).min(c)),
+        _ => UNKNOWN,
+    }
+}
+
+fn bound(
+    value: Value, defs: &HashMap<Value, Def<'_>>, scope: Option<Scope>,
+    budget: &mut u32, depth: u32,
+) -> u32 {
+    if *budget == 0 || depth == 0 { return UNKNOWN; }
+    *budget -= 1;
+    let Some(def) = defs.get(&value).copied() else { return UNKNOWN; };
+    let (block, inst) = match def {
+        Def::Phi(phi) => return phi.args.iter()
+            .map(|&v| bound(v, defs, None, budget, depth - 1))
+            .max().unwrap_or(UNKNOWN),
+        Def::Inst(block, inst) => (block, inst),
+    };
+    let scope = scope.filter(|s| s.block == block);
+    let (dst, src, vector) = match &inst.fields {
+        Fields::Sop { dst: Some(dst), src, .. } => (*dst, src.as_slice(), false),
+        Fields::Valu(v) if v.abs == 0 && v.neg == 0 && v.opsel == 0
+            && !v.clamp && v.omod == 0 && v.sdwa.is_none() && v.dpp.is_none() => {
+            let Some(dst) = v.dst else { return UNKNOWN; };
+            (dst, v.src.as_slice(), true)
+        }
+        _ => return UNKNOWN,
+    };
+    let reg = match dst {
+        Operand::Scalar { code, dwords: 1 } => Reg::S(code),
+        Operand::Vector { reg, dwords: 1 } => Reg::V(reg),
+        _ => return UNKNOWN,
+    };
+    if inst.write(reg) != Some(value) { return UNKNOWN; }
+    let same_exec = scope.is_some_and(|s| s.matches(block, inst));
+    // Only the first-lane read uses an active-lane bound for a scalar result.
+    // Other vector operations either preserve all inactive lanes or have the
+    // exact same active lanes as the consuming relative move.
+    let src_scope = if vector && !same_exec { None } else { scope };
+    let mut args = [UNKNOWN; 3];
+    for (out, &op) in args.iter_mut().zip(src) {
+        *out = operand(op, inst, defs, src_scope, budget, depth - 1);
+    }
+    let n = upper(inst.name(), args[0], args[1], args[2]);
+    if matches!(reg, Reg::V(_)) && !same_exec {
+        n.max(inst.read(reg).map_or(UNKNOWN, |old| bound(old, defs, None, budget, depth - 1)))
+    } else {
+        n
+    }
+}
+
+pub(super) fn narrow(mut p: Program) -> Program {
+    if !p.blocks.iter().any(|b| b.insts.iter().any(|i| supported(i.name()))) {
+        return p;
+    }
+    let mut defs = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for phi in &block.phis { defs.insert(phi.value, Def::Phi(phi)); }
+        for inst in &block.insts {
+            for &(_, v) in &inst.writes { defs.insert(v, Def::Inst(b, inst)); }
+        }
+    }
+    let mut changes = Vec::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            if !supported(inst.name()) { continue; }
+            let Some(m0) = inst.read(Reg::S(M0)) else { continue; };
+            let max = bound(m0, &defs, Scope::at(b, inst, p.wave64), &mut 128, 24);
+            if max >= u32::from(p.vgprs) { continue; }
+            let (mut r, mut w) = (Vec::new(), Vec::new());
+            if !matches!(effects_into_bounded(
+                &inst.machine, &inst.fields, inst.name(), 1 + u8::from(p.wave64),
+                p.vgprs, Some(max), &mut r, &mut w,
+            ), Ok(true)) { continue; }
+            for &reg in &w {
+                if matches!(reg, Reg::V(_)) && !r.contains(&reg) { r.push(reg); }
+            }
+            if r.len() < inst.reads.len() || w.len() < inst.writes.len() {
+                changes.push((b, i, r, w));
+            }
+        }
+    }
+    drop(defs);
+    if changes.is_empty() { return p; }
+    for (b, i, r, w) in changes {
+        let inst = &mut p.blocks[b].insts[i];
+        inst.reads = r.into_iter().map(|reg| (reg, NONE)).collect();
+        inst.writes = w.into_iter().map(|reg| (reg, NONE)).collect();
+    }
+    for block in &mut p.blocks { block.phis.clear(); }
+    let order = reverse_postorder(&p.blocks);
+    rename_with_order(p.blocks, p.wave64, p.vgprs, order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn program(words: &[u32], wave64: bool) -> Program {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        build(&code, wave64, 128).unwrap()
+    }
+    #[test]
+    fn bounded_relative_literal() {
+        for wave64 in [false, true] {
+            let original = program(&[0xBEFC_0382, 0x7E04_8501, 0x7E00_8704, 0xBF81_0000], wave64);
+            let before = original.blocks[0].insts[1].writes.len();
+            assert_eq!(before, 126);
+            let p = narrow(original);
+            let inst = &p.blocks[0].insts[1];
+            assert_eq!(inst.writes.iter().map(|x| x.0).collect::<Vec<_>>(), vec![Reg::V(2), Reg::V(3), Reg::V(4)]);
+            let reads = operand_reads(&p, &p.blocks[0].insts[2]);
+            assert!(reads.contains(&Reg::V(6)));
+            assert!(!reads.contains(&Reg::V(7)));
+            assert!(!p.inputs.iter().any(|(r, _)| *r == Reg::V(127)));
+            println!("wave64={wave64}: relative write candidates {before} -> {}", inst.writes.len());
+        }
+    }
+    #[test]
+    fn bounded_relative_unknown_and_large_fallback() {
+        for words in [vec![0x7E04_8501, 0xBF81_0000], vec![0xBEFC_03C1, 0x7E04_8501, 0xBF81_0000]] {
+            let p = program(&words, false);
+            assert_eq!(narrow(p.clone()), p);
+        }
+    }
+    #[test]
+    fn bounded_relative_scalar_copy() {
+        let p = narrow(program(&[0xBE80_038B, 0xBEFC_0300, 0x7E04_8501, 0xBF81_0000], false));
+        assert_eq!(p.blocks[0].insts[2].writes.len(), 12);
+    }
+    #[test]
+    fn bounded_relative_unsigned_rules() {
+        for a in 0..32 {
+            for b in 0..32 {
+                for c in 0..32 {
+                    let mut sorted = [a,b,c];
+                    sorted.sort();
+                    assert_eq!(upper("v_med3_u32", a,b,c), sorted[1]);
+                }
+            }
+        }
+        assert_eq!(upper("s_and_b32", UNKNOWN, 11, UNKNOWN), 11);
+        assert_eq!(upper("v_med3_u32", 0, UNKNOWN, 11), 11);
+        assert_eq!(upper("s_add_u32", UNKNOWN, 1, UNKNOWN), UNKNOWN);
+    }
+}

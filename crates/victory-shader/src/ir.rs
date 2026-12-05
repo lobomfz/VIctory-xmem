@@ -18,6 +18,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+mod relative;
+
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 
@@ -242,7 +244,8 @@ pub(crate) fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, Sh
     }
     let order = split_irreducible(&mut blocks)?;
 
-    Ok(rename_with_order(blocks, wave64, vgprs, order))
+    let p = rename_with_order(blocks, wave64, vgprs, order);
+    Ok(if crate::emit::bounded_relative_vgprs() { relative::narrow(p) } else { p })
 }
 
 /// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.
@@ -1748,6 +1751,9 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
     .ok()
         == Some(true)
     {
+        if relative::supported(inst.name()) {
+            r.retain(|&reg| inst.read(reg).is_some());
+        }
         r
     } else {
         Vec::new()
@@ -1762,6 +1768,19 @@ fn effects_into(
     name: &'static str,
     lanes: u8,
     vgprs: u16,
+    r: &mut Vec<Reg>,
+    w: &mut Vec<Reg>,
+) -> Result<bool, ShaderError> {
+    effects_into_bounded(inst, fields, name, lanes, vgprs, None, r, w)
+}
+
+fn effects_into_bounded(
+    inst: &Instruction,
+    fields: &Fields,
+    name: &'static str,
+    lanes: u8,
+    vgprs: u16,
+    m0_max: Option<u32>,
     r: &mut Vec<Reg>,
     w: &mut Vec<Reg>,
 ) -> Result<bool, ShaderError> {
@@ -1865,7 +1884,11 @@ fn effects_into(
             // v[reg + M0] for any M0 that stays inside the program's VGPRs.
             let indexed = |op: &Operand, out: &mut Vec<Reg>| match *op {
                 Operand::Vector { reg, .. } if u16::from(reg) < vgprs => {
-                    out.extend((u16::from(reg)..vgprs).map(|r| Reg::V(r as u8)));
+                    let end = m0_max.map_or(vgprs, |max| {
+                        u32::from(reg).saturating_add(max).saturating_add(1)
+                            .min(u32::from(vgprs)) as u16
+                    });
+                    out.extend((u16::from(reg)..end).map(|r| Reg::V(r as u8)));
                     Ok(())
                 }
                 _ => Err(ShaderError::Isa {

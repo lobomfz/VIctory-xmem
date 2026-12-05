@@ -1,0 +1,16 @@
+name: BTD bounded relative VGPR initial gate
+on:
+  push:
+    branches: ['btd/bounded-relative-vgpr-20261205']
+  workflow_dispatch:
+jobs:
+  shader:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib bounded_relative -- --nocapture
+      - run: cargo test --locked -p victory-shader --lib
