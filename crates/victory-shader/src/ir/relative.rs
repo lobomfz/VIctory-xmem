@@ -194,6 +194,23 @@ mod tests {
         assert_eq!(p.blocks[0].insts[2].writes.len(), 12);
     }
     #[test]
+    fn bounded_relative_first_lane_requires_same_exec() {
+        for wave64 in [false, true] {
+            let start = [
+                0x7E00_028B, // v_mov_b32 v0, 11
+                0x7E18_0500, // v_readfirstlane_b32 s12, v0
+                0xBEFC_030C, // s_mov_b32 m0, s12
+            ];
+            let same = [start.as_slice(), &[0x7E04_8501, 0xBF81_0000]].concat();
+            let p = narrow(program(&same, wave64));
+            assert_eq!(p.blocks[0].insts[3].writes.len(), 12);
+            let changed = [start.as_slice(), &[0xBEFE_0300, 0x7E04_8501, 0xBF81_0000]].concat();
+            let p = program(&changed, wave64);
+            assert_eq!(narrow(p.clone()), p);
+        }
+    }
+
+    #[test]
     fn bounded_relative_unsigned_rules() {
         for a in 0..32 {
             for b in 0..32 {
