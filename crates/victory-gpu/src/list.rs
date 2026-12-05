@@ -1000,6 +1000,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            list.mark_dirty(crate::waits::DIRTY_COPY, crate::waits::DIRTY_COPY);
             // As for a region copy: every level.
             twin_copies(list, dst, None);
             #[cfg(feature = "diagnostics")]
@@ -1239,6 +1240,7 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        list.mark_dirty(crate::waits::DIRTY_COPY, crate::waits::DIRTY_COPY);
         // The views placed over the destination have textures of their own:
         // they take the level too (`VICTORY_PLACED_COPIED`; else nothing).
         twin_copies(list, dst.resource, Some(dst_sub));
@@ -1363,6 +1365,7 @@ fn read_back(
             host_box,
         )
     };
+    list.mark_dirty(crate::waits::DIRTY_COPY, crate::waits::DIRTY_COPY);
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
@@ -1463,6 +1466,10 @@ extern "system" fn resolve(
             }
         };
         if resolved {
+            list.mark_dirty(
+                crate::waits::DIRTY_COPY | crate::waits::DIRTY_DRAWS,
+                crate::waits::DIRTY_COPY | crate::waits::DIRTY_DRAWS,
+            );
             list.note_gpu_written(dst, Some(dst_sub));
             crate::texture::host_written(dst);
             twin_copies(list, dst, Some(dst_sub));
@@ -1520,7 +1527,7 @@ extern "system" fn clear_rtv(
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-                list.list.ResourceBarrier(&[crate::host::transition(
+                list.list.barriers(&[crate::host::transition(
                     texture,
                     State(before as i32),
                     State(RENDER_TARGET as i32),
@@ -1528,6 +1535,7 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        list.mark_dirty(crate::waits::DIRTY_DRAWS, 0);
         // A clear writes the target too: the phone camera's photo may only be
         // cleared before a copy or a draw, and its pixels must reach title
         // memory all the same.
@@ -1586,6 +1594,7 @@ extern "system" fn clear_dsv(
                 rects,
             )
         };
+        list.mark_dirty(crate::waits::DIRTY_DRAWS, 0);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -2282,29 +2291,91 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        let precise = if asked.named() {
-            list.list.precise()
-        } else {
-            None
-        };
-        #[cfg(feature = "diagnostics")]
-        crate::waits::count_groups(asked, precise.is_some());
-        if precise.is_some() && asked.stages() == 0 {
+        let opts = crate::waits::opt_flags();
+        if !opts.any() {
+            let precise = if asked.named() {
+                list.list.precise()
+            } else {
+                None
+            };
+            #[cfg(feature = "diagnostics")]
+            crate::waits::count_groups(asked, precise.is_some());
+            if precise.is_some() && asked.stages() == 0 {
+                crate::waits::record_baseline_group(true);
+                return;
+            }
+            crate::waits::record_baseline_group(false);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+            match precise {
+                Some(precise) => {
+                    with_state(this, |_, state| state.synced(asked.stages()));
+                    unsafe { crate::waits::record(precise, &crate::waits::after(asked.stages())) };
+                }
+                None => {
+                    with_state(this, |_, state| state.synced(crate::waits::SHADERS));
+                    let barrier = unsafe {
+                        std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER)
+                    };
+                    unsafe { list.list.barriers(&[barrier]) };
+                }
+            }
             return;
         }
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-        match precise {
-            Some(precise) => {
-                with_state(this, |_, state| state.synced(asked.stages()));
-                unsafe { crate::waits::record(precise, &crate::waits::after(asked.stages())) };
+
+        if crate::waits::precise() {
+            let plan = crate::waits::plan_barrier(asked, opts, &list.dirty);
+            crate::waits::record_plan(&plan);
+            #[cfg(feature = "diagnostics")]
+            crate::waits::count_groups(
+                asked,
+                !matches!(plan, crate::waits::BarrierPlan::LegacyUav),
+            );
+            match plan {
+                crate::waits::BarrierPlan::Skip { elided } => {
+                    if elided {
+                        let s = asked.batch_sync_stages();
+                        if s != 0 {
+                            with_state(this, |_, state| state.synced(s));
+                        }
+                    }
+                }
+                crate::waits::BarrierPlan::Global(spec) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+                    let batch_stages = asked.batch_sync_stages();
+                    if batch_stages != 0 {
+                        with_state(this, |_, state| state.synced(batch_stages));
+                    }
+                    if let Some(precise) = list.list.precise() {
+                        unsafe { crate::waits::record(precise, &spec.to_d3d12()) };
+                    } else {
+                        let barrier = unsafe {
+                            std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER)
+                        };
+                        unsafe { list.list.barriers(&[barrier]) };
+                    }
+                }
+                crate::waits::BarrierPlan::LegacyUav => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+                    with_state(this, |_, state| state.synced(crate::waits::SHADERS));
+                    let barrier = unsafe {
+                        std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER)
+                    };
+                    unsafe { list.list.barriers(&[barrier]) };
+                }
             }
-            None => {
-                with_state(this, |_, state| state.synced(crate::waits::SHADERS));
-                let barrier =
-                    unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-                unsafe { list.list.barriers(&[barrier]) };
-            }
+        } else {
+            crate::waits::record_baseline_group(false);
+            #[cfg(feature = "diagnostics")]
+            crate::waits::count_groups(asked, false);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+            with_state(this, |_, state| state.synced(crate::waits::SHADERS));
+            let barrier =
+                unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            unsafe { list.list.barriers(&[barrier]) };
         }
     }
     #[cfg(not(windows))]

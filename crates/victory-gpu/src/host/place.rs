@@ -36,6 +36,30 @@
 use super::*;
 use crate::shadow::Shadow;
 
+/// Emit an enhanced global barrier directly on the list, flushing any held legacy
+/// `ResourceBarrier`s first (`Rec::precise` flushes held barriers) so command
+/// ordering is strictly preserved. Returns `false` — the caller must fall back to
+/// [`wait_for_all`] — if the list has no enhanced-barriers interface.
+///
+/// # Safety
+/// An open list.
+#[inline]
+unsafe fn emit_global_barrier(list: &crate::host::rec::Rec, barrier: D3D12_GLOBAL_BARRIER) -> bool {
+    let Some(list7) = list.precise() else {
+        return false;
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pGlobalBarriers: &barrier,
+        },
+    };
+    // SAFETY: an open list.
+    unsafe { list7.Barrier(&[group]) };
+    true
+}
+
 /// The most bytes copied out of memory shaders do not write.
 const MOST: usize = 8 << 20;
 
@@ -175,6 +199,7 @@ pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList)
     // SAFETY: the caller's.
     unsafe {
         if enhanced && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
+            crate::waits::record_place_joined();
             let all = [D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -231,6 +256,8 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
+        let opts = crate::waits::opt_flags();
+        let use_place_opt = opts.place && crate::waits::precise();
         let placed = crate::um::placeable(dst as u64, len as u64)
             .then(|| crate::shadow::find(dst as u64, len as u64).filter(|s| s.in_place()))
             .flatten();
@@ -254,7 +281,23 @@ impl HostList {
         }
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
-        unsafe { wait_for_all(host, &self.list) };
+        if use_place_opt {
+            match crate::waits::plan_place_pre_copy(&self.dirty, true, opts) {
+                Some(barrier) => {
+                    // SAFETY: an open list.
+                    if unsafe { emit_global_barrier(&self.list, barrier) } {
+                        crate::waits::record_place_pre_emit();
+                    } else {
+                        // SAFETY: an open list.
+                        unsafe { wait_for_all(host, &self.list) };
+                    }
+                }
+                None => crate::waits::record_place_pre_elide(),
+            }
+        } else {
+            // SAFETY: an open list.
+            unsafe { wait_for_all(host, &self.list) };
+        }
         match (&own, &scratch) {
             (Some(from), _) => {
                 if !from.in_place() {
@@ -273,7 +316,18 @@ impl HostList {
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                         )]);
-                        wait_for_all(host, &self.list);
+                        if use_place_opt {
+                            if emit_global_barrier(
+                                &self.list,
+                                crate::waits::place_mid_copy_barrier(),
+                            ) {
+                                crate::waits::record_place_mid();
+                            } else {
+                                wait_for_all(host, &self.list);
+                            }
+                        } else {
+                            wait_for_all(host, &self.list);
+                        }
                         self.list
                             .CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
@@ -291,7 +345,21 @@ impl HostList {
             },
             (None, None) => return false,
         }
-        unsafe { wait_for_all(host, &self.list) };
+        if use_place_opt {
+            let barrier = crate::waits::plan_place_post_copy(&self.dirty);
+            // SAFETY: an open list.
+            if unsafe { emit_global_barrier(&self.list, barrier) } {
+                crate::waits::record_place_post_copy();
+            } else {
+                // SAFETY: an open list.
+                unsafe { wait_for_all(host, &self.list) };
+                self.mark_dirty(crate::waits::DIRTY_COPY, crate::waits::DIRTY_COPY);
+            }
+        } else {
+            // SAFETY: an open list.
+            unsafe { wait_for_all(host, &self.list) };
+            self.mark_dirty(crate::waits::DIRTY_COPY, crate::waits::DIRTY_COPY);
+        }
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
@@ -316,6 +384,8 @@ impl HostList {
     /// `None` where shaders do not write it.
     pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
         let host = host()?;
+        let opts = crate::waits::opt_flags();
+        let use_place_opt = opts.place && crate::waits::precise();
         let from = shaders_own(src, len)?;
         let between = self.between(host, len as u64)?;
         if !from.in_place() {
@@ -323,8 +393,25 @@ impl HostList {
         }
         STATS[3].fetch_add(1, Ordering::Relaxed);
         // SAFETY: an open list; live buffers, ranges inside them.
+        if use_place_opt {
+            match crate::waits::plan_place_pre_copy(&self.dirty, false, opts) {
+                Some(barrier) => {
+                    // SAFETY: an open list.
+                    if unsafe { emit_global_barrier(&self.list, barrier) } {
+                        crate::waits::record_place_pre_emit();
+                    } else {
+                        // SAFETY: an open list.
+                        unsafe { wait_for_all(host, &self.list) };
+                    }
+                }
+                None => crate::waits::record_place_pre_elide(),
+            }
+        } else {
+            // SAFETY: an open list.
+            unsafe { wait_for_all(host, &self.list) };
+        }
+        // SAFETY: an open list; a live buffer, a range inside it.
         unsafe {
-            wait_for_all(host, &self.list);
             self.list.CopyBufferRegion(
                 &between,
                 0,
@@ -337,8 +424,21 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            wait_for_all(host, &self.list);
         }
+        if use_place_opt {
+            // SAFETY: an open list.
+            if unsafe { emit_global_barrier(&self.list, crate::waits::place_post_source_barrier()) }
+            {
+                crate::waits::record_place_post_src();
+            } else {
+                // SAFETY: an open list.
+                unsafe { wait_for_all(host, &self.list) };
+            }
+        } else {
+            // SAFETY: an open list.
+            unsafe { wait_for_all(host, &self.list) };
+        }
+        self.mark_dirty(crate::waits::DIRTY_COPY, crate::waits::DIRTY_COPY);
         Some(between)
     }
 

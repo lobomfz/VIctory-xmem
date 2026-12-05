@@ -288,7 +288,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 D3D12_RESOURCE_STATES(state as i32),
             );
             // SAFETY: an open list and a live texture.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            unsafe { list.list.barriers(&[barrier]) };
             before
         });
     if !new_source && before.is_none() {
@@ -314,6 +314,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     .CopyTextureRegion(&part(to, index), 0, 0, 0, &part(from, index), None);
             }
         }
+        list.mark_dirty(crate::waits::DIRTY_COPY, crate::waits::DIRTY_COPY);
         restore(list, source, before);
         return true;
     };
@@ -348,6 +349,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }
+    list.mark_dirty(crate::waits::DIRTY_COPY, crate::waits::DIRTY_COPY);
     list.keep(buffer);
     restore(list, source, before);
     true
@@ -551,6 +553,7 @@ pub(crate) fn twin_copy(
     crate::list::ensure_state(list, source, COPY_SOURCE);
     crate::list::ensure_state(list, placed, COPY_DEST);
     record_twin_parts(&list.list, &twin, &from.texture, &to.texture, &parts);
+    list.mark_dirty(crate::waits::DIRTY_COPY, crate::waits::DIRTY_COPY);
     for part in parts {
         list.note_gpu_written(placed, Some(part.2));
     }
@@ -1672,6 +1675,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    list.mark_dirty(crate::waits::DIRTY_COPY, 0);
 }
 
 impl Staging {

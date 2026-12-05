@@ -1027,6 +1027,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
+            list.mark_dirty(crate::waits::DIRTY_COMPUTE, crate::waits::DIRTY_COMPUTE);
             uav_barrier(l);
         };
         match role {
