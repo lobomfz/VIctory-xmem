@@ -106,6 +106,7 @@ pub mod ray_probe;
 mod rect;
 mod sampler;
 mod shader;
+mod semantic_relocation;
 pub mod shadow_mask;
 pub mod glass_dirt;
 pub mod glass_dither;
@@ -535,6 +536,12 @@ pub fn graphics_container(stage: &crate::native::GraphicsStage) -> Result<Vec<u8
     Ok(c)
 }
 
+/// Experimental semantic relocation scan for two audited title containers.
+pub fn semantic_relocation_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_SEMANTIC_RELOCATION").is_some_and(|v| v == "1"))
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
@@ -565,14 +572,30 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
-    let p = crate::spill::build(&native)?;
+    if semantic_relocation_on()
+        && let Some(candidate) = semantic_relocation::replacement(container, &native)
+    {
+        // Only accept a fully translated candidate. Unknown or refused forms
+        // continue through the unchanged ordinary translation.
+        if let Ok(shader) = translate_native(&c, &candidate) {
+            if cfg!(feature = "diagnostics") {
+                eprintln!("SEMANTIC_RELOCATION_TRANSLATED {}", blake3::hash(container).to_hex());
+            }
+            return Ok(shader);
+        }
+    }
+    translate_native(&c, &native)
+}
+
+fn translate_native(c: &Container, native: &NativeProgram) -> Result<HostShader, ShaderError> {
+    let p = crate::spill::build(native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let io = io::raise(&p, native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    emit(c, native, &p, &st, &io, &res)
 }
 
 /// [`emit`] with the same second tries as [`translate`] (first halves of

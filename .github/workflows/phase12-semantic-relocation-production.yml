@@ -1,0 +1,34 @@
+name: Semantic relocation production translator
+on:
+  push:
+    branches: [perf/phase12-semantic-relocation-production-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib semantic_relocation_admission_and_patch -- --nocapture
+      - run: cargo xtask policy
+  execute:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Production translator and exact generated heap oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          cargo test --locked --release -p victory-shader --lib semantic_relocation_translated_scan_oracle -- --nocapture --test-threads=1 2>&1 | tee scan.txt
+          test "$(grep -c '^SEMANTIC_RELOCATION_EXACT ' scan.txt)" = 7
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: semantic-relocation-production
+          path: scan.txt
