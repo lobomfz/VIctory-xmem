@@ -22,8 +22,30 @@ pub fn minutes() -> u64 {
 }
 
 /// The seconds from the title's first look at the input in which a benchmark
-/// run presses Enter, to get past the start screens.
-const ENTER_SECONDS: std::ops::Range<f64> = 5.0..65.0;
+/// run presses Enter, to get past the start screens. The taps also stop as
+/// soon as real content renders (see `start_screen`), so the window can be
+/// long: slow boots reach the start screen well past a minute.
+const ENTER_SECONDS: std::ops::Range<f64> = 5.0..300.0;
+
+/// The cumulative draw-call count the gpu side reports every presented frame.
+static DRAWN_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Draw calls since the previous report.
+static DRAWN_DELTA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Called by the gpu side every presented frame with the cumulative count.
+pub fn note_drawn_total(total: u64) {
+    let last = DRAWN_TOTAL.swap(total, std::sync::atomic::Ordering::Relaxed);
+    DRAWN_DELTA.store(
+        total.saturating_sub(last).min(u32::MAX as u64) as u32,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Whether the title still shows its trivial start screen: that draws about
+/// a dozen calls per frame, while menus and the world draw hundreds.
+fn start_screen() -> bool {
+    DRAWN_DELTA.load(std::sync::atomic::Ordering::Relaxed) < 100
+}
 
 /// Whether Enter is down at `seconds`: briefly, once a second.
 fn enter_down(seconds: f64) -> bool {
@@ -37,10 +59,19 @@ pub fn set_first_run() {
     FIRST_RUN.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether a benchmark or a first run holds Enter down now.
+/// Whether a plain play run taps Enter too: VICTORY_AUTO_ENTER=1.
+pub fn auto_enter() -> bool {
+    std::env::var("VICTORY_AUTO_ENTER").is_ok_and(|v| v == "1")
+}
+
+/// Whether a benchmark, a first run, or VICTORY_AUTO_ENTER=1 holds Enter
+/// down now: only while the title is still on its start screen.
 pub fn presses_enter() -> bool {
     static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    (running() || FIRST_RUN.load(std::sync::atomic::Ordering::Relaxed))
+    (running()
+        || auto_enter()
+        || FIRST_RUN.load(std::sync::atomic::Ordering::Relaxed))
+        && start_screen()
         && enter_down(
             SINCE
                 .get_or_init(std::time::Instant::now)
@@ -139,10 +170,10 @@ mod tests {
     }
 
     #[test]
-    fn enter_is_tapped_once_a_second_for_the_first_minute() {
+    fn enter_is_tapped_once_a_second_until_the_window_closes() {
         assert!(!enter_down(1.05));
-        assert!(enter_down(5.05) && !enter_down(5.5) && enter_down(64.1));
-        assert!(!enter_down(65.05));
+        assert!(enter_down(5.05) && !enter_down(5.5) && enter_down(65.05) && enter_down(299.05));
+        assert!(!enter_down(300.05));
     }
 
     #[test]
