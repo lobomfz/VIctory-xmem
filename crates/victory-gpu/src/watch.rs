@@ -986,6 +986,78 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
     crate::inplace::shown_elsewhere(at / BLOCK * BLOCK, at.saturating_add(len))
 }
 
+/// Conservative reservation-boundary hints for grouped write-watch queries.
+// These hints only split existing runs, never certify an allocation or a
+// clean page. Unknown, stale or partial hints retain the kernel fallback.
+static WATCH_RESERVATIONS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+static WATCH_RESERVATIONS_PRESENT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn remove_watch_hints(map: &mut BTreeMap<usize, usize>, first: usize, last: usize) {
+    // At most one earlier non-overlapping reservation can intersect.
+    let before = map.range(..first).next_back()
+        .and_then(|(&start, &end)| (end > first).then_some(start));
+    if let Some(start) = before {
+        map.remove(&start);
+    }
+    let inside: Vec<_> = map.range(first..last).map(|(&start, _)| start).collect();
+    for start in inside {
+        map.remove(&start);
+    }
+}
+
+/// Record the full tracked pages of a newly reserved MEM_WRITE_WATCH range.
+pub fn title_memory_watched(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Release;
+    let Some(end) = at.checked_add(len) else { return };
+    let (first, last) = (at.div_ceil(PAGE), end / PAGE);
+    if first >= last {
+        return;
+    }
+    let mut hints = WATCH_RESERVATIONS.write().unwrap_or_else(|e| e.into_inner());
+    remove_watch_hints(&mut hints, first, last);
+    hints.insert(first, last);
+    WATCH_RESERVATIONS_PRESENT.store(true, Release);
+}
+
+/// Discard reservation hints before freeing memory, without changing guard state.
+pub fn forget_watch_hints(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    if !WATCH_RESERVATIONS_PRESENT.load(Acquire) {
+        return;
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len.max(1)).div_ceil(PAGE));
+    if first >= last {
+        return;
+    }
+    let mut hints = WATCH_RESERVATIONS.write().unwrap_or_else(|e| e.into_inner());
+    remove_watch_hints(&mut hints, first, last);
+    WATCH_RESERVATIONS_PRESENT.store(!hints.is_empty(), Release);
+}
+
+fn watch_reservation_cut(
+    pieces: &[(usize, usize)],
+    hints: &BTreeMap<usize, usize>,
+) -> Option<usize> {
+    let first = pieces.first()?.0;
+    let (_, &end) = hints.range(..=first).next_back()?;
+    if first >= end || pieces.last()?.0 < end {
+        return None;
+    }
+    // A piece crossing the boundary still takes the existing fallback.
+    // Only partition whole pieces, and never merge previously separate runs.
+    let cut = pieces.partition_point(|p| p.0 < end);
+    (cut > 0 && cut < pieces.len()).then_some(cut)
+}
+
+fn known_watch_cut(pieces: &[(usize, usize)]) -> Option<usize> {
+    if !WATCH_RESERVATIONS_PRESENT.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let hints = WATCH_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
+    watch_reservation_cut(pieces, &hints)
+}
+
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`]. Adds what was
@@ -995,19 +1067,53 @@ fn ask_run(
     asked: &mut Vec<(usize, usize)>,
     written: &mut Vec<(usize, u16)>,
 ) {
-    if pieces.len() < 2 {
-        return;
+    ask_run_with(pieces, asked, written, &mut kernel_written, &mut known_watch_cut);
+}
+
+fn ask_run_with(
+    pieces: &[(usize, usize)],
+    asked: &mut Vec<(usize, usize)>,
+    written: &mut Vec<(usize, u16)>,
+    query: &mut impl FnMut(usize, usize) -> Option<Vec<(usize, u16)>>,
+    hint: &mut impl FnMut(&[(usize, usize)]) -> Option<usize>,
+) {
+    // Keep the original left-to-right query order without an unbounded
+    // recursive stack when many small, adjacent reservations are known.
+    let mut pending = Vec::new();
+    let mut current = pieces;
+    let mut check_hint = true;
+    loop {
+        if current.len() >= 2 {
+            let cut = if check_hint {
+                hint(current).filter(|&cut| cut > 0 && cut < current.len())
+            } else {
+                None
+            };
+            let mut split = true;
+            if cut.is_none() {
+                let first = current[0].0;
+                let last = current.iter().map(|p| p.1).max().unwrap_or(first);
+                if let Some(pages) = query(first, last) {
+                    written.extend(pages);
+                    asked.push((first, last));
+                    split = false;
+                }
+            }
+            if split {
+                let (a, b) = current.split_at(cut.unwrap_or(current.len() / 2));
+                pending.push((b, check_hint));
+                current = a;
+                // A known cut puts all left starts in the same reservation.
+                // Its kernel query (and any fallback subdivisions) need no
+                // repeated reservation lookup. Hints never certify success.
+                check_hint &= cut.is_none();
+                continue;
+            }
+        }
+        let Some((next, check)) = pending.pop() else { break };
+        current = next;
+        check_hint = check;
     }
-    let first = pieces[0].0;
-    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-    if let Some(pages) = kernel_written(first, last) {
-        written.extend(pages);
-        asked.push((first, last));
-        return;
-    }
-    let (a, b) = pieces.split_at(pieces.len() / 2);
-    ask_run(a, asked, written);
-    ask_run(b, asked, written);
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -2832,6 +2938,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    forget_watch_hints(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -2860,6 +2967,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    forget_watch_hints(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
@@ -3189,6 +3297,138 @@ mod parts_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reservation_fixture(use_hints: bool) -> (Vec<(usize, usize)>, Vec<(usize, u16)>, usize) {
+        let hints = BTreeMap::from([(0, 16), (16, 32), (32, 48), (48, 64)]);
+        let pieces: Vec<_> = (0..64).step_by(2).map(|p| (p, p + 1)).collect();
+        let mut asked = Vec::new();
+        let mut written = Vec::new();
+        let mut queries = 0;
+        let mut query = |first, last| {
+            queries += 1;
+            let (_, &end) = hints.range(..=first).next_back()?;
+            (last <= end).then(|| (first..last).map(|p| (p, 1)).collect())
+        };
+        let mut hint = |pieces: &[(usize, usize)]| {
+            if use_hints { watch_reservation_cut(pieces, &hints) } else { None }
+        };
+        ask_run_with(&pieces, &mut asked, &mut written, &mut query, &mut hint);
+        (asked, written, queries)
+    }
+
+    #[test]
+    fn write_watch_reservation_hints_keep_kernel_fallback() {
+        let a = reservation_fixture(false);
+        let b = reservation_fixture(true);
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, b.1);
+        assert_eq!((a.2, b.2), (7, 4));
+        let hints = BTreeMap::from([(0, 16), (16, 32), (32, 48), (48, 64)]);
+        let pieces: Vec<_> = (0..64).step_by(2).map(|p| (p, p + 1)).collect();
+        let mut calls = 0;
+        let mut asked = Vec::new();
+        let mut written = Vec::new();
+        ask_run_with(&pieces, &mut asked, &mut written,
+            &mut |first, last| {
+                let (_, &end) = hints.range(..=first).next_back()?;
+                (last <= end).then(Vec::new)
+            },
+            &mut |pieces| {
+                calls += 1;
+                watch_reservation_cut(pieces, &hints)
+            });
+        assert_eq!(calls, 4, "one lookup per reservation, not per subtree");
+        assert_eq!(asked, a.0);
+        let mut hints = BTreeMap::from([(10, 20), (20, 30), (40, 50)]);
+        remove_watch_hints(&mut hints, 15, 21);
+        assert_eq!(hints, BTreeMap::from([(40, 50)]));
+        // Unknown/partial hints cannot produce a positive write-watch answer.
+        let mut asked = Vec::new();
+        let mut written = Vec::new();
+        ask_run_with(&[(40, 49), (49, 55)], &mut asked, &mut written,
+            &mut |_, _| None, &mut |pieces| watch_reservation_cut(pieces, &hints));
+        assert!(asked.is_empty() && written.is_empty());
+    }
+
+    #[test]
+    #[ignore = "native Windows write-watch kernel timing"]
+    fn write_watch_reservation_native_benchmark() {
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // Reserve an address window, then create two independent watched
+        // allocations with an unmapped gap. No title assets or device needed.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE,
+            windows_sys::Win32::System::Memory::PAGE_NOACCESS) } as usize;
+        assert_ne!(at, 0);
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+        for offset in [0, 4 * PAGE] {
+            let got = unsafe { VirtualAlloc((at + offset) as *const _, 2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+            assert_eq!(got, at + offset);
+        }
+        let first = at / PAGE;
+        title_memory_watched(at, 2 * PAGE);
+        title_memory_watched(at + 4 * PAGE, 2 * PAGE);
+        let pieces = [(first, first + 1), (first + 1, first + 2),
+                      (first + 4, first + 5), (first + 5, first + 6)];
+        let expected = vec![(first, 1u16), (first + 1, 1), (first + 4, 1), (first + 5, 1)];
+        let _hold = Asking::hold(first, first + 6);
+        let mut samples = [Vec::new(), Vec::new()];
+        for block in 0..8 {
+            let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+            for arm in order {
+                let mut elapsed = 0u128;
+                for _ in 0..32 {
+                    for &(page, _) in &expected {
+                        // SAFETY: committed pages owned by this test.
+                        unsafe { ((page * PAGE) as *mut u8).write_volatile(1) };
+                    }
+                    let mut asked = Vec::new();
+                    let mut written = Vec::new();
+                    let mut queries = 0;
+                    let mut query = |first, last| {
+                        queries += 1;
+                        kernel_written(first, last)
+                    };
+                    let mut hint = |pieces: &[(usize, usize)]| {
+                        if arm == 1 { known_watch_cut(pieces) } else { None }
+                    };
+                    let started = std::time::Instant::now();
+                    ask_run_with(&pieces, &mut asked, &mut written, &mut query, &mut hint);
+                    elapsed += started.elapsed().as_nanos();
+                    assert_eq!(asked, [(first, first + 2), (first + 4, first + 6)]);
+                    assert_eq!(written, expected);
+                    assert_eq!(queries, if arm == 0 { 3 } else { 2 });
+                }
+                samples[arm].push(elapsed);
+            }
+        }
+        for offset in [0, 4 * PAGE] {
+            forget_watch_hints(at + offset, 2 * PAGE);
+            assert_ne!(unsafe { VirtualFree((at + offset) as *mut _, 0, MEM_RELEASE) }, 0);
+        }
+        eprintln!("WRITE_WATCH_NATIVE_BENCH kernel_queries=3 -> 2 base_ns={:?} candidate_ns={:?}", samples[0], samples[1]);
+    }
+
+    #[test]
+    #[ignore = "synthetic reservation planner benchmark; not kernel timing"]
+    fn write_watch_reservation_hint_benchmark() {
+        let mut samples = [Vec::new(), Vec::new()];
+        let expected = reservation_fixture(false);
+        for block in 0..8 {
+            let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+            for arm in order {
+                let started = std::time::Instant::now();
+                for _ in 0..2000 {
+                    let result = std::hint::black_box(reservation_fixture(arm == 1));
+                    assert_eq!(result.0, expected.0);
+                    assert_eq!(result.1, expected.1);
+                    assert_eq!(result.2, if arm == 0 { 7 } else { 4 });
+                }
+                samples[arm].push(started.elapsed().as_nanos());
+            }
+        }
+        eprintln!("WRITE_WATCH_HINT_BENCH simulated_queries=7 -> 4 base_ns={:?} candidate_ns={:?}", samples[0], samples[1]);
+    }
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
