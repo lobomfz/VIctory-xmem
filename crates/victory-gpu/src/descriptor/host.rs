@@ -2072,6 +2072,19 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     unsafe { host.device.CreateSampler(&desc, at) };
 }
 
+/// `VICTORY_KEEP_SHOWN=1`: upstream #503's behaviour — a waiting slot
+/// keeps the texture it shows whatever the room. 0 (default): it keeps
+/// it only while the pool has room, as before #503 (crisper textures,
+/// fewer alive textures, but neutral flashes where the room runs out).
+fn keep_shown() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").as_deref() == Ok("1")) {
+        true
+    } else {
+        crate::resource::room_lately()
+    }
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -2705,7 +2718,7 @@ impl HostHeap {
             let old = view_at(shown as u32, (shown >> 32) as u32);
             let kept = old.is_some_and(|old| match kin(&old, &view) {
                 Kin::Same => true,
-                kin => kin.kept(KEEP_SHOWN),
+                    kin => keep_shown() && kin.kept(KEEP_SHOWN),
             });
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
@@ -3299,7 +3312,7 @@ impl HostHeap {
         };
         let kin = kin(&old, &new);
         if !is_texture_view(&old)
-            || !(kin == Kin::Same || kin.kept(KEEP_SHOWN))
+            || !(kin == Kin::Same || keep_shown() && kin.kept(KEEP_SHOWN))
         {
             return false;
         }
@@ -3618,7 +3631,7 @@ impl HostHeap {
                 // And of another texture that can stand for it: black, then
                 // grey for a frame or two is what popped.
                 if is_texture_view(&old) {
-                    let kept = kin.kept(KEEP_SHOWN);
+                    let kept = keep_shown() && kin.kept(KEEP_SHOWN);
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -3651,7 +3664,7 @@ impl HostHeap {
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let kept = old.is_some_and(|old| match kin(&old, &view) {
                     Kin::Same => true,
-                    kin => kin.kept(KEEP_SHOWN),
+                kin => keep_shown() && kin.kept(KEEP_SHOWN),
                 });
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
