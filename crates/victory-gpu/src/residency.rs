@@ -5,7 +5,7 @@
 //! has, 641835a4 to e94d277a, is not done here.)
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const GIB: u64 = 1 << 30;
+pub(crate) use crate::texture_policy::prefetch_limit;
 
 // The texture sweep may run for seconds inside a single submitted frame.
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
@@ -41,22 +41,13 @@ pub(crate) fn admit_texture_pass() -> bool {
     !upload_refused()
 }
 
-/// A soft per-frame admission limit. A single texture can cross it. The
-/// queue retains unserved slots so they can be retried on later frames.
-pub(crate) fn prefetch_limit(bytes: u64, limited: bool, staging: u64) -> u64 {
-    if limited && staging >= GIB {
-        bytes.min(64 << 20)
-    } else {
-        bytes
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
+        const GIB: u64 = 1 << 30;
         assert_eq!(prefetch_limit(512 << 20, true, GIB), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, GIB - 1), 512 << 20);
         assert_eq!(prefetch_limit(512 << 20, false, 2 * GIB), 512 << 20);

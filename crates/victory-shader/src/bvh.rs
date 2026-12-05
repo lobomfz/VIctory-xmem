@@ -78,29 +78,28 @@
 //! ray exactly through an edge (here: a hit in both triangles of the edge).
 
 /// The result dword for a box the ray misses, or a child that is not there.
-pub(crate) const NONE: u32 = 0xffff_ffff;
+pub const NONE: u32 = 0xffff_ffff;
 
 /// The node's vertices that make triangle 0-3, by the triangle's own
 /// vertex numbers 0-2.
-pub(crate) const TRIANGLE_VERTICES: [[u32; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]];
+pub const TRIANGLE_VERTICES: [[u32; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]];
 
 /// Descriptor dword 1: boxes are returned nearest first.
-pub(crate) const BOX_SORT: u32 = 1 << 31;
+pub const BOX_SORT: u32 = 1 << 31;
 /// Descriptor dword 3: triangles return the numerators of I and J (clear:
 /// a triangle id and a hit status, which nothing here produces).
-pub(crate) const RETURN_BARYCENTRICS: u32 = 1 << 24;
+pub const RETURN_BARYCENTRICS: u32 = 1 << 24;
 /// Descriptor dword 3, bits 31:28: the descriptor's type, a ray-tracing
 /// structure.
-pub(crate) const DESCRIPTOR_TYPE: u32 = 8;
+pub const DESCRIPTOR_TYPE: u32 = 8;
 /// Descriptor dword 3: the high bits of the last node the descriptor spans,
 /// counted in 64-byte nodes from its base (the low 32 are dword 2). Past it
 /// the instruction returns [`NONE`] for a pointer of any kind.
-pub(crate) const SIZE_HIGH: u32 = 0x3ff;
+pub const SIZE_HIGH: u32 = 0x3ff;
 
-#[cfg(test)]
 /// The ray as the instruction takes it.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Ray {
+pub struct Ray {
     pub extent: f32,
     pub origin: [f32; 3],
     pub direction: [f32; 3],
@@ -108,9 +107,7 @@ pub(crate) struct Ray {
     pub inverse: [f32; 3],
 }
 
-#[cfg(test)]
 impl Ray {
-    #[cfg(test)]
     /// A ray with the inverse direction a program computes by division.
     pub fn new(origin: [f32; 3], direction: [f32; 3], extent: f32) -> Self {
         Self {
@@ -122,26 +119,23 @@ impl Ray {
     }
 }
 
-#[cfg(test)]
 /// The kind of the node a pointer names.
-pub(crate) fn kind(pointer: u64) -> u32 {
+pub fn kind(pointer: u64) -> u32 {
     (pointer & 7) as u32
 }
 
-#[cfg(test)]
 /// The byte address of the node `pointer` names, for a descriptor whose
 /// first two dwords are `word0` and `word1`.
-pub(crate) fn node_address(word0: u32, word1: u32, pointer: u64) -> u64 {
+pub fn node_address(word0: u32, word1: u32, pointer: u64) -> u64 {
     let base = (u64::from(word1 & 0xff) << 32 | u64::from(word0)) << 8;
     base.wrapping_add((pointer >> 3) << 6)
 }
 
-#[cfg(test)]
 /// What the instruction returns for the node at `words` (its first 28
 /// dwords; a 64-byte node's dwords 16-27 are not read) named by a pointer
 /// of this `kind`, with box sorting as `sort` says and the triangle return
 /// mode set.
-pub(crate) fn intersect(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool) -> [u32; 4] {
+pub fn intersect(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool) -> [u32; 4] {
     match kind & 7 {
         4 => boxes(&children(words), &boxes16(words), ray, sort),
         5 => boxes(&children(words), &boxes32(words), ray, sort),
@@ -153,15 +147,13 @@ pub(crate) fn intersect(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool) -> 
     }
 }
 
-#[cfg(test)]
 /// A box node's four child pointers.
-pub(crate) fn children(words: &[u32; 28]) -> [u32; 4] {
+pub fn children(words: &[u32; 28]) -> [u32; 4] {
     [words[0], words[1], words[2], words[3]]
 }
 
-#[cfg(test)]
 /// The four boxes of a 16-bit box node: minimum x y z, maximum x y z.
-pub(crate) fn boxes16(words: &[u32; 28]) -> [[f32; 6]; 4] {
+pub fn boxes16(words: &[u32; 28]) -> [[f32; 6]; 4] {
     std::array::from_fn(|b| {
         std::array::from_fn(|k| {
             let half = 6 * b + k;
@@ -170,9 +162,8 @@ pub(crate) fn boxes16(words: &[u32; 28]) -> [[f32; 6]; 4] {
     })
 }
 
-#[cfg(test)]
 /// The four boxes of a 32-bit box node.
-pub(crate) fn boxes32(words: &[u32; 28]) -> [[f32; 6]; 4] {
+pub fn boxes32(words: &[u32; 28]) -> [[f32; 6]; 4] {
     std::array::from_fn(|b| std::array::from_fn(|k| f32::from_bits(words[4 + 6 * b + k])))
 }
 
@@ -184,10 +175,9 @@ pub(crate) fn vertex_map(k: u32) -> u32 {
     v[0] | v[1] << 4 | v[2] << 8
 }
 
-#[cfg(test)]
 /// The vertices of triangle `k` (0-3) of a triangle node in the node's
 /// order, and which of them barycentric I and J weigh.
-pub(crate) fn triangle_vertices(words: &[u32; 28], k: u32) -> ([[f32; 3]; 3], u32, u32) {
+pub fn triangle_vertices(words: &[u32; 28], k: u32) -> ([[f32; 3]; 3], u32, u32) {
     let id = words[15] >> (8 * k);
     let vertices = [0, 1, 2].map(|n| {
         let vertex = (vertex_map(k) >> (4 * n) & 0xf) as usize;
@@ -196,11 +186,10 @@ pub(crate) fn triangle_vertices(words: &[u32; 28], k: u32) -> ([[f32; 3]; 3], u3
     (vertices, id & 3, id >> 2 & 3)
 }
 
-#[cfg(test)]
 /// The box test: child pointers of the boxes the ray enters, `NONE` for
 /// the others; sorted by entry distance when `sort`, in child order
 /// otherwise.
-pub(crate) fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) -> [u32; 4] {
+pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) -> [u32; 4] {
     // An infinite inverse (a direction component of 0) would turn an
     // origin exactly on a box's face into a NaN. (Maximum then minimum, as
     // the emitted code: a NaN becomes the lower bound, where `clamp` would
@@ -248,7 +237,6 @@ pub(crate) fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort:
 /// The exchanges of the sorting network, in the instruction's order.
 pub(crate) const SORT: [(usize, usize); 5] = [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)];
 
-#[cfg(test)]
 /// The triangle test: the hit distance's numerator, the denominator, and
 /// the numerators of the weights of vertices `i` and `j`; on a miss the
 /// numerator is an infinity with the denominator's sign.
@@ -256,7 +244,7 @@ pub(crate) const SORT: [(usize, usize); 5] = [(0, 2), (1, 3), (0, 1), (2, 3), (1
 /// axis, and the signs of the three edge functions decide, so a ray
 /// between two triangles that share an edge cannot miss both. Any NaN
 /// misses, and so does a triangle seen edge-on.
-pub(crate) fn triangle(p: &[[f32; 3]; 3], i: u32, j: u32, ray: &Ray) -> [f32; 4] {
+pub fn triangle(p: &[[f32; 3]; 3], i: u32, j: u32, ray: &Ray) -> [f32; 4] {
     let d = ray.direction;
     let size = d.map(f32::abs);
     // The largest axis, and the other two in an order that keeps the
@@ -310,9 +298,8 @@ pub(crate) fn triangle(p: &[[f32; 3]; 3], i: u32, j: u32, ray: &Ray) -> [f32; 4]
     [t, det, weight(i), weight(j)]
 }
 
-#[cfg(test)]
 /// A 16-bit float as a 32-bit one (exact).
-pub(crate) fn half_to_f32(h: u16) -> f32 {
+pub fn half_to_f32(h: u16) -> f32 {
     let sign = u32::from(h >> 15) << 31;
     let (exponent, mantissa) = (u32::from(h >> 10 & 0x1f), u32::from(h & 0x3ff));
     let bits = match exponent {

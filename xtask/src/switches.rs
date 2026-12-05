@@ -2,9 +2,10 @@
 //!
 //! A switch is read through a string literal of its whole name
 //! (`std::env::var("VICTORY_X")`, `crate::switch::on("VICTORY_X")`,
-//! `crate::ab::pick("VICTORY_X")`). The launcher also reads switches through
-//! braced shell parameter expansions in run.sh. xtask's own files are left
-//! out of the search: this module's tests name switches of their own.
+//! `crate::ab::pick("VICTORY_X")`), so a name the Markdown files give must
+//! appear quoted in a Rust file or as a parameter expansion in a shell script.
+//! xtask's own files are left out of the Rust search: these tests name switches
+//! of their own.
 
 use std::collections::BTreeSet;
 
@@ -29,28 +30,37 @@ fn names(text: &str) -> BTreeSet<String> {
     found
 }
 
-/// Recognize the launcher's braced reads, including its default-value form.
-/// This is a textual check like the Rust literal check, not a shell parser.
+/// Recognize whole shell parameter names, not mentions in comment lines.
 fn shell_reads(source: &str, name: &str) -> bool {
-    source
-        .lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .flat_map(|line| line.split("${").skip(1))
-        .filter_map(|tail| tail.strip_prefix(name))
-        .any(|tail| tail.starts_with('}') || tail.starts_with(":-"))
+    let braced = format!("${{{name}");
+    let plain = format!("${name}");
+    source.lines().filter(|line| !line.trim_start().starts_with('#')).any(|line| {
+        line.match_indices(braced.as_str()).any(|(at, token)| {
+            let tail = &line[at + token.len()..];
+            !line[..at].ends_with('\\')
+                && (tail.starts_with('}')
+                    || tail.strip_prefix(':').unwrap_or(tail).starts_with(['-', '+', '?', '=']))
+        }) || line.match_indices(plain.as_str()).any(|(at, token)| {
+            !line[..at].ends_with('\\')
+                && !line[at + token.len()..].starts_with(|ch: char| {
+                    ch.is_ascii_alphanumeric() || ch == '_'
+                })
+        })
+    })
 }
 
-/// The documented names absent from both Rust literals and launcher reads.
+/// The documented names absent from Rust string literals and shell expansions.
 fn unread<'a>(
     documented: &'a BTreeSet<String>,
     sources: &[String],
-    launcher: &str,
+    scripts: &[String],
 ) -> Vec<&'a str> {
     documented
         .iter()
         .filter(|name| {
             let quoted = format!("\"{name}\"");
-            !sources.iter().any(|s| s.contains(&quoted)) && !shell_reads(launcher, name)
+            !sources.iter().any(|s| s.contains(&quoted))
+                && !scripts.iter().any(|s| shell_reads(s, name))
         })
         .map(String::as_str)
         .collect()
@@ -78,12 +88,12 @@ fn documented_switches_are_read() {
         !documented.is_empty(),
         "no VICTORY_* names found in the Markdown files"
     );
-    let launcher = if files.iter().any(|path| path == "run.sh") {
-        std::fs::read_to_string(root.join("run.sh")).expect("read launcher")
-    } else {
-        String::new()
-    };
-    let dead = unread(&documented, &sources, &launcher);
+    let scripts: Vec<String> = files
+        .iter()
+        .filter(|p| p.ends_with(".sh") && !p.starts_with("xtask/"))
+        .filter_map(read)
+        .collect();
+    let dead = unread(&documented, &sources, &scripts);
     let report: Vec<String> = dead
         .iter()
         .map(|name| {
@@ -97,7 +107,7 @@ fn documented_switches_are_read() {
         .collect();
     assert!(
         dead.is_empty(),
-        "switches the documents name but no Rust source or launcher reads: {}",
+        "switches the documents name but no Rust or shell source reads: {}",
         report.join("; ")
     );
 }
@@ -120,7 +130,24 @@ fn a_longer_name_does_not_read_a_shorter_one() {
         "std::env::var_os(\"VICTORY_LATE_WAITS\")".to_owned(),
         "on(\"VICTORY_WIDE_BACK\")".to_owned(),
     ];
-    assert_eq!(unread(&documented, &sources, ""), ["VICTORY_LATE_WAIT"]);
+    assert_eq!(unread(&documented, &sources, &[]), ["VICTORY_LATE_WAIT"]);
+}
+
+#[test]
+fn shell_expansions_read_whole_names_only() {
+    let documented = names("VICTORY_A VICTORY_B VICTORY_C VICTORY_D VICTORY_E VICTORY_F");
+    let scripts = [r#"
+        if [ "${VICTORY_A:-0}" = 1 ]; then
+            echo "$VICTORY_B" "\${VICTORY_C}"
+            echo "${VICTORY_D_LONG:-0}" "$VICTORY_D_LONG"
+            # echo "${VICTORY_E:-0}"
+            echo "${VICTORY_F}"
+        fi
+    "#.to_owned()];
+    assert_eq!(
+        unread(&documented, &[], &scripts),
+        ["VICTORY_C", "VICTORY_D", "VICTORY_E"]
+    );
 }
 
 #[test]
@@ -138,7 +165,7 @@ fn launcher_reads_whole_switches_without_counting_comment_only_lines() {
         fi
     "#;
     assert_eq!(
-        unread(&documented, &[], launcher),
+        unread(&documented, &[], &[launcher.to_owned()]),
         ["VICTORY_ASSIGNED", "VICTORY_GPU", "VICTORY_UNUSED"]
     );
 }

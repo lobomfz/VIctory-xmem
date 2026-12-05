@@ -1,0 +1,41 @@
+#!/usr/bin/env sh
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+MANIFEST="$ROOT/Cargo.toml"
+
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    TARGET_DIR="$CARGO_TARGET_DIR"
+else
+    TARGET_DIR="$ROOT/target"
+fi
+
+BIN="$TARGET_DIR/release/victory-bench"
+if [ ! -x "$BIN" ] && [ -x "$BIN.exe" ]; then
+    BIN="$BIN.exe"
+fi
+
+for arg in "$@"; do
+    if [ "$arg" = "--offline" ]; then
+        export CARGO_NET_OFFLINE=true
+    fi
+done
+
+if [ "${BENCH_NO_BUILD:-0}" != "1" ]; then
+    if [ "${BENCH_CARGO_QUIET:-0}" = "1" ]; then
+        cargo build --quiet --release -p victory-benchmark-suite --manifest-path "$MANIFEST"
+    else
+        cargo build --release -p victory-benchmark-suite --manifest-path "$MANIFEST"
+    fi
+fi
+
+if [ -x "$TARGET_DIR/release/victory-bench" ]; then
+    BIN="$TARGET_DIR/release/victory-bench"
+elif [ -x "$TARGET_DIR/release/victory-bench.exe" ]; then
+    BIN="$TARGET_DIR/release/victory-bench.exe"
+else
+    echo "error: built binary not found under $TARGET_DIR/release/" >&2
+    exit 1
+fi
+
+exec "$BIN" --repo-root "$ROOT" "$@"

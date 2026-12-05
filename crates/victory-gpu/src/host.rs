@@ -907,7 +907,8 @@ fn create() -> windows::core::Result<Host> {
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
         // address and instruction) instead of a GPU fault and driver reset.
-        if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP") {
+        let bench_warp = cfg!(test) && std::env::var_os("BENCH_RTBENCH_USE_WARP").is_some_and(|v| v == "1");
+        if bench_warp || (cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP")) {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
@@ -3742,6 +3743,8 @@ mod place;
 pub(crate) mod rec;
 #[cfg(test)]
 mod rtbench;
+#[cfg(test)]
+mod benchmark_rtbench;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rtstamps;
 mod send;

@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.20)
+project(victory_portable_gpu LANGUAGES CXX)
+find_package(Vulkan REQUIRED)
+add_executable(victory-vk-bench src/main.cpp)
+target_compile_features(victory-vk-bench PRIVATE cxx_std_17)
+target_link_libraries(victory-vk-bench PRIVATE Vulkan::Vulkan)
+if(MSVC)
+	target_compile_options(victory-vk-bench PRIVATE /W4 /EHsc)
+else()
+	target_compile_options(victory-vk-bench PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# Opt-in actual renderer gate; never a dependency of the original Rust CPU suite.
+option(BENCH_ENABLE_VULKAN_SELFTEST "Run real positive and negative Vulkan controls via CTest" OFF)
+set(BENCH_VULKAN_SELFTEST_MODE "auto" CACHE STRING "auto, hardware, or software")
+if(BENCH_ENABLE_VULKAN_SELFTEST)
+	find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+	enable_testing()
+	add_test(NAME victory_vulkan_controls COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ci_smoke.py"
+		--runner "$<TARGET_FILE:victory-vk-bench>" --mode "${BENCH_VULKAN_SELFTEST_MODE}")
+	set_tests_properties(victory_vulkan_controls PROPERTIES TIMEOUT 65)
+endif()

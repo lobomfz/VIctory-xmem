@@ -1,4 +1,5 @@
 use super::*;
+use super::residency_policy::{Move, RUN, next_budget, runs};
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -13,7 +14,6 @@ const PROBATION: u8 = 10;
 const WARM: u8 = 2;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
-const RUN: usize = 16;
 /// Default of [`wave`]: a pass every second tick (400 ms). Every fifth
 /// (one a second) left hot pages waiting up to a second for their move.
 const WAVE: u64 = 2;
@@ -182,17 +182,6 @@ pub(crate) fn present_interval(interval: Duration) {
     // Long gaps also include paused or occluded windows.
     if us < 250_000 {
         PRESENT_US.fetch_max(us, Ordering::Relaxed);
-    }
-}
-
-fn next_budget(pages: usize, maximum: usize, move_us: u64, interval_us: u64) -> usize {
-    let minimum = RUN.min(maximum);
-    if move_us > 2_000 || move_us > 500 && interval_us > 50_000 {
-        (pages / 2).max(minimum)
-    } else if move_us < 1_000 && (1..=40_000).contains(&interval_us) {
-        (pages + (pages / 8).max(1)).min(maximum)
-    } else {
-        pages
     }
 }
 
@@ -540,31 +529,6 @@ fn strike(paged: &Paged, index: usize) {
         Ordering::Release,
     );
     count(STRUCK, 1);
-}
-
-struct Move {
-    id: usize,
-    index: usize,
-    weight: u8,
-}
-
-fn runs(mut moves: Vec<Move>, most: usize) -> Vec<(usize, usize, usize)> {
-    if most == 0 {
-        return Vec::new();
-    }
-    if moves.len() > most {
-        moves.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
-        moves.truncate(most);
-    }
-    moves.sort_unstable_by_key(|m| (m.id, m.index));
-    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
-    for m in moves {
-        match runs.last_mut() {
-            Some((id, first, n)) if *id == m.id && *first + *n == m.index && *n < RUN => *n += 1,
-            _ => runs.push((m.id, m.index, 1)),
-        }
-    }
-    runs
 }
 
 fn govern() {
