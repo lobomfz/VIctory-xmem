@@ -1,0 +1,187 @@
+//! Explicitly owner-published, immutable vertex/index geometry. No inferred
+//! immutability from storage completion, virtual addresses or write-watch.
+#![allow(dead_code)] // experimental owner API; title family not admitted yet
+use crate::host::{Host, HostList};
+use std::collections::BTreeMap;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::DXGI_SAMPLE_DESC};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct Token(u64);
+
+/// Backing allocation identity, not a title virtual address; aliases must
+/// carry the same allocation ID and backing-relative offsets.
+#[derive(Clone, Copy)]
+pub(crate) struct Span {
+    pub(crate) allocation: u64,
+    pub(crate) start: u64,
+    pub(crate) len: u64,
+}
+impl Span {
+    fn end(self) -> Option<u64> { self.start.checked_add(self.len) }
+    fn overlaps(self, other: Self) -> bool {
+        self.allocation == other.allocation && self.start < other.end().unwrap_or(u64::MAX)
+            && other.start < self.end().unwrap_or(u64::MAX)
+    }
+}
+pub(crate) struct Generation {
+    span: Span,
+    resource: ID3D12Resource,
+    charged: u64,
+    live: Arc<AtomicU64>,
+}
+impl Drop for Generation {
+    fn drop(&mut self) { self.live.fetch_sub(self.charged, Ordering::AcqRel); }
+}
+
+/// Mutated only by the explicit streaming owner. Published generations
+/// never change. The normal Shadow refresh path remains the fallback.
+pub(crate) struct GeometryGenerations {
+    next: u64,
+    budget: u64,
+    live: Arc<AtomicU64>,
+    entries: BTreeMap<Token, Arc<Generation>>,
+}
+impl GeometryGenerations {
+    pub(crate) fn new(budget: u64) -> Self {
+        Self { next: 1, budget, live: Arc::new(AtomicU64::new(0)), entries: BTreeMap::new() }
+    }
+
+    /// The caller transfers an owned immutable byte snapshot, not an
+    /// unprotected title pointer. A new generation is published only after
+    /// its single copy has landed. This first version waits at publication;
+    /// do not call it from an active title submission/translation lock.
+    pub(crate) fn publish(&mut self, host: &Host, span: Span, bytes: Vec<u8>) -> Option<Token> {
+        if span.len == 0 || span.end().is_none() || span.len != bytes.len() as u64
+            || self.entries.values().any(|g| g.span.overlaps(span)) { return None; }
+        let charged = span.len.checked_add(65535)? & !65535;
+        if self.live.load(Ordering::Acquire).checked_add(charged)? > self.budget { return None; }
+        let token = Token(self.next);
+        let next = self.next.checked_add(1)?;
+        let (upload, ptr) = host.upload_buffer(span.len)?;
+        if ptr.is_null() { return None; }
+        let heap = D3D12_HEAP_PROPERTIES { Type:D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension:D3D12_RESOURCE_DIMENSION_BUFFER, Width:span.len, Height:1,
+            DepthOrArraySize:1, MipLevels:1, SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        unsafe {
+            host.device.CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,None,&mut resource).ok()?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(),ptr,bytes.len());
+            upload.Unmap(0,None);
+        }
+        let resource = resource?;
+        let list = host.new_list().ok()?;
+        list.keep(&upload); list.keep(&resource);
+        unsafe {
+            list.list.CopyBufferRegion(&resource,0,&upload,0,span.len);
+            list.list.ResourceBarrier(&[crate::host::transition(&resource,
+                D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_GENERIC_READ)]);
+        }
+        list.close(); host.execute(&[&list]);
+        unsafe { host.device.GetDeviceRemovedReason().ok()?; }
+        self.live.fetch_add(charged,Ordering::AcqRel);
+        self.entries.insert(token,Arc::new(Generation{span,resource,charged,live:self.live.clone()}));
+        self.next=next;
+        Some(token)
+    }
+
+    /// Resolve only a current token and in-range read. The list retains the
+    /// generation until its final fence/reset even after owner invalidation.
+    pub(crate) fn bind_read(&self, list: &HostList, token: Token, offset: u64, len: u64) -> Option<u64> {
+        let g = self.entries.get(&token)?;
+        if len == 0 || offset.checked_add(len)? > g.span.len { return None; }
+        let va = unsafe { g.resource.GetGPUVirtualAddress() }.checked_add(offset)?;
+        list.keep_geometry(g.clone());
+        Some(va)
+    }
+
+    /// Before any write, alias remapping or release, revoke every overlapping
+    /// generation for this backing allocation. Previously recorded GPU reads
+    /// still name their immutable old resource; future binds must republish.
+    pub(crate) fn invalidate(&mut self, span: Span) {
+        if span.len == 0 { return; }
+        self.entries.retain(|_,g| !g.span.overlaps(span));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    fn record_read(host: &Host, store: &GeometryGenerations, token: Token, size:u64) -> (HostList,ID3D12Resource) {
+        let list=host.new_list().unwrap();
+        assert!(store.bind_read(&list,token,0,size).is_some());
+        assert!(store.bind_read(&list,token,size,1).is_none());
+        let back=host.read_back_buffer(size).unwrap();list.keep(&back);
+        let g=store.entries.get(&token).unwrap();
+        unsafe { list.list.CopyBufferRegion(&back,0,&g.resource,0,size); }
+        list.close();(list,back)
+    }
+    fn verify(back:&ID3D12Resource,want:&[u8]) {
+        let mut p=std::ptr::null_mut();
+        unsafe {
+            back.Map(0,None,Some(&mut p)).unwrap();
+            assert!(!p.is_null());
+            assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(),want.len()),want);
+            back.Unmap(0,None);
+        }
+    }
+    #[test]
+    #[ignore="explicit D3D12 execution required"]
+    fn owned_geometry_generations_exact() {
+        let host=crate::host::host().expect("D3D12 device");
+        let span=Span{allocation:19,start:65536,len:65536};
+        let alias=Span{allocation:19,start:65536+100,len:4};
+        let mut store=GeometryGenerations::new(2*65536);
+        let old=vec![0x31;span.len as usize];let new=vec![0xa7;span.len as usize];
+        let first=store.publish(host,span,old.clone()).unwrap();
+        assert!(store.publish(host,span,new.clone()).is_none());
+        let (old_list,old_back)=record_read(host,&store,first,span.len);
+        store.invalidate(alias);
+        assert!(store.bind_read(&old_list,first,0,1).is_none());
+        let second=store.publish(host,span,new.clone()).unwrap();
+        let (new_list,new_back)=record_read(host,&store,second,span.len);
+        store.invalidate(span);
+        // Both retired resources are still charged while their lists hold them.
+        assert_eq!(store.live.load(Ordering::Acquire),2*65536);
+        assert!(store.publish(host,span,old.clone()).is_none());
+        host.execute(&[&new_list,&old_list]);verify(&old_back,&old);verify(&new_back,&new);
+        old_list.reset();new_list.reset();
+        assert_eq!(store.live.load(Ordering::Acquire),0);
+        assert_eq!(host.log_messages(),None);
+        println!("GEOMETRY_GENERATIONS_EXACT alias stale-token overlap budget fence old/new");
+        let blocks=std::env::var("GEOMETRY_BLOCKS").unwrap_or("4".into()).parse::<usize>().unwrap();
+        assert!(blocks==4||blocks==8);
+        for size in [65536u64,1048576] {
+            for period in [4usize,16] {
+                let span=Span{allocation:22,start:0,len:size};
+                let inputs:Vec<Vec<u8>>=(0..4).map(|g|(0..size).map(|i|(i.wrapping_mul(17)+g*113) as u8).collect()).collect();
+                for b in 0..blocks {
+                    for a in 0..4 {
+                        let candidate=((a==1||a==2)^(b%2==1));
+                        let mut store=GeometryGenerations::new(4*size);
+                        let mut token=None;let mut uploads=0;
+                        let start=Instant::now();
+                        for i in 0..16 {
+                            let data=&inputs[i/period];
+                            if !candidate||i%period==0 {
+                                store.invalidate(span);
+                                token=Some(store.publish(host,span,data.clone()).unwrap());uploads+=1;
+                            }
+                            let (list,back)=record_read(host,&store,token.unwrap(),size);
+                            host.execute(&[&list]);verify(&back,data);list.reset();
+                        }
+                        assert_eq!(uploads,if candidate{16/period}else{16});
+                        println!("GEOMETRY_SAMPLE size={size} period={period} block={b} arm={a} candidate={} uploads={uploads} bytes={} ms={:.6}",candidate as u8,uploads as u64*size,start.elapsed().as_secs_f64()*1000.0);
+                    }
+                }
+            }
+        }
+        assert_eq!(host.log_messages(),None);
+        println!("GEOMETRY_COMPLETE blocks={blocks}");
+    }
+}

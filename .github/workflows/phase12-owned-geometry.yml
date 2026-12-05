@@ -1,0 +1,36 @@
+name: Phase 12 immutable owned geometry
+on:
+  push:
+    branches: [perf/phase12-owned-geometry-generations-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        blocks: [4, 8]
+    env:
+      VICTORY_D3D12_WARP: "1"
+      GEOMETRY_BLOCKS: ${{ matrix.blocks }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Actual D3D12 geometry uploads, alias revocation and fenced retirement
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib owned_geometry_generations_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee geometry.txt
+          grep -q '^GEOMETRY_GENERATIONS_EXACT\|GEOMETRY_GENERATIONS_EXACT alias' geometry.txt
+          test "$(grep -c '^GEOMETRY_SAMPLE' geometry.txt)" = "$((${{ matrix.blocks }}*16))"
+          grep -q "GEOMETRY_COMPLETE blocks=${{ matrix.blocks }}" geometry.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: geometry-${{ matrix.blocks }}
+          path: geometry.txt

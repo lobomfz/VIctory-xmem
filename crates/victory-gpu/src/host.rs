@@ -2323,6 +2323,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Immutable owner generations, including their live-budget lease, until reset.
+    geometry_generations: std::collections::HashMap<usize, std::sync::Arc<crate::shadow::geometry::Generation>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6321,6 +6323,10 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    pub(crate) fn keep_geometry(&self, generation: std::sync::Arc<crate::shadow::geometry::Generation>) {
+        self.deferred().geometry_generations.entry(std::sync::Arc::as_ptr(&generation) as usize).or_insert(generation);
     }
 
     /// Whether this is the first time since the reset that the list asks
