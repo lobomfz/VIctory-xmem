@@ -174,6 +174,59 @@ fn key_of(i: u32, generation: u32) -> u64 {
     u64::from(generation) << 32 | u64::from(i)
 }
 
+/// Only whole texture records with an intact key and carried places are eligible.
+pub(crate) fn snapshot_record_key(words: &[u32; 8], carried: bool) -> Option<u64> {
+    if words[0] != VIEW_TAG || words[3] & BUFFER != 0 || words[2] == 0 || words[2] >> 30 != 0 {
+        return None;
+    }
+    if carried && words[4..6] != victory_shader::emit::record_place_offsets(words[1], words[2]) {
+        return None;
+    }
+    Some(key_of(words[1], words[2]))
+}
+
+pub(crate) struct ResolvedRecord {
+    canon: &'static Canon,
+    pub(crate) slot: u32,
+}
+
+impl Drop for ResolvedRecord {
+    fn drop(&mut self) {
+        self.canon.release(self.slot);
+    }
+}
+
+impl Canon {
+    pub(crate) fn lease_record(&'static self, key: u64) -> Option<ResolvedRecord> {
+        // Resolve through the same places as the shader, never trust the record's old slot.
+        let slot = places()?.find(&self.keys, key);
+        if slot == 0 || !self.hold(slot, key) {
+            return None;
+        }
+        let lease = ResolvedRecord { canon: self, slot };
+        if self.host.quick_key(slot) != key {
+            return None;
+        }
+        Some(lease)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_record_key_validation() {
+    let places = victory_shader::emit::record_place_offsets(7, 9);
+    let mut words = [VIEW_TAG, 7, 9, 0, places[0], places[1], 0, 0];
+    assert_eq!(snapshot_record_key(&words, true), Some(key_of(7, 9)));
+    words[4] ^= 1;
+    assert_eq!(snapshot_record_key(&words, true), None);
+    assert_eq!(snapshot_record_key(&words, false), Some(key_of(7, 9)));
+    words[3] = BUFFER;
+    assert_eq!(snapshot_record_key(&words, false), None);
+    words[3] = 0;
+    words[0] = 0;
+    assert_eq!(snapshot_record_key(&words, false), None);
+}
+
 fn read(handle: u64) -> [u32; 4] {
     unsafe { (handle as *const [u32; 4]).read_volatile() }
 }

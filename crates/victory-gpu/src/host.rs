@@ -2323,6 +2323,7 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    resolved_records: std::collections::HashMap<u64, crate::records::ResolvedRecord>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6311,6 +6312,20 @@ impl HostList {
     /// next clamp moves it back to unordered access.
     pub(crate) fn indirect_readable(&self, scratch: &ID3D12Resource) {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
+    }
+
+    /// Pin a resolved canonical descriptor for the whole recording, including detached flights.
+    pub(crate) fn resolved_record(&self, canon: &'static crate::records::Canon, key: u64) -> u32 {
+        let mut deferred = self.deferred();
+        if let Some(lease) = deferred.resolved_records.get(&key) {
+            return lease.slot;
+        }
+        let Some(lease) = canon.lease_record(key) else {
+            return 0;
+        };
+        let slot = lease.slot;
+        deferred.resolved_records.insert(key, lease);
+        slot
     }
 
     /// Keeps `object` alive until the list is reset.

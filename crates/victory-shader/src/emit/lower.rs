@@ -12114,6 +12114,15 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 if let Some(locator) = self.fixed_locator(*load, *first, sampler) {
+                    if let Some((table, dword)) = self.resolved_texture(*load, *first, props) {
+                        let resolved = self.host_word(RootType::Other(super::shader::USER_RESOLVED_RECORD), table, dword);
+                        let zero = self.s.m.i32(0);
+                        let missing = self.s.m.cmp(self.cur, pred::EQ, resolved, zero);
+                        let at = self.begin_guarded(Some(missing));
+                        let slow = self.record_slot(locator, super::shader::records_carry_places() != 0);
+                        let slot = self.end_guarded(at, &[(slow, resolved)])[0];
+                        return Ok(self.s.heap_handle_at(self.cur, slot, false, false, props, false));
+                    }
                     let here = std::mem::replace(&mut self.cur, entry);
                     let h = self.view_handle(src, locator, sampler, false, props);
                     self.cur = here;
@@ -12242,6 +12251,31 @@ impl<'a> Lower<'a> {
     /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
+    fn resolved_texture(&self, load: Site, first: u8, props: (u32, u32)) -> Option<(u8, u32)> {
+        if !super::shader::records_resolved() || self.x.native.stage != HwStage::Cs
+            || !(1..=9).contains(&(props.0 & 0xFF)) || props.0 & 0x1000 != 0
+            || self.x.native.layout.iter().any(|e| e.root == RootType::Descriptor
+                || u32::from(e.user_data) + e.sgprs > 12)
+        {
+            return None;
+        }
+        let a = self.scalar.get(&load)?;
+        let rp = self.x.native.layout.get(a.param)?;
+        let byte = a.offset.checked_add(u32::from(first) * 4)?;
+        if rp.root != RootType::Table || byte % 32 != 0 || a.dynamic.is_some() {
+            return None;
+        }
+        let dword = byte / 4;
+        if !self.x.native.used.iter().any(|u| u.root == RootType::Table && u.slot == rp.slot
+            && u.kind == ResourceType::Srv && u.dwords == 8 && u.table_offset_dwords == dword)
+            || self.user_reads.values().any(|u| u.root == RootType::Other(super::shader::USER_RESOLVED_RECORD)
+                && (u.slot, u.dword) != (rp.slot, dword))
+        {
+            return None;
+        }
+        Some((rp.slot, dword))
+    }
+
     fn fixed_locator(&mut self, load: Site, first: u8, sampler: bool) -> Option<V> {
         if super::shader::records() == 0 || sampler || self.x.res.waterfall.loads.contains(&load) {
             return None;
@@ -20861,19 +20895,25 @@ mod tests {
             0xE0701000, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen
             0xBF810000, // s_endpgm
         ];
-        let lowered = |level: u32| {
+        let lowered = |level: u32, resolved: bool| {
+            super::super::shader::RESOLVED_RECORDS_HERE.set(Some(resolved));
             RECORDS_HERE.set(Some((1 << 21) - 1 - (2 * RECORDS_CHUNKS + 2)));
             CARRY_PLACES_HERE.set(Some(level));
             let (layout, used) = texture_and_uav_tables();
             let l = lower_wave(WORDS, layout, used, false);
             RECORDS_HERE.set(None);
             CARRY_PLACES_HERE.set(None);
+            super::super::shader::RESOLVED_RECORDS_HERE.set(None);
             l.expect("translates")
         };
-        let hashed = lowered(0);
+        let hashed = lowered(0, false);
+        assert!(!hashed.user_data.iter().any(|u| u.root == RootType::Other(super::super::shader::USER_RESOLVED_RECORD)));
+        let snapshot = lowered(1, true);
+        assert!(snapshot.user_data.iter().any(|u| u.root == RootType::Other(super::super::shader::USER_RESOLVED_RECORD) && u.slot == 0 && u.dword == 0));
+        assert_eq!(snapshot.record_places, (0, 1));
         assert_eq!(hashed.record_places, (1, 0));
         for level in [1, 2] {
-            let carried = lowered(level);
+            let carried = lowered(level, false);
             assert_eq!(carried.record_places, (0, 1), "level {level}");
             assert!(
                 carried.dxil.len() < hashed.dxil.len(),

@@ -1,0 +1,18 @@
+name: Phase 10 production resolved texture candidate
+on:
+  push:
+    branches: [perf/phase10-resolved-production-20261205]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Shader lowering and fallback
+        run: cargo test --locked -p victory-shader --lib a_texture_finds_its_slot_at_the_places_its_record_carries
+      - name: Record key oracle
+        run: cargo test --locked -p victory-gpu --lib snapshot_record_key_validation
+      - name: Production compile
+        run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
