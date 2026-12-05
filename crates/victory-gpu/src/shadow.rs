@@ -24,6 +24,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+pub(crate) mod geometry;
+
 /// What the card is given for a stretch of title memory: the title's own
 /// memory, placed (`crate::inplace`); zeros where that cannot be
 /// ([`Shadow::hole`]); or a copy with two sides for the programs that find

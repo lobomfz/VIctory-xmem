@@ -2422,6 +2422,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Immutable owner generations, including their live-budget lease, until reset.
+    geometry_generations: std::collections::HashMap<usize, std::sync::Arc<crate::shadow::geometry::Generation>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -5658,6 +5660,9 @@ impl HostList {
             .iter()
             .filter_map(|(&key, view)| Some((key, view.submitted_copy()?)))
             .collect();
+        // Submission order, not recording order, establishes the first upload.
+        let geometry: Vec<_> = self.deferred().geometry_generations.values()
+            .filter(|g| g.pending()).cloned().collect();
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
@@ -5777,6 +5782,7 @@ impl HostList {
             && uploads.is_empty()
             && arena.is_empty()
             && placed_views.is_empty()
+            && geometry.is_empty()
         {
             return None;
         }
@@ -5800,6 +5806,9 @@ impl HostList {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 crate::memory::card::record(self, list, &arena);
+                for generation in &geometry {
+                    generation.record_upload(self, list);
+                }
                 {
                     #[cfg(feature = "diagnostics")]
                     let _port = (!uploads.is_empty())
@@ -5917,7 +5926,8 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.texture_backs.is_empty())
+                && deferred.texture_backs.is_empty()
+                && deferred.geometry_generations.is_empty())
             {
                 return false;
             }
@@ -6428,6 +6438,10 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    pub(crate) fn keep_geometry(&self, generation: std::sync::Arc<crate::shadow::geometry::Generation>) {
+        self.deferred().geometry_generations.entry(std::sync::Arc::as_ptr(&generation) as usize).or_insert(generation);
     }
 
     /// Whether this is the first time since the reset that the list asks
