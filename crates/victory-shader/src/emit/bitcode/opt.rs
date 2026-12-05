@@ -42,12 +42,13 @@ use super::{
 // Test only: compare the new identities with the otherwise identical optimizer.
 #[cfg(test)]
 thread_local! {
-    static EXACT_FOLDS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static EXACT_FOLDS_TEST: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
     static EXACT_FOLDS_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
-fn exact_folds() -> bool {
+fn exact_folds(rule: u8) -> bool {
     #[cfg(test)]
-    if let Some(on) = EXACT_FOLDS_TEST.get() { return on; }
+    if let Some(mask) = EXACT_FOLDS_TEST.get() { return mask & rule != 0; }
+    let _ = rule;
     true
 }
 fn exact_fold_hit() {
@@ -553,7 +554,7 @@ impl Module {
                 }
                 // A logical shift already zeros the top bits; a mask that
                 // keeps every remaining bit cannot alter the result.
-                if exact_folds() && op == Bin::And {
+                if exact_folds(1) && op == Bin::And {
                     for (shifted, keep) in [(a, kb), (b, ka)] {
                         if let (V::Inst(j), Some(keep)) = (shifted, keep)
                             && let Op::Bin(Bin::LShr, _, shift) = self.insts[j as usize].op
@@ -582,7 +583,7 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
-                    (Bin::Sub | Bin::Xor, _, _) if a == b && exact_folds() => {
+                    (Bin::Sub | Bin::Xor, _, _) if a == b && exact_folds(2) => {
                         exact_fold_hit();
                         Some(self.k(ty, bits, 0))
                     }
@@ -656,7 +657,7 @@ impl Module {
                 let mut inner = false;
                 // Negating a one-bit guard exchanges the two arms. Do not
                 // apply this to integer masks or floating point expressions.
-                while exact_folds() && let V::Inst(j) = c
+                while exact_folds(4) && let V::Inst(j) = c
                     && let Op::Bin(Bin::Xor, a, b) = self.insts[j as usize].op
                 {
                     let original = if self.int_k(b) == Some((1, 1)) {
@@ -1629,7 +1630,7 @@ mod tests {
             let mut dxil = s.finish();
             let hits = EXACT_FOLDS_HITS.get();
             EXACT_FOLDS_TEST.set(None);
-            assert_eq!(hits > 0, enable, "new folds must activate only in B");
+            assert_eq!(hits > 0, enable != 0, "new folds must activate only in B");
             println!("EXACT_FOLD_ACTIVATION enabled={enable} hits={hits}");
             let mut v = validator::Validator::load(validator::Validator::default_path().as_deref())
                 .expect("DXIL validator required");
@@ -1641,7 +1642,8 @@ mod tests {
                 root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(),
             }
         };
-        let shaders = [build(false), build(true)];
+        for rule in [1u8, 2, 4] {
+        let shaders = [build(0), build(rule)];
         assert_ne!(shaders[0].dxil, shaders[1].dxil, "new fold rules must change emitted code");
         let _one = crate::emit::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let host = Host::new(true).expect("WARP required");
@@ -1665,8 +1667,9 @@ mod tests {
             for block in 0..pairs {
                 let order = if block % 2 == 0 { [0,1,1,0] } else { [1,0,0,1] };
                 let times = order.map(run);
-                println!("EXACT_FOLD_PAIRED seed={seed} block={block} order={order:?} ns={times:?} oracle=exact");
+                println!("EXACT_FOLD_PAIRED rule={rule} seed={seed} block={block} order={order:?} ns={times:?} oracle=exact");
             }
+        }
         }
     }
 
