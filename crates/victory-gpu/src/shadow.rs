@@ -291,6 +291,12 @@ fn refresh_priority_enabled() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_PRIORITY"))
 }
 
+/// One helper may jump a short queue; the remaining helpers preserve FIFO.
+/// Avoid crowding out already queued outer work under contention.
+fn refresh_priority_slots(priority: bool, queued: usize, helpers: usize) -> usize {
+    usize::from(priority && queued > 0 && queued < helpers && helpers > 1)
+}
+
 fn wide_ordered(jobs: Vec<Job>, priority: bool) {
     if jobs.len() < 2 {
         for job in jobs {
@@ -303,7 +309,8 @@ fn wide_ordered(jobs: Vec<Job>, priority: bool) {
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        for job in jobs {
+        let promoted = refresh_priority_slots(priority, queue.len(), jobs.len());
+        for (index, job) in jobs.into_iter().enumerate() {
             let left = left.clone();
             let wrapped = Box::new(move || {
                 job();
@@ -313,7 +320,7 @@ fn wide_ordered(jobs: Vec<Job>, priority: bool) {
                     left.1.notify_all();
                 }
             }) as Job;
-            if priority {
+            if index < promoted {
                 queue.push_front(wrapped);
             } else {
                 queue.push_back(wrapped);
@@ -2097,6 +2104,17 @@ pub(crate) fn near(va: u64) -> String {
 mod priority_copy_tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn refresh_priority_is_bounded_under_contention() {
+        for helpers in 0..16 {
+            for queued in 0..32 {
+                assert_eq!(refresh_priority_slots(false, queued, helpers), 0);
+                assert_eq!(refresh_priority_slots(true, queued, helpers),
+                    usize::from(queued > 0 && queued < helpers && helpers > 1));
+            }
+        }
+    }
 
     #[test]
     #[ignore = "native mapped upload fixture; run explicitly in dedicated CI"]
