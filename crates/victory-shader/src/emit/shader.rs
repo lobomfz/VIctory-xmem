@@ -113,6 +113,8 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// (32 bits, then 8). Dword 2: that byte's title address in 64-byte nodes.
 /// Dword 3: how many nodes the card holds from that one on (0: none yet).
 pub const USER_MEMORY_CARD: u32 = 0x10A;
+/// Canonical texture slot captured by host preparation; zero selects the normal lookup.
+pub const USER_RESOLVED_RECORD: u32 = 0x10B;
 /// The DXIL operation of ours the node test is written as on such a host:
 /// a descriptor (four dwords), a 64-bit node pointer (two), the ray's
 /// extent, origin, direction and inverse direction (ten floats); four
@@ -251,8 +253,19 @@ pub fn records_carry_ranges() -> bool {
     })
 }
 
+/// Experimental, opt-in host-resolved texture records.
+pub fn records_resolved() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RESOLVED_RECORDS_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var("VICTORY_RECORD_RESOLVED").ok().is_some_and(|v| v.trim() == "1"))
+}
+
 #[cfg(test)]
 thread_local! {
+    pub(crate) static RESOLVED_RECORDS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// For a test's thread alone: [`records`], [`records_carry_places`] and
     /// [`records_carry_ranges`].
     pub(crate) static RECORDS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };

@@ -635,6 +635,8 @@ struct Lower<'a> {
     records_table: Option<V>,
     records_places: Option<V>,
     record_slots: HashMap<(usize, V), V>,
+    // resolved slot phi dominates only its join block, not the original entry
+    resolved_slots: HashMap<(usize, Site, u8), V>,
     /// Slots found at places hashed from the key, and at places the record
     /// carries ([`Self::record_slot`]).
     #[cfg(test)]
@@ -2696,6 +2698,7 @@ impl<'a> Lower<'a> {
             records_table: None,
             records_places: None,
             record_slots: HashMap::new(),
+            resolved_slots: HashMap::new(),
             #[cfg(test)]
             record_places_hashed: 0,
             #[cfg(test)]
@@ -12144,6 +12147,27 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 if let Some(locator) = self.fixed_locator(*load, *first, sampler) {
+                    if let Some((table, dword)) = self.resolved_texture(*load, *first, props) {
+                        let key = (self.cur, *load, *first, sampler, props);
+                        if let Some(&h) = self.handles.get(&key) {
+                            return Ok(h);
+                        }
+                        let slot = if let Some(&slot) = self.resolved_slots.get(&(self.cur, *load, *first)) {
+                            slot
+                        } else {
+                            let resolved = self.host_word(RootType::Other(super::shader::USER_RESOLVED_RECORD), table, dword);
+                            let zero = self.s.m.i32(0);
+                            let missing = self.s.m.cmp(self.cur, pred::EQ, resolved, zero);
+                            let at = self.begin_guarded(Some(missing));
+                            let slow = self.record_slot(locator, super::shader::records_carry_places() != 0);
+                            let slot = self.end_guarded(at, &[(slow, resolved)])[0];
+                            self.resolved_slots.insert((self.cur, *load, *first), slot);
+                            slot
+                        };
+                        let h = self.s.heap_handle_at(self.cur, slot, false, false, props, false);
+                        self.handles.insert((self.cur, *load, *first, sampler, props), h);
+                        return Ok(h);
+                    }
                     let here = std::mem::replace(&mut self.cur, entry);
                     let h = self.view_handle(src, locator, sampler, false, props);
                     self.cur = here;
@@ -12272,6 +12296,32 @@ impl<'a> Lower<'a> {
     /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
+    fn resolved_texture(&self, load: Site, first: u8, props: (u32, u32)) -> Option<(u8, u32)> {
+        if !super::shader::records_resolved() || self.x.native.stage != HwStage::Cs
+            || !(1..=9).contains(&(props.0 & 0xFF)) || props.0 & 0x1000 != 0
+            || self.x.native.layout.iter().any(|e| e.root == RootType::Descriptor
+                || u32::from(e.user_data) + e.sgprs > 12)
+        {
+            return None;
+        }
+        let a = self.scalar.get(&load)?;
+        let rp = self.x.native.layout.get(a.param)?;
+        let byte = a.offset.checked_add(u32::from(first) * 4)?;
+        if rp.root != RootType::Table || byte % 32 != 0 || a.dynamic.is_some() {
+            return None;
+        }
+        let dword = byte / 4;
+        if !self.x.native.used.iter().any(|u| u.root == RootType::Table && u.slot == rp.slot
+            && u.kind == ResourceType::Srv && u.dwords == 8 && u.table_offset_dwords == dword)
+            || (!self.user_reads.values().any(|u| u.root == RootType::Other(super::shader::USER_RESOLVED_RECORD)
+                && (u.slot, u.dword) == (rp.slot, dword))
+                && self.user_reads.values().filter(|u| u.root == RootType::Other(super::shader::USER_RESOLVED_RECORD)).count() >= 4)
+        {
+            return None;
+        }
+        Some((rp.slot, dword))
+    }
+
     fn fixed_locator(&mut self, load: Site, first: u8, sampler: bool) -> Option<V> {
         if super::shader::records() == 0 || sampler || self.x.res.waterfall.loads.contains(&load) {
             return None;
@@ -16941,6 +16991,7 @@ impl<'a> Lower<'a> {
             // in the first address: DXIL's dimensions; a channel DXIL leaves
             // out reads 1 (UAVs: one level).
             let h = self.handle(site, src, false, props)?;
+            let c = self.cur;
             let mip = if uav {
                 self.s.m.undef(self.s.t.i32)
             } else {
@@ -16974,6 +17025,7 @@ impl<'a> Lower<'a> {
             return Err("sampling a UAV");
         }
         let h = self.handle(site, src, false, props)?;
+        let c = self.cur;
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).
@@ -19753,6 +19805,17 @@ mod tests {
         wave64: bool,
         threads: [u32; 3],
     ) -> Result<Lowered, crate::ShaderError> {
+        lower_group_with_lds(words, layout, used, wave64, threads, true)
+    }
+
+    fn lower_group_with_lds(
+        words: &[u32],
+        layout: Vec<RootParam>,
+        used: Vec<UsedResource>,
+        wave64: bool,
+        threads: [u32; 3],
+        lds: bool,
+    ) -> Result<Lowered, crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
         let native = NativeProgram {
@@ -19763,7 +19826,7 @@ mod tests {
             used,
             io: StageIo::Cs(ComputeIo {
                 // The layout's user SGPRs (at least two), 512 bytes of LDS.
-                rsrc2: 1 << 15 | sgprs.max(2) << 1,
+                rsrc2: (u32::from(lds) << 15) | sgprs.max(2) << 1,
                 threads,
             }),
             code,
@@ -20981,19 +21044,25 @@ mod tests {
             0xE0701000, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen
             0xBF810000, // s_endpgm
         ];
-        let lowered = |level: u32| {
+        let lowered = |level: u32, resolved: bool| {
+            super::super::shader::RESOLVED_RECORDS_HERE.set(Some(resolved));
             RECORDS_HERE.set(Some((1 << 21) - 1 - (2 * RECORDS_CHUNKS + 2)));
             CARRY_PLACES_HERE.set(Some(level));
             let (layout, used) = texture_and_uav_tables();
             let l = lower_wave(WORDS, layout, used, false);
             RECORDS_HERE.set(None);
             CARRY_PLACES_HERE.set(None);
+            super::super::shader::RESOLVED_RECORDS_HERE.set(None);
             l.expect("translates")
         };
-        let hashed = lowered(0);
+        let hashed = lowered(0, false);
+        assert!(!hashed.user_data.iter().any(|u| u.root == RootType::Other(super::super::shader::USER_RESOLVED_RECORD)));
+        let snapshot = lowered(1, true);
+        assert!(snapshot.user_data.iter().any(|u| u.root == RootType::Other(super::super::shader::USER_RESOLVED_RECORD) && u.slot == 0 && u.dword == 0));
+        assert_eq!(snapshot.record_places, (0, 1));
         assert_eq!(hashed.record_places, (1, 0));
         for level in [1, 2] {
-            let carried = lowered(level);
+            let carried = lowered(level, false);
             assert_eq!(carried.record_places, (0, 1), "level {level}");
             assert!(
                 carried.dxil.len() < hashed.dxil.len(),
@@ -21002,6 +21071,272 @@ mod tests {
                 hashed.dxil.len()
             );
         }
+    }
+
+    /// Actual translated shader, with the same heap records as the production
+    /// lowering. No native device is reported as a skip, never as parity.
+    #[cfg(windows)]
+    #[test]
+    fn resolved_texture_native_output_oracle() {
+        use super::super::host::{Dispatch, Host, Root, Stride, View};
+        use super::super::shader::{
+            CARRY_PLACES_HERE, CARRY_RANGES_HERE, RECORDS_CHUNKS, RECORDS_HERE,
+            RECORDS_SPACE, RECORD_TAG, RESOLVED_RECORDS_HERE, USER_RESOLVED_RECORD,
+            record_place_offsets,
+        };
+        use super::super::HostShader;
+        const WORDS: &[u32] = &[
+            0xBE820300, 0xBE830380,
+            0xF40C0201, 0xFA000000,
+            0xF4080401, 0xFA000040,
+            0xBF8CC07F,
+            0xF0000108, 0x00020200,
+            0xE0701000, 0x80040200,
+            0xBF810000,
+        ];
+        const FIRST: u32 = 16;
+        let _one = super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let build = |resolved| {
+            RECORDS_HERE.set(Some(FIRST));
+            CARRY_PLACES_HERE.set(Some(1));
+            CARRY_RANGES_HERE.set(Some(false));
+            RESOLVED_RECORDS_HERE.set(Some(resolved));
+            let (layout, used) = texture_and_uav_tables();
+            // This fixture has no LDS or cross-lane instructions: do not require a fixed wave size.
+            let lowered = lower_group_with_lds(WORDS, layout, used, false, [1, 1, 1], false);
+            RECORDS_HERE.set(None);
+            CARRY_PLACES_HERE.set(None);
+            CARRY_RANGES_HERE.set(None);
+            RESOLVED_RECORDS_HERE.set(None);
+            let l = lowered.expect("lower");
+            assert_eq!(l.wave_size, None, "wave-independent fixture");
+            assert_eq!(l.record_places, (0, 1));
+            assert_eq!(l.user_data.iter().any(|u| u.root == RootType::Other(USER_RESOLVED_RECORD)), resolved);
+            HostShader {
+                stage: HwStage::Cs, dxil: l.dxil, user_data: l.user_data,
+                samplers: l.samplers, static_samplers: Vec::new(), root_cbvs: l.root_cbvs,
+                root_srvs: l.root_srvs, root_uavs: l.root_uavs,
+                root_indexed_views: Vec::new(), half_views: Vec::new(),
+            }
+        };
+        let mut baseline = build(false);
+        let mut candidate = build(true);
+        // Report the validator's actual error rather than accepting a refused
+        // baseline pipeline as an unavailable device. Sign both containers.
+        if let Ok(mut validator) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()
+        ) {
+            validator.validate(&mut baseline.dxil).expect("baseline DXIL validator");
+            validator.validate(&mut candidate.dxil).expect("candidate DXIL validator");
+        } else {
+            eprintln!("PHASE10_NATIVE_VALIDATOR unavailable");
+        }
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("PHASE10_NATIVE_SKIP backend={label} reason=no_sm66_device");
+                continue;
+            };
+            let (base_root, base_pso) = host.compute_pipeline(&baseline).expect("baseline pipeline");
+            let (cand_root, cand_pso) = host.compute_pipeline(&candidate).expect("candidate pipeline");
+            let red = [[1.0f32, 0.0, 0.0, 1.0]];
+            let green = [[2.0f32, 0.0, 0.0, 1.0]];
+            let key = 31488u32;
+            let old = record_place_offsets(key, 1);
+            let new = record_place_offsets(key, 2);
+            let mut places = vec![0u32; (old.into_iter().chain(new).max().unwrap() / 4 + 4) as usize];
+            for (generation, slot) in [(1, 1), (2, 2)] {
+                let at = (record_place_offsets(key, generation)[0] / 4) as usize;
+                places[at..at + 4].copy_from_slice(&[key, generation, slot, 0]);
+            }
+            // buffer view row 1 points to the first writable memory chunk
+            let ranges = [0, 0, 0, 0, RECORDS_SPACE, 0, 4, 0];
+            for (case, generation, slot, expected) in [
+                ("original", 1, 1, 1.0f32.to_bits()),
+                ("late_update", 2, 2, 2.0f32.to_bits()),
+                ("unknown_generation", 3, 0, 0),
+            ] {
+                let mut records = [0u32; 24];
+                // An old cached slot is deliberately wrong. Only key lookup
+                // or an independently resolved slot may name the view.
+                let at = if generation == 3 { old } else { record_place_offsets(key, generation) };
+                records[..8].copy_from_slice(&[RECORD_TAG, key, generation, 7, at[0], at[1], 0, 0]);
+                records[16..20].copy_from_slice(&[RECORD_TAG, 1, 1, 0x8000_0000]);
+                let mut views = Vec::new();
+                for i in 0..FIRST + 2 * RECORDS_CHUNKS + 2 {
+                    views.push(match i {
+                        1 => View::Texture(1, 1, &red),
+                        2 => View::Texture(1, 1, &green),
+                        i if i == FIRST => View::Buffer { data: &records, stride: Stride::Raw },
+                        i if i == FIRST + RECORDS_CHUNKS => View::RawUav(1),
+                        i if i == FIRST + 2 * RECORDS_CHUNKS => View::Buffer { data: &ranges, stride: Stride::Raw },
+                        i if i == FIRST + 2 * RECORDS_CHUNKS + 1 => View::Buffer { data: &places, stride: Stride::Raw },
+                        _ => View::NullTexture,
+                    });
+                }
+                for (shader, root, pso, resolved) in [
+                    (&baseline, &base_root, &base_pso, 0),
+                    (&candidate, &cand_root, &cand_pso, 0),
+                    (&candidate, &cand_root, &cand_pso, slot),
+                ] {
+                    let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
+                    for u in &shader.user_data {
+                        if u.root == RootType::Other(USER_RESOLVED_RECORD) {
+                            ud[u.index as usize] = resolved;
+                        }
+                    }
+                    let out = host.dispatch(root, pso, &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))], views: &views,
+                        samplers: &[], groups: [1, 1, 1],
+                    }).expect("dispatch");
+                    assert_eq!(out, vec![vec![expected]], "{label}/{case}/resolved={resolved}");
+                    println!("PHASE10_NATIVE_OUTPUT backend={label} case={case} resolved={resolved} oracle=exact");
+                    ran += 1;
+                }
+            }
+        }
+        println!("PHASE10_NATIVE_TOTAL arms={ran}");
+    }
+
+    /// Actual translated shader, with the same heap records as the production
+    /// lowering. No native device is reported as a skip, never as parity.
+    #[cfg(windows)]
+    #[test]
+    fn resolved_two_texture_native_output_oracle() {
+        use super::super::host::{Dispatch, Host, Root, Stride, View};
+        use super::super::shader::{
+            CARRY_PLACES_HERE, CARRY_RANGES_HERE, RECORDS_CHUNKS, RECORDS_HERE,
+            RECORDS_SPACE, RECORD_TAG, RESOLVED_RECORDS_HERE, USER_RESOLVED_RECORD,
+            record_place_offsets,
+        };
+        use super::super::HostShader;
+        const WORDS: &[u32] = &[
+            0xBE820300, 0xBE830380,
+            0xF40C0201, 0xFA000000,
+            0xF4080401, 0xFA000040,
+            0xF40C0501, 0xFA000020,
+            0xBF8CC07F,
+            0xF0000108, 0x00020200,
+            0xE0701000, 0x80040200,
+            0xF0000108, 0x00050200,
+            0xE0701004, 0x80040200,
+            0xBF810000,
+        ];
+        const FIRST: u32 = 16;
+        let _one = super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let build = |resolved| {
+            RECORDS_HERE.set(Some(FIRST));
+            CARRY_PLACES_HERE.set(Some(1));
+            CARRY_RANGES_HERE.set(Some(false));
+            RESOLVED_RECORDS_HERE.set(Some(resolved));
+            let (layout, mut used) = texture_and_uav_tables();
+            used.push(UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot: 0 });
+            // This fixture has no LDS or cross-lane instructions: do not require a fixed wave size.
+            let lowered = lower_group_with_lds(WORDS, layout, used, false, [1, 1, 1], false);
+            RECORDS_HERE.set(None);
+            CARRY_PLACES_HERE.set(None);
+            CARRY_RANGES_HERE.set(None);
+            RESOLVED_RECORDS_HERE.set(None);
+            let l = lowered.expect("lower");
+            assert_eq!(l.wave_size, None, "wave-independent fixture");
+            // record_places counts emitted lookup sites, not distinct table
+            // entries: descriptor-data synthesis and guarded lowering can
+            // each materialize a handle. Check the actual root ABI instead.
+            assert_eq!(l.record_places.0, 0, "no hashed fallback");
+            assert!(l.record_places.1 >= 2, "both carried fallbacks must exist");
+            let mut locations: Vec<_> = l.user_data.iter()
+                .filter(|u| u.root == RootType::Other(USER_RESOLVED_RECORD))
+                .map(|u| (u.slot, u.dword)).collect();
+            locations.sort_unstable();
+            assert_eq!(locations, if resolved { vec![(0, 0), (0, 8)] } else { vec![] });
+            eprintln!("PHASE10_MULTI_LAYOUT resolved={resolved} places={:?} roots={locations:?}", l.record_places);
+            HostShader {
+                stage: HwStage::Cs, dxil: l.dxil, user_data: l.user_data,
+                samplers: l.samplers, static_samplers: Vec::new(), root_cbvs: l.root_cbvs,
+                root_srvs: l.root_srvs, root_uavs: l.root_uavs,
+                root_indexed_views: Vec::new(), half_views: Vec::new(),
+            }
+        };
+        let mut baseline = build(false);
+        let mut candidate = build(true);
+        // Report the validator's actual error rather than accepting a refused
+        // baseline pipeline as an unavailable device. Sign both containers.
+        if let Ok(mut validator) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()
+        ) {
+            validator.validate(&mut baseline.dxil).expect("baseline DXIL validator");
+            validator.validate(&mut candidate.dxil).expect("candidate DXIL validator");
+        } else {
+            eprintln!("PHASE10_MULTI_VALIDATOR unavailable");
+        }
+        let mut ran = 0;
+        for (label, warp) in [("warp", true)] {
+            let host = Host::new(warp).expect("WARP required");
+            let (base_root, base_pso) = host.compute_pipeline(&baseline).expect("baseline pipeline");
+            let (cand_root, cand_pso) = host.compute_pipeline(&candidate).expect("candidate pipeline");
+            let red = [[1.0f32, 0.0, 0.0, 1.0]];
+            let green = [[2.0f32, 0.0, 0.0, 1.0]];
+            let key = 31488u32;
+            let second_key = 31489u32;
+            let old = record_place_offsets(key, 1);
+            let new = record_place_offsets(key, 2);
+            let second = record_place_offsets(second_key, 1);
+            let mut places = vec![0u32; (old.into_iter().chain(new).chain(second).max().unwrap() / 4 + 4) as usize];
+            for (generation, slot) in [(1, 1), (2, 2)] {
+                let at = (record_place_offsets(key, generation)[0] / 4) as usize;
+                places[at..at + 4].copy_from_slice(&[key, generation, slot, 0]);
+            }
+            let second_at = (second[0] / 4) as usize;
+            assert!(places[second_at..second_at+4].iter().all(|&x| x == 0), "fixture key collision");
+            places[second_at..second_at+4].copy_from_slice(&[second_key, 1, 2, 0]);
+            // buffer view row 1 points to the first writable memory chunk
+            let ranges = [0, 0, 0, 0, RECORDS_SPACE, 0, 8, 0];
+            for (case, generation, slot, expected) in [
+                ("original", 1, 1, 1.0f32.to_bits()),
+                ("late_update", 2, 2, 2.0f32.to_bits()),
+                ("unknown_generation", 3, 0, 0),
+            ] {
+                let mut records = [0u32; 24];
+                // An old cached slot is deliberately wrong. Only key lookup
+                // or an independently resolved slot may name the view.
+                let at = if generation == 3 { old } else { record_place_offsets(key, generation) };
+                records[..8].copy_from_slice(&[RECORD_TAG, key, generation, 7, at[0], at[1], 0, 0]);
+                records[8..16].copy_from_slice(&[RECORD_TAG, second_key, 1, 7, second[0], second[1], 0, 0]);
+                records[16..20].copy_from_slice(&[RECORD_TAG, 1, 1, 0x8000_0000]);
+                let mut views = Vec::new();
+                for i in 0..FIRST + 2 * RECORDS_CHUNKS + 2 {
+                    views.push(match i {
+                        1 => View::Texture(1, 1, &red),
+                        2 => View::Texture(1, 1, &green),
+                        i if i == FIRST => View::Buffer { data: &records, stride: Stride::Raw },
+                        i if i == FIRST + RECORDS_CHUNKS => View::RawUav(2),
+                        i if i == FIRST + 2 * RECORDS_CHUNKS => View::Buffer { data: &ranges, stride: Stride::Raw },
+                        i if i == FIRST + 2 * RECORDS_CHUNKS + 1 => View::Buffer { data: &places, stride: Stride::Raw },
+                        _ => View::NullTexture,
+                    });
+                }
+                for (shader, root, pso, resolved) in [
+                    (&baseline, &base_root, &base_pso, 0),
+                    (&candidate, &cand_root, &cand_pso, 0),
+                    (&candidate, &cand_root, &cand_pso, slot),
+                ] {
+                    let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
+                    for u in &shader.user_data {
+                        if u.root == RootType::Other(USER_RESOLVED_RECORD) {
+                            ud[u.index as usize] = if u.dword == 8 { if resolved != 0 { 2 } else { 0 } } else { resolved };
+                        }
+                    }
+                    let out = host.dispatch(root, pso, &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))], views: &views,
+                        samplers: &[], groups: [1, 1, 1],
+                    }).expect("dispatch");
+                    assert_eq!(out, vec![vec![expected, 2.0f32.to_bits()]], "{label}/{case}/resolved={resolved}");
+                    println!("PHASE10_MULTI_OUTPUT backend={label} case={case} resolved={resolved} oracle=exact");
+                    ran += 1;
+                }
+            }
+        }
+        println!("PHASE10_MULTI_TOTAL arms={ran}");
     }
 
     /// A typed buffer read through its record keeps hashing its key's places at
