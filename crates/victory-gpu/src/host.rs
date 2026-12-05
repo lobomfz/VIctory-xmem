@@ -6449,6 +6449,11 @@ impl HostList {
         self.deferred().stride_tables.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn retained_object_count(&self) -> usize {
+        self.deferred().kept.len()
+    }
+
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
