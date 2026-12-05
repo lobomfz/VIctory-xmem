@@ -19,6 +19,12 @@ choices or the accepted range.
 | `VICTORY_PILLARBOX` | unset | 0, 1 | With `VICTORY_FULLSCREEN=1`, black bars on non-16:9 screens. Uses a little more VRAM |
 | `VICTORY_FRAME_INTERVAL_MS` | unset | 0, 16.667, 20, 33.333, 50, 100 | Frame interval in ms: 16.667 is 60 fps, 33.333 is 30 fps, 0 is no wait. Unset follows the title |
 
+With direct frame generation, the performance panel displays `real>presented FPS`:
+for example, `25.0>50.0 FPS` means 25 successful real presents per second and
+50 successful presents including generated frames. This is a submission rate,
+not a display scanout or input-latency measurement. The frame-time graph and
+1% low continue to describe real frames.
+
 ### Upscaling and frame generation
 
 | Setting | Default | Values | Effect |
