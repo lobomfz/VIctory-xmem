@@ -1471,6 +1471,15 @@ impl Bits {
 
     /// Whether the bits of all of `[first, last)` are set (not so of none).
     fn all(&self, first: usize, last: usize) -> bool {
+        self.all_ordered(first, last, std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn all_ordered(
+        &self,
+        first: usize,
+        last: usize,
+        ordering: std::sync::atomic::Ordering,
+    ) -> bool {
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -1479,7 +1488,7 @@ impl Bits {
             let Some(piece) = self.piece(word) else {
                 return false;
             };
-            if piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::Acquire) & mask != mask {
+            if piece[word % Bits::WORDS].load(ordering) & mask != mask {
                 return false;
             }
             block = until;
@@ -1847,6 +1856,16 @@ impl Blocks {
         self.word(block / 64) >> (block % 64) & 1 != 0
     }
 
+    /// Covers the whole range, including an empty range, without enumerating set bits.
+    fn covers_or_empty(&self, first: usize, last: usize) -> bool {
+        // Guard writers may also hold the shared lock. Keep the same word
+        // load order as the range iterator before the separate BESIDE check.
+        first == last
+            || self
+                .0
+                .all_ordered(first, last, std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Whether it was not there.
     fn insert(&self, block: usize) -> bool {
         self.0.set_was(block) == Some(false)
@@ -2086,7 +2105,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
-            if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
+            if g.clean.covers_or_empty(first, last) && !BESIDE.any(first, last) {
                 return None;
             }
             Some(
@@ -4164,6 +4183,31 @@ mod tests {
         assert!(!writable(two) && !writable(one));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         drop_views(section, &[one, two], BLOCK);
+    }
+
+    #[test]
+    fn clean_range_word_scan_matches_set_bit_count() {
+        let set = Blocks::new();
+        let boundary = Blocks::IN_PIECE;
+        for start in [0, 60, boundary - 4] {
+            for block in start..start + 12 {
+                set.insert(block);
+            }
+        }
+        for start in [0, 56, boundary - 8, 2 * boundary - 4] {
+            for first in start..start + 16 {
+                for last in first..=first + 16 {
+                    assert_eq!(
+                        set.covers_or_empty(first, last),
+                        set.range(first..last).count() == last - first,
+                        "{first}..{last}"
+                    );
+                }
+            }
+        }
+        set.remove(64);
+        assert!(!set.covers_or_empty(63, 66));
+        assert!(set.covers_or_empty(64, 64));
     }
 
     /// The set of blocks against another of the same.
