@@ -6703,7 +6703,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         state.set_heaps(&[std::ptr::from_ref(heaps[index].as_ref()).cast()]);
         let gpu = state.heap_buffers(&list).expect("bound stride address");
         assert_eq!(gpu, addresses[index]);
-        assert_eq!(list.stride_table_count(), if i == 0 { 1 } else { 2 });
+        assert_eq!(list.stride_table_count(), if i == 0 { 1 } else { 2 }, "stride retention at rebind {i}");
         unsafe {
             list.list.SetComputeRootSignature(&root);
             list.list.SetPipelineState(&pso);
@@ -6749,4 +6749,35 @@ void main(uint3 id : SV_DispatchThreadID) {
     assert_eq!(list.stride_table_count(), 0);
     assert_eq!(list.retained_object_count(), 0);
     println!("STRIDE_GPU_EXACT heaps=2 dispatches=3 words=96 owners_released=true reset=true");
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12"]
+fn stride_guard_recording_cost() {
+    let host = crate::host::host().expect("host");
+    let list = host.new_list().expect("list");
+    let heap = crate::descriptor::test_stride_heap();
+    let buffer = heap.host().unwrap().strides_buffer().unwrap();
+    const N: usize = 100_000;
+    const ONCE: usize = usize::MAX - 0x5e;
+    list.keep_stride_table(buffer);
+    assert!(list.first_use(ONCE));
+    for block in 0..8 {
+        let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+        let mut ns = [0u128; 4];
+        for (i, arm) in order.iter().enumerate() {
+            let start = std::time::Instant::now();
+            for _ in 0..N {
+                if *arm == 1 {
+                    list.keep_stride_table(std::hint::black_box(buffer));
+                }
+                std::hint::black_box(list.first_use(ONCE));
+            }
+            ns[i] = start.elapsed().as_nanos();
+        }
+        println!("STRIDE_GUARD_COST block={block} calls={N} order={order:?} ns={ns:?}");
+    }
+    assert_eq!(list.stride_table_count(), 1);
+    assert_eq!(list.retained_object_count(), 1);
 }
