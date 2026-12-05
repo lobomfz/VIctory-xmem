@@ -21239,8 +21239,17 @@ mod tests {
             RESOLVED_RECORDS_HERE.set(None);
             let l = lowered.expect("lower");
             assert_eq!(l.wave_size, None, "wave-independent fixture");
-            assert_eq!(l.record_places, (0, 2));
-            assert_eq!(l.user_data.iter().filter(|u| u.root == RootType::Other(USER_RESOLVED_RECORD)).count(), if resolved { 2 } else { 0 });
+            // record_places counts emitted lookup sites, not distinct table
+            // entries: descriptor-data synthesis and guarded lowering can
+            // each materialize a handle. Check the actual root ABI instead.
+            assert_eq!(l.record_places.0, 0, "no hashed fallback");
+            assert!(l.record_places.1 >= 2, "both carried fallbacks must exist");
+            let mut locations: Vec<_> = l.user_data.iter()
+                .filter(|u| u.root == RootType::Other(USER_RESOLVED_RECORD))
+                .map(|u| (u.slot, u.dword)).collect();
+            locations.sort_unstable();
+            assert_eq!(locations, if resolved { vec![(0, 0), (0, 8)] } else { vec![] });
+            eprintln!("PHASE10_MULTI_LAYOUT resolved={resolved} places={:?} roots={locations:?}", l.record_places);
             HostShader {
                 stage: HwStage::Cs, dxil: l.dxil, user_data: l.user_data,
                 samplers: l.samplers, static_samplers: Vec::new(), root_cbvs: l.root_cbvs,
@@ -21268,13 +21277,18 @@ mod tests {
             let red = [[1.0f32, 0.0, 0.0, 1.0]];
             let green = [[2.0f32, 0.0, 0.0, 1.0]];
             let key = 31488u32;
+            let second_key = 31489u32;
             let old = record_place_offsets(key, 1);
             let new = record_place_offsets(key, 2);
-            let mut places = vec![0u32; (old.into_iter().chain(new).max().unwrap() / 4 + 4) as usize];
+            let second = record_place_offsets(second_key, 1);
+            let mut places = vec![0u32; (old.into_iter().chain(new).chain(second).max().unwrap() / 4 + 4) as usize];
             for (generation, slot) in [(1, 1), (2, 2)] {
                 let at = (record_place_offsets(key, generation)[0] / 4) as usize;
                 places[at..at + 4].copy_from_slice(&[key, generation, slot, 0]);
             }
+            let second_at = (second[0] / 4) as usize;
+            assert!(places[second_at..second_at+4].iter().all(|&x| x == 0), "fixture key collision");
+            places[second_at..second_at+4].copy_from_slice(&[second_key, 1, 2, 0]);
             // buffer view row 1 points to the first writable memory chunk
             let ranges = [0, 0, 0, 0, RECORDS_SPACE, 0, 8, 0];
             for (case, generation, slot, expected) in [
@@ -21287,7 +21301,7 @@ mod tests {
                 // or an independently resolved slot may name the view.
                 let at = if generation == 3 { old } else { record_place_offsets(key, generation) };
                 records[..8].copy_from_slice(&[RECORD_TAG, key, generation, 7, at[0], at[1], 0, 0]);
-                records[8..16].copy_from_slice(&[RECORD_TAG, key, 2, 7, new[0], new[1], 0, 0]);
+                records[8..16].copy_from_slice(&[RECORD_TAG, second_key, 1, 7, second[0], second[1], 0, 0]);
                 records[16..20].copy_from_slice(&[RECORD_TAG, 1, 1, 0x8000_0000]);
                 let mut views = Vec::new();
                 for i in 0..FIRST + 2 * RECORDS_CHUNKS + 2 {
@@ -21309,7 +21323,7 @@ mod tests {
                     let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
                     for u in &shader.user_data {
                         if u.root == RootType::Other(USER_RESOLVED_RECORD) {
-                            ud[u.index as usize] = if u.dword == 8 && resolved != 0 { 2 } else { resolved };
+                            ud[u.index as usize] = if u.dword == 8 { if resolved != 0 { 2 } else { 0 } } else { resolved };
                         }
                     }
                     let out = host.dispatch(root, pso, &Dispatch {
