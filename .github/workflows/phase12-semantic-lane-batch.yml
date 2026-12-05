@@ -4,8 +4,16 @@ on:
     branches: [perf/phase12-semantic-lane-batch-20261205]
   workflow_dispatch:
 jobs:
+  admission:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib phase12_lane_batch_admission -- --nocapture
   exact:
     runs-on: windows-latest
+    env:
+      VICTORY_D3D12_DEBUG: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
