@@ -52,6 +52,24 @@ fn fixture(count: u32) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires explicit process-local record switches"]
+fn resolved_records_fixture_translates() {
+    use victory_shader::emit;
+    emit::set_host_max_wave(32);
+    emit::set_records(1);
+    assert!(emit::records_resolved());
+    assert_eq!(emit::records_carry_places(),1);
+    for count in 1..=4 {
+        let translated=emit::translate(&fixture(count)).expect("production fixture translation");
+        let mut words=translated.user_data.iter().filter(|u|
+            u.root == victory_shader::RootType::Other(emit::USER_RESOLVED_RECORD))
+            .map(|u|(u.slot as u32,u.dword as u32)).collect::<Vec<_>>();
+        words.sort_unstable();
+        assert_eq!(words,(0..count).map(|n|(0,n*8)).collect::<Vec<_>>());
+    }
+}
+
+#[test]
 #[ignore = "requires actual patched RADV UM and vkd3d execution"]
 fn resolved_records_production_binder() {
     use std::time::Instant;
