@@ -576,16 +576,54 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         && lower::host_max_wave() == 32
         && let Some(candidate) = semantic_relocation::replacement(container, &native)
     {
-        // Only accept a fully translated candidate. Unknown or refused forms
-        // continue through the unchanged ordinary translation.
+        // Compare the actual production binding ABI, not just native metadata.
+        // This is a one-time translation cost for the two admitted containers.
+        let original = translate_native(&c, &native)?;
         if let Ok(shader) = translate_native(&c, &candidate) {
-            if cfg!(feature = "diagnostics") {
-                eprintln!("SEMANTIC_RELOCATION_TRANSLATED {}", blake3::hash(container).to_hex());
+            if semantic_relocation_binding_abi_equal(&original, &shader) {
+                if cfg!(feature = "diagnostics") {
+                    eprintln!("SEMANTIC_RELOCATION_TRANSLATED {}", blake3::hash(container).to_hex());
+                }
+                return Ok(shader);
             }
-            return Ok(shader);
+            if cfg!(feature = "diagnostics") {
+                eprintln!("SEMANTIC_RELOCATION_ABI_MISMATCH {}", blake3::hash(container).to_hex());
+            }
         }
+        return Ok(original);
     }
     translate_native(&c, &native)
+}
+
+// The executable body may differ; every host-visible binding must not.
+fn semantic_relocation_binding_abi_equal(a: &HostShader, b: &HostShader) -> bool {
+    a.stage == b.stage
+        && a.user_data == b.user_data
+        && a.samplers == b.samplers
+        && a.static_samplers == b.static_samplers
+        && a.root_cbvs == b.root_cbvs
+        && a.root_srvs == b.root_srvs
+        && a.root_uavs == b.root_uavs
+        && a.root_indexed_views == b.root_indexed_views
+        && a.half_views == b.half_views
+}
+
+#[cfg(test)]
+#[test]
+fn semantic_relocation_rejects_binding_abi_changes() {
+    let a = HostShader {
+        stage: HwStage::Cs, dxil: vec![1], user_data: vec![], samplers: vec![],
+        static_samplers: vec![], root_cbvs: vec![], root_srvs: vec![0],
+        root_uavs: vec![], root_indexed_views: vec![], half_views: vec![],
+    };
+    let mut b = a.clone();
+    b.dxil = vec![2];
+    assert!(semantic_relocation_binding_abi_equal(&a, &b));
+    b.root_srvs.push(1);
+    assert!(!semantic_relocation_binding_abi_equal(&a, &b));
+    b = a.clone();
+    b.half_views.push((0, 0));
+    assert!(!semantic_relocation_binding_abi_equal(&a, &b));
 }
 
 fn translate_native(c: &Container, native: &NativeProgram) -> Result<HostShader, ShaderError> {
