@@ -842,6 +842,22 @@ _CURATED: dict[str, SettingMeta] = {
         default_label="Default (Off)",
         choice_labels={"0": "Off", "1": "On — Sync placed alias views"},
     ),
+    "VICTORY_GEOMETRY_ON_CARD": SettingMeta(
+        key="VICTORY_GEOMETRY_ON_CARD",
+        title="Streamed Geometry in VRAM",
+        group="Advanced & Experimental",
+        summary=(
+            "Copies each streamed vertex, index, meshlet and instance buffer once into VRAM so draws stop "
+            "reading it over the bus. Uses up to VICTORY_GEOMETRY_ON_CARD_MB (default 1024 MiB) of the "
+            "card's room for title memory. Series X 1.0.2.1 only."
+        ),
+        default_label="Default (Off)",
+        choice_labels={
+            "1": "On — Views and root views read the VRAM copies",
+            "views": "Views only — Root views keep reading RAM",
+        },
+        impacts=("VRAM: High", "FPS"),
+    ),
     "VICTORY_KEEP_GPU_WRITTEN": SettingMeta(
         key="VICTORY_KEEP_GPU_WRITTEN",
         title="Preserve GPU-Written Mips on Deferred Uploads",

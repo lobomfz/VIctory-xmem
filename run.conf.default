@@ -265,6 +265,13 @@ VICTORY_PAGES_SEEN=0
 # label: Compact texture memory
 VICTORY_POOL_MOVE=1
 
+# Copy the title's streamed geometry once to the card instead of reading it
+# over the bus at every draw (1; views: only views read the copies). Off by
+# default.
+# choices: 1|views
+# label: Streamed geometry on the card
+VICTORY_GEOMETRY_ON_CARD=
+
 # Share GPU-written mips with compatible placed views.
 # label: Share GPU-written mips
 VICTORY_PLACED_COPIED=

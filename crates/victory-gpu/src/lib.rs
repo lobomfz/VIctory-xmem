@@ -126,6 +126,8 @@ mod waits;
 mod watch;
 
 mod clock;
+#[cfg(windows)]
+pub mod geometry_card;
 #[cfg(feature = "diagnostics")]
 mod probe;
 #[cfg(windows)]
