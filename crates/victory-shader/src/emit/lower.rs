@@ -12313,8 +12313,9 @@ impl<'a> Lower<'a> {
         let dword = byte / 4;
         if !self.x.native.used.iter().any(|u| u.root == RootType::Table && u.slot == rp.slot
             && u.kind == ResourceType::Srv && u.dwords == 8 && u.table_offset_dwords == dword)
-            || self.user_reads.values().any(|u| u.root == RootType::Other(super::shader::USER_RESOLVED_RECORD)
-                && (u.slot, u.dword) != (rp.slot, dword))
+            || (!self.user_reads.values().any(|u| u.root == RootType::Other(super::shader::USER_RESOLVED_RECORD)
+                && (u.slot, u.dword) == (rp.slot, dword))
+                && self.user_reads.values().filter(|u| u.root == RootType::Other(super::shader::USER_RESOLVED_RECORD)).count() >= 4)
         {
             return None;
         }
@@ -21195,6 +21196,133 @@ mod tests {
             }
         }
         println!("PHASE10_NATIVE_TOTAL arms={ran}");
+    }
+
+    /// Actual translated shader, with the same heap records as the production
+    /// lowering. No native device is reported as a skip, never as parity.
+    #[cfg(windows)]
+    #[test]
+    fn resolved_two_texture_native_output_oracle() {
+        use super::super::host::{Dispatch, Host, Root, Stride, View};
+        use super::super::shader::{
+            CARRY_PLACES_HERE, CARRY_RANGES_HERE, RECORDS_CHUNKS, RECORDS_HERE,
+            RECORDS_SPACE, RECORD_TAG, RESOLVED_RECORDS_HERE, USER_RESOLVED_RECORD,
+            record_place_offsets,
+        };
+        use super::super::HostShader;
+        const WORDS: &[u32] = &[
+            0xBE820300, 0xBE830380,
+            0xF40C0201, 0xFA000000,
+            0xF4080401, 0xFA000040,
+            0xF40C0501, 0xFA000020,
+            0xBF8CC07F,
+            0xF0000108, 0x00020200,
+            0xE0701000, 0x80040200,
+            0xF0000108, 0x00050200,
+            0xE0701004, 0x80040200,
+            0xBF810000,
+        ];
+        const FIRST: u32 = 16;
+        let _one = super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let build = |resolved| {
+            RECORDS_HERE.set(Some(FIRST));
+            CARRY_PLACES_HERE.set(Some(1));
+            CARRY_RANGES_HERE.set(Some(false));
+            RESOLVED_RECORDS_HERE.set(Some(resolved));
+            let (layout, mut used) = texture_and_uav_tables();
+            used.push(UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot: 0 });
+            // This fixture has no LDS or cross-lane instructions: do not require a fixed wave size.
+            let lowered = lower_group_with_lds(WORDS, layout, used, false, [1, 1, 1], false);
+            RECORDS_HERE.set(None);
+            CARRY_PLACES_HERE.set(None);
+            CARRY_RANGES_HERE.set(None);
+            RESOLVED_RECORDS_HERE.set(None);
+            let l = lowered.expect("lower");
+            assert_eq!(l.wave_size, None, "wave-independent fixture");
+            assert_eq!(l.record_places, (0, 2));
+            assert_eq!(l.user_data.iter().filter(|u| u.root == RootType::Other(USER_RESOLVED_RECORD)).count(), if resolved { 2 } else { 0 });
+            HostShader {
+                stage: HwStage::Cs, dxil: l.dxil, user_data: l.user_data,
+                samplers: l.samplers, static_samplers: Vec::new(), root_cbvs: l.root_cbvs,
+                root_srvs: l.root_srvs, root_uavs: l.root_uavs,
+                root_indexed_views: Vec::new(), half_views: Vec::new(),
+            }
+        };
+        let mut baseline = build(false);
+        let mut candidate = build(true);
+        // Report the validator's actual error rather than accepting a refused
+        // baseline pipeline as an unavailable device. Sign both containers.
+        if let Ok(mut validator) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()
+        ) {
+            validator.validate(&mut baseline.dxil).expect("baseline DXIL validator");
+            validator.validate(&mut candidate.dxil).expect("candidate DXIL validator");
+        } else {
+            eprintln!("PHASE10_MULTI_VALIDATOR unavailable");
+        }
+        let mut ran = 0;
+        for (label, warp) in [("warp", true)] {
+            let host = Host::new(warp).expect("WARP required");
+            let (base_root, base_pso) = host.compute_pipeline(&baseline).expect("baseline pipeline");
+            let (cand_root, cand_pso) = host.compute_pipeline(&candidate).expect("candidate pipeline");
+            let red = [[1.0f32, 0.0, 0.0, 1.0]];
+            let green = [[2.0f32, 0.0, 0.0, 1.0]];
+            let key = 31488u32;
+            let old = record_place_offsets(key, 1);
+            let new = record_place_offsets(key, 2);
+            let mut places = vec![0u32; (old.into_iter().chain(new).max().unwrap() / 4 + 4) as usize];
+            for (generation, slot) in [(1, 1), (2, 2)] {
+                let at = (record_place_offsets(key, generation)[0] / 4) as usize;
+                places[at..at + 4].copy_from_slice(&[key, generation, slot, 0]);
+            }
+            // buffer view row 1 points to the first writable memory chunk
+            let ranges = [0, 0, 0, 0, RECORDS_SPACE, 0, 8, 0];
+            for (case, generation, slot, expected) in [
+                ("original", 1, 1, 1.0f32.to_bits()),
+                ("late_update", 2, 2, 2.0f32.to_bits()),
+                ("unknown_generation", 3, 0, 0),
+            ] {
+                let mut records = [0u32; 24];
+                // An old cached slot is deliberately wrong. Only key lookup
+                // or an independently resolved slot may name the view.
+                let at = if generation == 3 { old } else { record_place_offsets(key, generation) };
+                records[..8].copy_from_slice(&[RECORD_TAG, key, generation, 7, at[0], at[1], 0, 0]);
+                records[8..16].copy_from_slice(&[RECORD_TAG, key, 2, 7, new[0], new[1], 0, 0]);
+                records[16..20].copy_from_slice(&[RECORD_TAG, 1, 1, 0x8000_0000]);
+                let mut views = Vec::new();
+                for i in 0..FIRST + 2 * RECORDS_CHUNKS + 2 {
+                    views.push(match i {
+                        1 => View::Texture(1, 1, &red),
+                        2 => View::Texture(1, 1, &green),
+                        i if i == FIRST => View::Buffer { data: &records, stride: Stride::Raw },
+                        i if i == FIRST + RECORDS_CHUNKS => View::RawUav(2),
+                        i if i == FIRST + 2 * RECORDS_CHUNKS => View::Buffer { data: &ranges, stride: Stride::Raw },
+                        i if i == FIRST + 2 * RECORDS_CHUNKS + 1 => View::Buffer { data: &places, stride: Stride::Raw },
+                        _ => View::NullTexture,
+                    });
+                }
+                for (shader, root, pso, resolved) in [
+                    (&baseline, &base_root, &base_pso, 0),
+                    (&candidate, &cand_root, &cand_pso, 0),
+                    (&candidate, &cand_root, &cand_pso, slot),
+                ] {
+                    let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
+                    for u in &shader.user_data {
+                        if u.root == RootType::Other(USER_RESOLVED_RECORD) {
+                            ud[u.index as usize] = if u.dword == 8 && resolved != 0 { 2 } else { resolved };
+                        }
+                    }
+                    let out = host.dispatch(root, pso, &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))], views: &views,
+                        samplers: &[], groups: [1, 1, 1],
+                    }).expect("dispatch");
+                    assert_eq!(out, vec![vec![expected, 2.0f32.to_bits()]], "{label}/{case}/resolved={resolved}");
+                    println!("PHASE10_MULTI_OUTPUT backend={label} case={case} resolved={resolved} oracle=exact");
+                    ran += 1;
+                }
+            }
+        }
+        println!("PHASE10_MULTI_TOTAL arms={ran}");
     }
 
     /// A typed buffer read through its record keeps hashing its key's places at

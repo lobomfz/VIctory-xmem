@@ -2091,16 +2091,17 @@ impl State {
             let t = stage.translated();
             STORES.set(t.stores);
             WRITE_PAGES.set(stage.page_param.is_some());
-            let request = if compute && victory_shader::emit::records_resolved() {
+            let request: Vec<(u8, u32)> = if compute && victory_shader::emit::records_resolved() {
                 t.host.user_data.iter()
-                    .find(|u| u.root == RootType::Other(victory_shader::emit::USER_RESOLVED_RECORD))
+                    .filter(|u| u.root == RootType::Other(victory_shader::emit::USER_RESOLVED_RECORD))
                     .map(|u| (u.slot, u.dword))
+                    .collect()
             } else {
-                None
+                Vec::new()
             };
             #[cfg(feature = "diagnostics")]
-            let resolved_started = request.is_some().then(crate::clock::Instant::now);
-            let (made, resolved) = self.record_tables(list, canon, &t.tables, compute, request);
+            let resolved_started = (!request.is_empty()).then(crate::clock::Instant::now);
+            let (made, resolved) = self.record_tables(list, canon, &t.tables, compute, &request);
             #[cfg(feature = "diagnostics")]
             let resolved_cpu_ns = resolved_started.map(|t| t.elapsed().as_nanos() as u64);
             WRITE_PAGES.set(false);
@@ -2199,7 +2200,7 @@ impl State {
                         use victory_shader::emit::USER_ROOT_ADDRESS;
                         values[u.index as usize] =
                             if kind == victory_shader::emit::USER_RESOLVED_RECORD {
-                                if request == Some((u.slot, u.dword)) { resolved } else { 0 }
+                                resolved.iter().find(|&&(slot, dword, _)| slot == u.slot && dword == u.dword).map_or(0, |v| v.2)
                             } else if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
                                 self.root_word(
                                     list,
@@ -2257,19 +2258,14 @@ impl State {
                     }
                 }
                 #[cfg(feature = "diagnostics")]
-                if let (Some((slot, dword)), Some(cpu_ns)) = (request, resolved_cpu_ns)
-                    && let Some(u) = t.host.user_data.iter().find(|u| {
-                        u.root == RootType::Other(victory_shader::emit::USER_RESOLVED_RECORD)
-                            && u.slot == slot && u.dword == dword
-                    })
-                {
+                if let Some(cpu_ns) = resolved_cpu_ns {
                     static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
                     static BOUND: AtomicU64 = AtomicU64::new(0);
                     static COST: AtomicU64 = AtomicU64::new(0);
-                    let bound = values[u.index as usize] != 0;
-                    let hits = BOUND.fetch_add(u64::from(bound), Ordering::Relaxed) + u64::from(bound);
+                    let bound = resolved.iter().filter(|v| v.2 != 0).count() as u64;
+                    let hits = BOUND.fetch_add(bound, Ordering::Relaxed) + bound;
                     let cost = COST.fetch_add(cpu_ns, Ordering::Relaxed) + cpu_ns;
-                    let attempts = ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1;
+                    let attempts = ATTEMPTS.fetch_add(request.len() as u64, Ordering::Relaxed) + request.len() as u64;
                     if attempts.is_power_of_two() {
                         tracing::info!(attempts, hits, total_record_table_cpu_ns = cost,
                             "resolved texture root constants recorded (CPU census; not GPU execution)");
@@ -2713,18 +2709,18 @@ impl State {
         c: &'static crate::records::Canon,
         plan: &TablePlan,
         compute: bool,
-        request: Option<(u8, u32)>,
-    ) -> (Few<(u8, u32), 16>, u32) {
+        request: &[(u8, u32)],
+    ) -> (Few<(u8, u32), 16>, Vec<(u8, u32, u32)>) {
         const REACH: u64 = 0xE000_0000;
         let space = u64::from(victory_shader::emit::RECORDS_SPACE);
         let mut made = Few::default();
-        let mut resolved = 0;
+        let mut resolved = Vec::new();
         for group in &plan.groups {
-            let capture = request.filter(|&(slot, dword)| {
+            let capture: Vec<u32> = request.iter().copied().filter(|&(slot, dword)| {
                 slot == group.slot && dword % 8 == 0 && group.indexed.is_empty()
                     && group.entry(dword / 8).is_some_and(|u| u.kind == ResourceType::Srv
                         && u.table_offset_dwords == dword && u.dwords == 8)
-            }).map(|(_, dword)| dword / 8);
+            }).map(|(_, dword)| dword / 8).collect();
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot))
             else {
                 continue;
@@ -2736,8 +2732,8 @@ impl State {
                 continue;
             }
             if crate::um::cpu_ask(table, u64::from(group.max_dword) * 4 + 32, "record table") {
-                if let Some((offset, slot)) = self.copy_record_table(list, c, group, table, group.max_dword / 8 + 1, compute, capture) {
-                    if capture.is_some() { resolved = slot; }
+                if let Some((offset, slot)) = self.copy_record_table(list, c, group, table, group.max_dword / 8 + 1, compute, &capture) {
+                    resolved.extend(slot.into_iter().map(|(k, slot)| (group.slot, k * 8, slot)));
                     made.push((group.slot, offset));
                     continue;
                 }
@@ -2757,9 +2753,9 @@ impl State {
                 if self.heap_of(table).is_some_and(|h| {
                     h.index(table)
                         .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
-                }) && let Some((offset, slot)) = self.copy_record_table(list, c, group, table, n, compute, capture)
+                }) && let Some((offset, slot)) = self.copy_record_table(list, c, group, table, n, compute, &capture)
                 {
-                    if capture.is_some() { resolved = slot; }
+                    resolved.extend(slot.into_iter().map(|(k, slot)| (group.slot, k * 8, slot)));
                     made.push((group.slot, offset));
                     continue;
                 }
@@ -2783,31 +2779,45 @@ impl State {
     // the ordinary scan cache. The existing list epoch invalidates both.
     fn copy_record_table(
         &mut self, list: &HostList, c: &'static crate::records::Canon,
-        group: &TableGroup, table: u64, n: u32, compute: bool, capture: Option<u32>,
-    ) -> Option<(u32, u32)> {
+        group: &TableGroup, table: u64, n: u32, compute: bool, capture: &[u32],
+    ) -> Option<(u32, Vec<(u32, u32)>)> {
         let tested = TESTED_DEPTH.get();
         let key = (table, std::ptr::from_ref(group) as usize, STORES.get(), tested.0);
-        let reusable = capture.filter(|_| group.uavs.is_empty() && group.indexed.is_empty());
+        let reusable = capture.first().copied().filter(|_| capture.len() == 1
+            && group.uavs.is_empty() && group.indexed.is_empty());
         if let Some(k) = reusable
             && let Some(&(epoch, offset, depth, Some((saved_k, slot)))) = self.scanned.get(&key)
             && epoch == list.epoch() && saved_k == k && slot != 0
         {
-            if depth { TESTED_DEPTH.set((tested.0, true)); }
-            return Some((offset, slot));
+            // The saved offset belongs to the fence-held snapshot, not the aside ring.
+            let pinned = u64::from(victory_shader::emit::RECORDS_SPACE) + u64::from(offset);
+            let unchanged = unsafe {
+                ((table + u64::from(k) * 32) as *const [u32; 8]).read_volatile()
+                    == ((pinned + u64::from(k) * 32) as *const [u32; 8]).read_volatile()
+            };
+            if unchanged {
+                if depth { TESTED_DEPTH.set((tested.0, true)); }
+                return Some((offset, vec![(k, slot)]));
+            }
+        }
+        // A newly prepared table must not resolve against a cached scan of a different copy.
+        if !capture.is_empty() {
+            self.scanned.remove(&key);
         }
         let (copy, snapshot) = self.beside_snapshot(list, table, n, &[], capture)?;
         let offset = self.scan(list, c, group, table, copy, false, compute);
-        let slot = if offset == copy && capture.is_some() {
-            self.resolve_snapshot(list, c, table, capture, snapshot)
-        } else { 0 };
+        let slots: Vec<_> = if offset == copy {
+            snapshot.into_iter().map(|(k, words)| (k, self.resolve_snapshot(list, c, table, Some(k), Some(words)))).collect()
+        } else { Vec::new() };
         if let Some(k) = reusable
+            && let Some(&(_, slot)) = slots.first()
             && slot != 0
             && let Some((epoch, scanned_offset, _, saved)) = self.scanned.get_mut(&key)
             && *epoch == list.epoch() && *scanned_offset == copy
         {
             *saved = Some((k, slot));
         }
-        Some((offset, slot))
+        Some((offset, slots))
     }
 
     fn resolve_snapshot(
@@ -3008,23 +3018,23 @@ impl State {
     }
 
     fn beside(&mut self, list: &HostList, table: u64, n: u32, uncovered: &[u32]) -> Option<u32> {
-        self.beside_snapshot(list, table, n, uncovered, None).map(|v| v.0)
+        self.beside_snapshot(list, table, n, uncovered, &[]).map(|v| v.0)
     }
 
     fn beside_snapshot(
-        &mut self, list: &HostList, table: u64, n: u32, uncovered: &[u32], capture: Option<u32>,
-    ) -> Option<(u32, Option<[u32; 8]>)> {
+        &mut self, list: &HostList, table: u64, n: u32, uncovered: &[u32], capture: &[u32],
+    ) -> Option<(u32, Vec<(u32, [u32; 8])>)> {
         let bytes = n as usize * 32;
         // Only a fence-tracked table can bypass runtime descriptor lookup.
         // On pool exhaustion, preserve the existing copying path without resolving.
-        let pinned = capture.and_then(|_| list.resolved_table(bytes));
+        let pinned = if capture.is_empty() { None } else { list.resolved_table(bytes) };
         let to = match pinned {
             Some(at) => at,
             None => crate::records::aside(bytes)?,
         };
         unsafe { std::ptr::copy_nonoverlapping(table as *const u8, to as *mut u8, bytes) };
-        let snapshot = capture.filter(|k| pinned.is_some() && *k < n && !uncovered.contains(k))
-            .map(|k| unsafe { ((to + k as usize * 32) as *const [u32; 8]).read_unaligned() });
+        let snapshot = capture.iter().copied().filter(|k| pinned.is_some() && *k < n && !uncovered.contains(k))
+            .map(|k| (k, unsafe { ((to + k as usize * 32) as *const [u32; 8]).read_unaligned() })).collect();
         for &k in uncovered {
             let record = (to + k as usize * 32) as *mut [u32; 4];
             let moved = crate::records::place(table + u64::from(k) * 32).and_then(|(from, len)| {

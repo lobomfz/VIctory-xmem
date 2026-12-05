@@ -23,6 +23,24 @@ jobs:
           if grep -q 'PHASE10_NATIVE_TOTAL arms=0' snapshot-native.txt; then
             echo "::warning::No SM6.6 device; native output oracle NOT executed"
           fi
+      - name: Two prepared texture records (required WARP execution)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib resolved_two_texture_native_output_oracle -- --nocapture --test-threads=1 2>&1 | tee snapshot-multi.txt
+          grep -Eq 'PHASE10_MULTI_TOTAL arms=9
+        run: cargo test --locked -p victory-gpu --lib snapshot_record_key_validation
+      - name: Fence-held snapshot range allocator
+        run: cargo test --locked -p victory-gpu --lib snapshot_aside_ranges_do_not_overlap_live_lists
+      - name: Production compile
+        run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: snapshot-native
+          path: snapshot-native.txt
+          if-no-files-found: warn
+ snapshot-multi.txt
       - name: Record key oracle
         run: cargo test --locked -p victory-gpu --lib snapshot_record_key_validation
       - name: Fence-held snapshot range allocator
