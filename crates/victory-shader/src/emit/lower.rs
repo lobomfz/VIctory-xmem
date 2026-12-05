@@ -581,7 +581,7 @@ struct Lower<'a> {
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
-    native_halves: HashMap<Value, [V; 2]>,
+    native_halves: HashMap<Value, (usize, [V; 2])>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -15471,7 +15471,8 @@ impl<'a> Lower<'a> {
                 let cached = match v.src.get(k) {
                     Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg))
                         .and_then(|value| self.native_halves.get(&value))
-                        .map(|pair| pair[usize::from(sel)]),
+                        .filter(|(block, _)| *block == c)
+                        .map(|(_, pair)| pair[usize::from(sel)]),
                     _ => None,
                 };
                 let h = match cached {
@@ -15494,7 +15495,7 @@ impl<'a> Lower<'a> {
         let packed = self.s.m.bin(c, Bin::Or, words[0], hi);
         self.write(inst, Reg::V(reg), packed, None);
         if let Some(new) = inst.write(Reg::V(reg)) {
-            self.native_halves.insert(new, [results[0], results[1]]);
+            self.native_halves.insert(new, (c, [results[0], results[1]]));
         }
         Ok(())
     }
