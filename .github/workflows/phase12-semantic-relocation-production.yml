@@ -25,7 +25,7 @@ jobs:
           set -euo pipefail
           git rev-parse HEAD
           cargo test --locked --release -p victory-shader --lib semantic_relocation_translated_scan_oracle -- --nocapture --test-threads=1 2>&1 | tee scan.txt
-          test "$(grep -c '^SEMANTIC_RELOCATION_EXACT ' scan.txt)" = 7
+          python -c 'import re, pathlib; rows=re.findall(r"(?m)^(?:test emit::semantic_relocation::tests::semantic_relocation_translated_scan_oracle \.\.\. )?SEMANTIC_RELOCATION_EXACT blocks=(\d+) cap=(\d+) wall_us=(\d+)\s*$", pathlib.Path("scan.txt").read_text()); assert sorted((int(n),int(c)) for n,c,t in rows if int(t)>0)==sorted([(0,64),(1,1),(63,1),(64,32),(65,32),(127,65),(260,128)]), rows'
       - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - uses: actions/upload-artifact@v4
         if: always()
