@@ -1036,6 +1036,11 @@ fn create() -> windows::core::Result<Host> {
 
 impl Host {
     /// The driver's version, as the system counts it (0: not known).
+    pub(crate) fn physical_amd_adapter(&self) -> bool {
+        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1().ok() })
+            .is_some_and(|d| d.VendorId == 0x1002 && d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+    }
+
     pub(crate) fn adapter_id(&self) -> [u8; 16] {
         let desc = self
             .adapter
@@ -2422,6 +2427,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Immutable detile snapshots retain their allocation lease until reset.
+    detile_snapshots: Vec<std::sync::Arc<crate::gpudetile::Prepared>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -5806,6 +5813,7 @@ impl HostList {
                         .then(|| rtstamps::port(|| list, "port: texture uploads"))
                         .flatten();
                     for (upload, (_, levels)) in uploads {
+                        upload.keep_gpu_detile(self);
                         upload.record(list, *levels);
                     }
                 }
@@ -6427,6 +6435,13 @@ impl HostList {
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
+        }
+    }
+
+    pub(crate) fn keep_detile_snapshot(&self, snapshot: &std::sync::Arc<crate::gpudetile::Prepared>) {
+        let mut deferred = self.deferred();
+        if !deferred.detile_snapshots.iter().any(|held| std::sync::Arc::ptr_eq(held, snapshot)) {
+            deferred.detile_snapshots.push(snapshot.clone());
         }
     }
 

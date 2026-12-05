@@ -113,6 +113,8 @@ mod texlate;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]
+mod gpudetile;
+#[cfg(windows)]
 pub mod timeline;
 #[cfg(windows)]
 #[cfg(windows)]
