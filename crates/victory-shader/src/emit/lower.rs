@@ -56,6 +56,42 @@ pub fn quad_guard_on() -> bool {
     })
 }
 
+/// Batch proven independent split-wave lane reads. Off until measured.
+pub fn batch_lane_reads_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BATCH_LANE_READS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_BATCH_LANE_READS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_BATCH_LANE_READS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_BATCHED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Inspired by CNF/Larp 85b5b41a99d7685823ce43854b5f524f3109f536,
+// emit/by_hash/batched_lane_reads.rs (CS_IrradianceCache_IntegrateIrradianceSH).
+// Admit only plain literal-lane reads of already lowered SSA vector values.
+fn batch_lane_operand(inst: &Inst) -> Option<(u32, Value)> {
+    if inst.name() != "v_readlane_b32" {
+        return None;
+    }
+    let Fields::Valu(v) = &inst.fields else { return None };
+    if v.dpp.is_some() || v.sdwa.is_some() || v.abs != 0 || v.neg != 0 {
+        return None;
+    }
+    let Operand::Vector { reg, .. } = *v.src.first()? else { return None };
+    let lane = match *v.src.get(1)? {
+        Operand::Const(c) => crate::resource::inline(c)?,
+        Operand::Literal(n) => n,
+        _ => return None,
+    };
+    Some((lane & 63, inst.read(Reg::V(reg))?))
+}
+
 fn quad_guard_swizzle_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "2"))
@@ -686,6 +722,8 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    batch_slots: Option<(u32, u32)>,
+    lane_batch: HashMap<(usize, usize), V>,
     /// Per IR block, whether every launched lane runs it ([`all_lane_blocks`]);
     /// `None` if the CFG has an indirect exit.
     all_lanes_map: Option<Vec<bool>>,
@@ -2586,6 +2624,22 @@ impl<'a> Lower<'a> {
                 s.wave_size = Some(wave);
             }
         }
+        // Reserve bounded, disjoint scratch for each console wave.
+        let batch_slots = if batch_lane_reads_on()
+            && exchange.as_ref().is_some_and(|e| !e.1)
+            && !maybe_partial_wave && !LOCAL_WAVES.get()
+        {
+            let group = s.threads.unwrap_or([0; 3]).iter().product::<u32>();
+            let count = p.blocks.iter().map(|b| b.insts.iter()
+                .filter(|i| batch_lane_operand(i).is_some()).count())
+                .max().unwrap_or(0).min(32) as u32;
+            let words = count * group.div_ceil(64);
+            if count >= 2 && s.lds_dwords + words <= 16_384 {
+                let base = s.lds_dwords;
+                s.lds_dwords += words;
+                Some((base, count))
+            } else { None }
+        } else { None };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
@@ -2736,6 +2790,8 @@ impl<'a> Lower<'a> {
                 _ => Default::default(),
             },
             exchange,
+            batch_slots,
+            lane_batch: HashMap::new(),
             all_lanes_map,
             maybe_partial_wave,
             clane: None,
@@ -6658,6 +6714,78 @@ impl<'a> Lower<'a> {
         self.s.flags |= flags::WAVE_OPS;
         self.clane = Some(cl);
         cl
+    }
+
+    /// One rendezvous for independent literal-lane reads in the same full-lane block.
+    /// No crossing memory, control flow, EXEC updates, or whole-wave sections.
+    fn batch_lane_read(&mut self, inst: &Inst, first_value: V) -> Option<V> {
+        let (base, capacity) = self.batch_slots?;
+        let b = self.cur_ir;
+        if self.maybe_partial_wave || self.src0.is_some() || self.idx.sections.contains_key(&b) {
+            return None;
+        }
+        let (lane, _) = batch_lane_operand(inst)?;
+        let block = &self.x.p.blocks[b];
+        let index = block.insts.iter().position(|i| std::ptr::eq(i, inst))?;
+        if let Some(value) = self.lane_batch.remove(&(b, index)) {
+            return Some(value);
+        }
+        let mut values = vec![(index, first_value)];
+        for (next, i) in block.insts.iter().enumerate().skip(index + 1) {
+            if values.len() == capacity as usize { break; }
+            if self.x.res.waterfall.compares.contains(&(b, next)) { break; }
+            if let Some((other_lane, src)) = batch_lane_operand(i) {
+                if other_lane != lane { break; }
+                let Some(&Val::I32(v)) = self.vals.get(&src) else { break };
+                values.push((next, v));
+            } else {
+                // A plain move may consume an earlier read but cannot change EXEC.
+                let Fields::Valu(v) = &i.fields else { break };
+                if i.name() != "v_mov_b32" || v.dpp.is_some() || v.sdwa.is_some()
+                    || !matches!(v.dst, Some(Operand::Vector { .. }))
+                { break; }
+            }
+        }
+        if values.len() < 2 { return None; }
+        let count = values.len();
+        let thread = self.console_thread();
+        let six = self.s.m.i32(6);
+        let wave = self.s.m.bin(self.cur, Bin::LShr, thread, six);
+        let stride = self.s.m.i32(capacity);
+        let offset = self.s.m.bin(self.cur, Bin::Mul, wave, stride);
+        let start = self.s.m.i32(base);
+        let offset = self.s.m.bin(self.cur, Bin::Add, offset, start);
+        let lane = self.s.m.i32(lane);
+        let cl = self.console_lane();
+        let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
+        let at = self.begin_guarded(Some(is));
+        let lds = self.s.lds();
+        for (n, &(_, v)) in values.iter().enumerate() {
+            let n = self.s.m.i32(n as u32);
+            let k = self.s.m.bin(self.cur, Bin::Add, offset, n);
+            let ptr = self.s.m.element(self.cur, lds, k);
+            self.s.m.store(self.cur, ptr, v);
+        }
+        self.end_guarded(at, &[]);
+        let c = self.cur;
+        self.group_sync(c);
+        let mut first = None;
+        for (n, (i, _)) in values.into_iter().enumerate() {
+            let n = self.s.m.i32(n as u32);
+            let k = self.s.m.bin(c, Bin::Add, offset, n);
+            let ptr = self.s.m.element(c, lds, k);
+            let value = self.s.m.load(c, ptr);
+            if i == index { first = Some(value); } else {
+                self.lane_batch.insert((b, i), value);
+            }
+        }
+        self.group_sync(c);
+        #[cfg(test)]
+        TEST_BATCHED_READS.set(TEST_BATCHED_READS.get() + count);
+        if crate::envs::var_os("VICTORY_BATCH_LANE_READS_TRACE").is_some() {
+            eprintln!("PHASE12_LANE_BATCH count={count} barriers={} -> 2", count * 2);
+        }
+        Some(first.expect("nonempty lane batch"))
     }
 
     /// A group barrier with an LDS fence in `block`.
@@ -14437,6 +14565,9 @@ impl<'a> Lower<'a> {
                     if !self.all_lanes(self.cur_ir) {
                         need(self.cur_ir);
                         return Err("a lane read where not every lane runs");
+                    }
+                    if let Some(r) = self.batch_lane_read(inst, a) {
+                        return int(self, r);
                     }
                     let k63 = self.s.m.i32(63);
                     let lane = self.s.m.bin(self.cur, Bin::And, lane, k63);

@@ -1,0 +1,15 @@
+name: Phase 12 semantic lane batch
+on:
+  push:
+    branches: [perf/phase12-semantic-lane-batch-20261205]
+  workflow_dispatch:
+jobs:
+  exact:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: pwsh
+        run: |
+          cargo test --locked -p victory-shader --lib phase12_lane_batch_exact -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
