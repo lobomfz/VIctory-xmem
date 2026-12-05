@@ -20,12 +20,12 @@ PROFILE=diag ./build.sh
 ### Performance analysis
 
 ```sh
-tools/session-fps.sh [log] [min-draws]
+tools/session-fps.sh [log]
 ```
 
-Replace or omit the bracketed arguments. The tool summarizes in-world
-`stats: frame` samples: average, median, min, max, preparation time and copy
-time.
+Omit the argument to read `local/run/last.log`. The tool summarizes the
+per-frame `present timing` samples: frametime average, median, min, max and
+the 1% low.
 
 - Compare runs with fixed paging settings, at the same save, output size and
   refresh rate.
