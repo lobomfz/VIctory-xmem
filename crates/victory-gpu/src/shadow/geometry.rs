@@ -146,6 +146,113 @@ mod tests {
             back.Unmap(0,None);
         }
     }
+    // Real write-watched title allocation and the ordinary registered Shadow
+    // path, including refresh deduplication, upload and synchronous retirement.
+    struct Watched {
+        at: usize,
+        size: usize,
+    }
+    impl Watched {
+        fn new(size: usize) -> Self {
+            use windows_sys::Win32::System::Memory::*;
+            let at = unsafe { VirtualAlloc(std::ptr::null(), size,
+                MEM_RESERVE | MEM_COMMIT | 0x20_0000, PAGE_READWRITE) } as usize;
+            assert_ne!(at, 0);
+            super::super::register(at, at as u64, size as u64);
+            Self { at, size }
+        }
+    }
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            super::super::unregister(self.at, self.at as u64);
+            crate::watch::title_memory_unmapping(self.at, self.size);
+            unsafe { windows_sys::Win32::System::Memory::VirtualFree(
+                self.at as _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE); }
+        }
+    }
+
+    #[test]
+    #[ignore = "real production Shadow and immutable prelude comparison"]
+    fn owned_geometry_against_shadow_cache() {
+        let host = crate::host::host().expect("D3D12 device");
+        let blocks = std::env::var("GEOMETRY_BLOCKS").unwrap_or("4".into()).parse::<usize>().unwrap();
+        assert!(blocks == 4 || blocks == 8);
+        for size in [65536usize, 1048576] {
+            for period in [1usize, 4, 16] {
+                let inputs: Vec<Vec<u8>> = (0..16).map(|g|
+                    (0..size).map(|i| (i.wrapping_mul(17) + g * 113) as u8).collect()
+                ).collect();
+                let run = |candidate: bool| {
+                    let source = Watched::new(size);
+                    let span = Span { allocation: source.at as u64, start: 0, len: size as u64 };
+                    let mut store = GeometryGenerations::new(4 * size as u64);
+                    let mut token = None;
+                    let back = host.read_back_buffer(size as u64).unwrap();
+                    let list = host.new_list().unwrap();
+                    let before = UPLOADS.load(Ordering::Relaxed);
+                    let shadow_before = super::super::CARD_STATS[0].load(Ordering::Relaxed);
+                    let mut refreshes = 0;
+                    let mut verified = 0;
+                    let mut ns = 0u128;
+                    for i in 0..16 {
+                        let data = &inputs[i / period];
+                        let start = Instant::now();
+                        if i % period == 0 {
+                            // The explicit fixture owner revokes before mutation.
+                            store.invalidate(span);
+                            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), source.at as *mut u8, size); }
+                            if candidate {
+                                let owned = unsafe { std::slice::from_raw_parts(source.at as *const u8, size) }.to_vec();
+                                token = Some(store.publish(host, span, owned).expect("publish"));
+                            }
+                        }
+                        let buffer = if candidate {
+                            let token = token.unwrap();
+                            assert!(store.bind_read(&list, token, 0, size as u64).is_some());
+                            store.entries.get(&token).unwrap().resource.clone()
+                        } else {
+                            let shadow = super::super::find(source.at as u64, size as u64).expect("registered shadow");
+                            assert!(!shadow.in_place(), "this control is the two-sided cache, not UM");
+                            shadow.refresh(&list, source.at as u64, size as u64);
+                            refreshes += 1;
+                            shadow.buffer.clone()
+                        };
+                        list.keep(&buffer);
+                        list.keep(&back);
+                        unsafe { list.list.CopyBufferRegion(&back, 0, &buffer, 0, size as u64); }
+                        list.close();
+                        host.execute(&[&list]);
+                        list.reset();
+                        ns += start.elapsed().as_nanos();
+                        // Exclude the independent oracle's CPU comparison, not the
+                        // actual GPU copy or fence, from the measured wall time.
+                        verify(&back, data);
+                        verified += 1;
+                    }
+                    assert_eq!(verified, 16);
+                    let uploads = UPLOADS.load(Ordering::Relaxed) - before;
+                    let shadow_bytes = super::super::CARD_STATS[0].load(Ordering::Relaxed) - shadow_before;
+                    assert_eq!(uploads, if candidate { (16 / period) as u64 } else { 0 });
+                    if !candidate {
+                        assert_eq!(shadow_bytes, (16 / period * size) as u64,
+                            "baseline must actually reuse its write-watched cached copies");
+                    } else {
+                        assert_eq!(shadow_bytes, 0);
+                    }
+                    assert_eq!(host.log_messages(), None);
+                    (ns, refreshes, shadow_bytes + uploads * size as u64)
+                };
+                for arm in [false, true] { run(arm); }
+                for block in 0..blocks {
+                    for candidate in if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] } {
+                        let (ns, refreshes, bytes) = run(candidate);
+                        println!("GEOMETRY_SHADOW_EXACT size={size} period={period} block={block} candidate={} ns={ns} refreshes={refreshes} uploaded_bytes={bytes}", candidate as u8);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore="explicit D3D12 execution required"]
     fn owned_geometry_generations_exact() {
