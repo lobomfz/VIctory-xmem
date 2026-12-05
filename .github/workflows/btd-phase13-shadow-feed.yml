@@ -1,0 +1,12 @@
+name: BTD Phase 13 announced shadow copies
+on:
+  push:
+    branches: ['btd/phase13-announced-shadow-feed-20261206']
+jobs:
+  exact:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p victory-gpu announced_copy_credits_only_complete_shadow_pages
+      - run: cargo check -p victory-gpu --features diagnostics

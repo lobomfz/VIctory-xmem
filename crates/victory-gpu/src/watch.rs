@@ -951,16 +951,16 @@ pub(crate) fn ask_once_end() {
 /// We wrote title memory `[at, at + len)` while a submission's one asking
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
-pub(crate) fn wrote(at: usize, len: usize) {
+pub(crate) fn wrote(at: usize, len: usize) -> Option<u64> {
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
     if len == 0 || !journal().kept {
         port7_count(P7_SKIPPED, 1);
-        return;
+        return None;
     }
     let mut j = journal_mut();
     if !j.kept || len == 0 {
-        return;
+        return None;
     }
     let now = next_asking();
     // What is copied from now on counts as copied after these writes (fork
@@ -975,6 +975,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
             j.notes.note(other / PAGE, WHOLE, now);
         }
     }
+    j.ahead.holds(at / PAGE, at.saturating_add(len).div_ceil(PAGE)).then_some(now)
 }
 
 /// The blocks of `[at, at + len)` whose pages the title shows at other

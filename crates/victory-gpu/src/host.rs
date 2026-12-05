@@ -6590,10 +6590,10 @@ impl HostList {
                     }
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
-                    crate::watch::wrote(dst, len);
+                    let announcement = crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
                     // ours did not change.
-                    crate::shadow::send_copied(dst, len);
+                    crate::shadow::send_copied(dst, len, announcement);
                     (started, len)
                 }
                 &Step::Fill(dst, src, len) => {
@@ -7559,7 +7559,7 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
-fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     let _cost = crate::texture::cost(1);
     #[cfg(feature = "diagnostics")]
     let _cpu = crate::texture::read_profile(src as usize, len);

@@ -172,15 +172,63 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// A title buffer copy was done on the CPU into `[dst, dst + len)`: all of it
 /// goes up to the copies in the card's memory that hold it, whether their
 /// CPU side held the same before or not.
-pub(crate) fn send_copied(dst: usize, len: usize) {
+pub(crate) fn send_copied(dst: usize, len: usize, announcement: Option<u64>) {
+    static FEED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *FEED.get_or_init(|| {
+        std::env::var("VICTORY_ANNOUNCED_SHADOW_COPY").as_deref() == Ok("1")
+    });
     for shadow in carded_copies() {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
-        let (from, to) = (dst.max(start), (dst + len).min(end));
+        let (from, to) = (dst.max(start), dst.saturating_add(len).min(end));
         if from >= to {
             continue;
         }
+        // Only a kernel-watched, ordinary GPU-local replica can credit a
+        // complete announced page. GPU-owned and uncertain ranges stay on
+        // the original refresh path.
+        if enabled
+            && shadow.watched.load(Ordering::Relaxed) == 1
+            && !shadow.changes_only.load(Ordering::Relaxed)
+            && shadow.card.as_ref().is_some_and(|card| card.on_card)
+            && let Some(stamp) = announcement
+        {
+            let mut copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: the intersection lies inside the CPU replica.
+            let data = unsafe { shadow.data.add(from - start) };
+            if crate::host::read(from as *const u8, data, to - from) {
+                shadow.card_changed(from - start, to - start);
+                let bytes = credit_announced_pages(&mut copied, start, end, from, to, stamp);
+                #[cfg(feature = "diagnostics")]
+                if bytes != 0 {
+                    tracing::trace!(bytes, "announced shadow bytes credited");
+                }
+                let _ = bytes;
+                continue;
+            }
+            // A partial/failed read cannot establish freshness.
+        }
         shadow.copy(from, to);
     }
+}
+
+/// Credit only complete shadow-page intersections, never uncovered bytes.
+/// The submission's journal stamp is assigned before the exact snapshot.
+fn credit_announced_pages(
+    copied: &mut [u64], start: usize, end: usize, from: usize, to: usize, stamp: u64,
+) -> usize {
+    if from >= to || stamp == 0 {
+        return 0;
+    }
+    let mut bytes = 0;
+    for page in from / PAGE..=(to - 1) / PAGE {
+        let first = (page * PAGE).max(start);
+        let last = (page + 1).saturating_mul(PAGE).min(end);
+        if from <= first && to >= last && let Some(at) = copied.get_mut(page - start / PAGE) {
+            *at = stamp;
+            bytes += last - first;
+        }
+    }
+    bytes
 }
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
@@ -210,7 +258,20 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 
 #[cfg(test)]
 mod card_tests {
-    use super::joined;
+    use super::{joined, credit_announced_pages, PAGE};
+
+    #[test]
+    fn announced_copy_credits_only_complete_shadow_pages() {
+        let mut copied = [0, 7, 0, 0];
+        let start = 32;
+        let end = 3 * PAGE + 48;
+        assert_eq!(credit_announced_pages(&mut copied, start, end, 64, 3 * PAGE + 16, 11), 2 * PAGE);
+        assert_eq!(copied, [0, 11, 11, 0]);
+        assert_eq!(credit_announced_pages(&mut copied, start, end, start, end, 12), end - start);
+        assert_eq!(copied, [12; 4]);
+        assert_eq!(credit_announced_pages(&mut copied, start, end, start, end, 0), 0);
+        assert_eq!(copied, [12; 4]);
+    }
 
     #[test]
     fn ranges_join_where_they_touch() {
