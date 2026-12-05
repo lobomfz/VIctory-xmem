@@ -353,6 +353,10 @@ VICTORY_BVH_LOOKAHEAD=
 # label: Reuse guest page lookups
 VICTORY_REUSE_GUEST_PAGES=0
 
+# Experimental: use resource-scoped host barriers for eligible whole-resource texture dependencies.
+# label: Scoped texture barriers
+VICTORY_TEXTURE_BARRIERS=
+
 # group: Misc
 
 # PC-style keyboard and mouse controls (see Controls in the README).
