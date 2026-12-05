@@ -1273,8 +1273,16 @@ mod tests {
     fn gpudetile_production_prepared_copy_exact_and_paired() {
         use std::time::Instant;
         assert!(enabled(), "run with VICTORY_GPU_DETILE=1");
-        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+        let physical = std::env::var("VICTORY_GPU_DETILE_TEST_AMD").as_deref() == Ok("1");
         let host = crate::host::host().expect("native host");
+        if physical {
+            assert_ne!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+            assert!(host.physical_amd_adapter() && production_enabled(), "physical AMD required");
+        } else {
+            assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+            assert!(!production_enabled(), "software path must refuse production");
+        }
+        println!("GPU_DETILE_ADAPTER id={:?} physical={physical}", host.adapter_id());
         let layout = Layout::new(&Desc {
             dimension: Dimension::Tex2d, width: 1024, height: 512, depth: 1,
             mips: 1, element_bytes: 4, block: 1, samples: 1,
@@ -1302,9 +1310,7 @@ mod tests {
         layout.detile(&tiled, 0, 0, &mut expected, pitch, pitch * rows as usize).unwrap();
         assert!(plan(&layout, tiled.len(), fp, rows).is_some());
         assert!(plan(&layout, tiled.len()-1, fp, rows).is_none());
-        assert!(!production_enabled(), "WARP must not enter production");
-        assert!(Prepared::prepare(&layout, &tiled, fp, rows).is_none());
-        let run = |gpu: bool| -> (u128,u128) {
+        let run = |mode: u8| -> (u128,u128) {
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
             let mut tex: Option<ID3D12Resource> = None;
             unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
@@ -1314,8 +1320,17 @@ mod tests {
             let list = host.new_list().unwrap();
             let mut input = tiled.clone();
             let start = Instant::now();
-            let prepared = gpu.then(|| Prepared::prepare_diagnostic(&layout, &input, fp, rows).expect("diagnostic eligibility"));
-            let cpu = if gpu { None } else {
+            let prepared = match mode {
+                0 => None,
+                1 => Some(Prepared::prepare_diagnostic(&layout, &input, fp, rows).expect("diagnostic eligibility")),
+                2 => {
+                    let p = Prepared::prepare(&layout, &input, fp, rows);
+                    assert_eq!(p.is_some(), physical, "actual production admission");
+                    p
+                }
+                _ => unreachable!(),
+            };
+            let cpu = if prepared.is_some() { None } else {
                 let (buffer, ptr) = host.texture_staging(total).expect("CPU staging");
                 let dst = unsafe { std::slice::from_raw_parts_mut(ptr, total as usize) };
                 layout.detile(&input, 0, 0, dst, pitch, pitch * rows as usize).unwrap();
@@ -1375,14 +1390,16 @@ mod tests {
             }
             (prep_ns, elapsed_ns)
         };
-        run(false); run(true);
-        for block in 0..4 {
-            let order = if block % 2 == 0 { [0,1,1,0] } else { [1,0,0,1] };
+        // WARP diagnostic correctness only; do not re-time the known slow GPU route.
+        if !physical { run(1); }
+        run(0); run(2);
+        for block in 0..8 {
+            let order = if block % 2 == 0 { [0,2,2,0] } else { [2,0,0,2] };
             let mut prep = [0u128;4]; let mut total = [0u128;4];
             for (i,arm) in order.iter().enumerate() {
-                (prep[i],total[i]) = run(*arm == 1);
+                (prep[i],total[i]) = run(*arm);
             }
-            println!("GPU_DETILE_PREPARED block={block} order={order:?} prep_ns={prep:?} total_ns={total:?} oracle=exact");
+            println!("GPU_DETILE_PRODUCTION block={block} order={order:?} prep_ns={prep:?} total_ns={total:?} oracle=exact physical={physical}");
         }
     }
 
