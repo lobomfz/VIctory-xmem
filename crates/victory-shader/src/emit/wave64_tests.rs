@@ -2164,37 +2164,61 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     assert_eq!(wave, Some(32));
 }
 
+fn phase12_lane_batch_fixture(lanes: [u32; 3]) -> NativeProgram {
+    let mut words = vec![vop2(0x25, 6, k(1), 0), vop2(0x25, 7, k(2), 0), vop2(0x25, 8, k(3), 0)];
+    for (n, lane) in lanes.into_iter().enumerate() {
+        words.extend(vop3(0x360, 14 + n as u32, v(6 + n as u32), k(lane)));
+    }
+    words.extend([vop1(0x01, 9, 14), vop1(0x01, 10, 15), vop1(0x01, 11, 16)]);
+    words.extend(stores([9, 10, 11, 0]));
+    native(&words)
+}
+
+fn phase12_lane_batch_lower(native: &NativeProgram, enabled: bool, expected: usize) -> HostShader {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+    lower::TEST_BATCH_LANE_READS.set(Some(enabled));
+    lower::TEST_BATCHED_READS.set(0);
+    let shader = lowered(native, &p, &HashSet::new()).expect("lower");
+    let batched = lower::TEST_BATCHED_READS.get();
+    lower::TEST_BATCH_LANE_READS.set(None);
+    assert_eq!(batched, expected);
+    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("DXIL validator required");
+    let mut shader = shader;
+    validator.validate(&mut shader.dxil).expect("validate");
+    eprintln!("PHASE12_LANE_BATCH_LOWER enabled={enabled} batched={batched}");
+    shader
+}
+
+#[test]
+fn phase12_lane_batch_admission() {
+    let native = phase12_lane_batch_fixture([40; 3]);
+    let baseline = phase12_lane_batch_lower(&native, false, 0);
+    let candidate = phase12_lane_batch_lower(&native, true, 3);
+    assert_ne!(baseline.dxil, candidate.dxil);
+    let mixed = phase12_lane_batch_fixture([0, 40, 1]);
+    let _ = phase12_lane_batch_lower(&mixed, true, 0);
+}
+
 #[test]
 fn phase12_lane_batch_exact() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let mut words = vec![vop2(0x25, 6, k(1), 0), vop2(0x25, 7, k(2), 0), vop2(0x25, 8, k(3), 0)];
-    words.extend(vop3(0x360, 14, v(6), k(40)));
-    words.extend(vop3(0x360, 15, v(7), k(40)));
-    words.extend(vop3(0x360, 16, v(8), k(40)));
-    words.extend([vop1(0x01, 9, 14), vop1(0x01, 10, 15), vop1(0x01, 11, 16)]);
-    words.extend(stores([9, 10, 11, 0]));
-    let native = native(&words);
-    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+    let native = phase12_lane_batch_fixture([40; 3]);
+    let baseline = phase12_lane_batch_lower(&native, false, 0);
+    let candidate = phase12_lane_batch_lower(&native, true, 3);
     let host = Host::new(true).expect("WARP required");
+    eprintln!("PHASE12_LANE_BATCH_WAVE32 supported={}", host.runs_wave32());
+    assert!(host.runs_wave32(), "WARP cannot execute the required wave32 pipeline");
     let expected: Vec<u32> = (0..64).flat_map(|t| [41, 42, 43, t]).collect();
     for enabled in [false, true, true, false] {
-        lower::TEST_BATCH_LANE_READS.set(Some(enabled));
-        lower::TEST_BATCHED_READS.set(0);
-        let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
-        let batched = lower::TEST_BATCHED_READS.get();
-        lower::TEST_BATCH_LANE_READS.set(None);
-        assert_eq!(batched, if enabled { 3 } else { 0 });
-        if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-            let mut dxil = shader.dxil.clone();
-            validator.validate(&mut dxil).expect("validate");
-        }
-        let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+        let shader = if enabled { &candidate } else { &baseline };
+        let (root, pso) = host.compute_pipeline(shader).expect("pipeline");
         let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
         let out = host.dispatch(&root, &pso, &Dispatch {
             roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(256)],
             samplers: &[], groups: [1, 1, 1],
         }).expect("dispatch");
         same_as_console(&out[0], &expected);
-        eprintln!("PHASE12_LANE_BATCH_EXACT enabled={enabled} batched={batched}");
+        eprintln!("PHASE12_LANE_BATCH_EXACT enabled={enabled}");
     }
 }
