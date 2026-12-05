@@ -131,7 +131,7 @@ fn build() -> [u8; 32] {
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         if victory_shader::emit::bounded_relative_vgprs() {
-            bytes.extend_from_slice(b"proven relative VGPR bounds v1");
+            bytes.extend_from_slice(b"proven relative VGPR bounds v2 pre-SSA");
         }
         if victory_shader::emit::uniform_guest_loads() {
             bytes.extend_from_slice(b"uniform guest scalar load handles");
