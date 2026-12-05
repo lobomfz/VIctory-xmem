@@ -2710,7 +2710,7 @@ impl State {
             if crate::um::cpu_ask(table, u64::from(group.max_dword) * 4 + 32, "record table") {
                 if let Some((copy, snapshot)) = self.beside_snapshot(list, table, group.max_dword / 8 + 1, &[], capture) {
                     let offset = self.scan(list, c, group, table, copy, compute);
-                    if offset == copy {
+                    if offset == copy && capture.is_some() {
                         resolved = self.resolve_snapshot(list, c, table, capture, snapshot);
                     }
                     made.push((group.slot, offset));
@@ -2735,7 +2735,7 @@ impl State {
                 }) && let Some((copy, snapshot)) = self.beside_snapshot(list, table, n, &[], capture)
                 {
                     let offset = self.scan(list, c, group, table, copy, compute);
-                    if offset == copy {
+                    if offset == copy && capture.is_some() {
                         resolved = self.resolve_snapshot(list, c, table, capture, snapshot);
                     }
                     made.push((group.slot, offset));
