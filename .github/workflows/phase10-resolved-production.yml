@@ -12,6 +12,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Shader lowering and fallback
         run: cargo test --locked -p victory-shader --lib a_texture_finds_its_slot_at_the_places_its_record_carries
+      - name: Native shader output (explicit device coverage)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib resolved_texture_native_output_oracle -- --nocapture --test-threads=1 2>&1 | tee snapshot-native.txt
+          grep -Eq 'PHASE10_NATIVE_TOTAL arms=(0|9|18)
+        run: cargo test --locked -p victory-gpu --lib snapshot_record_key_validation
+      - name: Production compile
+        run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+ snapshot-native.txt
+          if grep -q 'PHASE10_NATIVE_TOTAL arms=0' snapshot-native.txt; then
+            echo "::warning::No SM6.6 device; native output oracle NOT executed"
+          fi
       - name: Record key oracle
         run: cargo test --locked -p victory-gpu --lib snapshot_record_key_validation
       - name: Production compile
