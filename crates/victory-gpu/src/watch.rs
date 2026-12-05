@@ -28,6 +28,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
 
+mod asking_ranges;
+use asking_ranges::AskingRanges;
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -551,7 +554,7 @@ pub(crate) fn lock_waits(frames: f64) -> String {
 /// answers, so until the answer is in the journal no other thread may ask
 /// about any of the same pages (it would be told they were not written).
 /// Taken before the journal's lock, never under it.
-static ASKING: (Mutex<Vec<(usize, usize)>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+static ASKING: (Mutex<AskingRanges>, Condvar) = (Mutex::new(AskingRanges::new()), Condvar::new());
 
 /// Pages `[first, last)` held in [`ASKING`] until dropped.
 struct Asking(usize, usize);
@@ -559,16 +562,16 @@ struct Asking(usize, usize);
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        if held.iter().any(|&(a, b)| a < last && first < b) {
+        if held.overlaps_range(first, last) {
             held = waited(0, || {
                 let mut held = held;
-                while held.iter().any(|&(a, b)| a < last && first < b) {
+                while held.overlaps_range(first, last) {
                     held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
                 }
                 held
             });
         }
-        held.push((first, last));
+        held.insert_range(first, last);
         Asking(first, last)
     }
 
@@ -581,12 +584,63 @@ impl Asking {
 impl Drop for Asking {
     fn drop(&mut self) {
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = held.iter().position(|&r| r == (self.0, self.1)) {
-            held.swap_remove(i);
-        }
+        held.remove_range(self.0, self.1);
         drop(held);
         ASKING.1.notify_all();
     }
+}
+
+/// Batch publication still serializes with other standalone ahead batches.
+/// A whole-submission asking takes the full range and excludes this batch.
+/// Lock order: standalone batches may hold AHEAD_BATCH while waiting on ASKING.
+/// The whole-submission path must never acquire AHEAD_BATCH, even indirectly.
+static AHEAD_BATCH: Mutex<()> = Mutex::new(());
+
+fn scoped_ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ASK_AHEAD_SCOPED"))
+}
+
+struct AheadAsking(Vec<(usize, usize)>);
+
+impl AheadAsking {
+    fn hold(ranges: Vec<(usize, usize)>) -> Self {
+        let union = AskingRanges::normalize_batch(ranges);
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if held.overlaps_batch(&union) {
+            held = waited(0, || {
+                let mut held = held;
+                while held.overlaps_batch(&union) {
+                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+                held
+            });
+        }
+        held.insert_batch(&union);
+        Self(union)
+    }
+}
+
+impl Drop for AheadAsking {
+    fn drop(&mut self) {
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        held.remove_batch(&self.0);
+        drop(held);
+        ASKING.1.notify_all();
+    }
+}
+
+// Return the range guard first so it is dropped before the batch mutex.
+fn hold_scoped_ahead(
+    ranges: Vec<(usize, usize)>,
+) -> Option<(AheadAsking, std::sync::MutexGuard<'static, ()>)> {
+    let batch = AHEAD_BATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let asking = AheadAsking::hold(ranges);
+    // A whole-submission asking can have published while we waited.
+    if journal().kept {
+        return None;
+    }
+    Some((asking, batch))
 }
 
 thread_local! {
@@ -690,27 +744,23 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     if journal().kept {
         return;
     }
-    let _all = (!held).then(Asking::hold_all);
+    let runs = asking_ranges::build_ahead_runs(&pieces, AHEAD_GAP, AHEAD_MAX);
+    // Even an empty run list supersedes the previous ahead journal entry.
+    // Keep the original hold and publication in that case.
+    let scoped = !held && !runs.is_empty() && scoped_ahead_on();
+    let _scoped = if scoped {
+        let Some(guard) = hold_scoped_ahead(runs.iter().map(|&(_, span)| span).collect()) else {
+            return;
+        };
+        Some(guard)
+    } else {
+        None
+    };
+    let _all = (!held && !scoped).then(Asking::hold_all);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        runs.push(i..k);
-        i = k;
-    }
     for (a, w) in (0..runs.len()).map(|r| {
         let (mut a, mut w) = (Vec::new(), Vec::new());
-        ask_run(&pieces[runs[r].clone()], &mut a, &mut w);
+        ask_run(&pieces[runs[r].0.clone()], &mut a, &mut w);
         (a, w)
     }) {
         asked.extend(a);
@@ -3147,6 +3197,54 @@ fn writable(at: usize) -> bool {
 #[cfg(test)]
 mod parts_tests {
     use super::*;
+
+    // The test uses the process-wide journal; run separately from other watch tests.
+    #[test]
+    #[ignore = "requires an isolated watch journal"]
+    fn scoped_wait_preserves_whole_submission_publication() {
+        use std::time::{Duration, Instant};
+
+        ask_once_end();
+        let whole = Asking::hold_all();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let superseded = hold_scoped_ahead(vec![(10, 20)]).is_none();
+            done_tx.send(superseded).unwrap();
+        });
+
+        // Observe the actual batch lock, not an arbitrary sleep, before publishing.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let waiting = loop {
+            match AHEAD_BATCH.try_lock() {
+                Ok(guard) => drop(guard),
+                Err(std::sync::TryLockError::WouldBlock) => break true,
+                Err(std::sync::TryLockError::Poisoned(_)) => break false,
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::yield_now();
+        };
+        {
+            let mut j = journal_mut();
+            j.ahead.set(vec![(30, 40)]);
+            j.kept = true;
+        }
+        drop(whole);
+        let result = done_rx.recv_timeout(Duration::from_secs(5));
+        let preserved = {
+            let j = journal();
+            j.kept && j.ahead.holds(30, 40) && !j.ahead.holds(10, 20)
+        };
+        ask_once_end();
+        assert!(waiting, "scoped batch did not enter its wait");
+        assert_eq!(result.unwrap(), true);
+        worker.join().unwrap();
+        assert!(preserved, "scoped batch overwrote a standing publication");
+        assert!(AHEAD_BATCH.try_lock().is_ok());
+        let held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!held.overlaps_range(10, 20));
+    }
 
     #[test]
     fn ranges_asked_ahead_hold_what_lies_in_one_of_them() {
