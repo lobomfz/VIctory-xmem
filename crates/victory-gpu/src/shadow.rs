@@ -278,6 +278,26 @@ fn workers() -> &'static Workers {
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
+    wide_ordered(jobs, false);
+}
+
+/// Only opted-in large refresh batches receive queue priority.
+pub(crate) fn refresh_priority(bytes: usize, enabled: bool) -> bool {
+    enabled && bytes >= 4 << 20
+}
+
+fn refresh_priority_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_PRIORITY"))
+}
+
+/// One helper may jump a short queue; the remaining helpers preserve FIFO.
+/// Avoid crowding out already queued outer work under contention.
+fn refresh_priority_slots(priority: bool, queued: usize, helpers: usize) -> usize {
+    usize::from(priority && queued > 0 && queued < helpers && helpers > 1)
+}
+
+fn wide_ordered(jobs: Vec<Job>, priority: bool) {
     if jobs.len() < 2 {
         for job in jobs {
             job();
@@ -289,16 +309,22 @@ fn wide(jobs: Vec<Job>) {
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        for job in jobs {
+        let promoted = refresh_priority_slots(priority, queue.len(), jobs.len());
+        for (index, job) in jobs.into_iter().enumerate() {
             let left = left.clone();
-            queue.push_back(Box::new(move || {
+            let wrapped = Box::new(move || {
                 job();
                 let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
                 *n -= 1;
                 if *n == 0 {
                     left.1.notify_all();
                 }
-            }));
+            }) as Job;
+            if index < promoted {
+                queue.push_front(wrapped);
+            } else {
+                queue.push_back(wrapped);
+            }
         }
     }
     workers.more.notify_all();
@@ -323,6 +349,12 @@ fn wide(jobs: Vec<Job>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    wide_each_ordered(n, work, false);
+}
+
+/// Prioritize parts of an already running job, without serializing outer
+/// refreshes or changing the join/lifetime contract.
+pub(crate) fn wide_each_ordered(n: usize, work: impl Fn(usize) + Send + Sync + 'static, priority: bool) {
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
@@ -340,7 +372,7 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
             }) as Job
         })
         .collect();
-    wide(jobs);
+    wide_ordered(jobs, priority);
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -1285,6 +1317,10 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
+        self.take_all_mode(runs, refresh_priority_enabled())
+    }
+
+    fn take_all_mode(&self, runs: Vec<(usize, usize, bool)>, priority: bool) -> usize {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
@@ -1305,13 +1341,13 @@ impl Shadow {
             }
         }
         let this = std::ptr::from_ref(self) as usize;
-        wide_each(parts.len(), move |i| {
-            // SAFETY: `wide_each` returns when every part is done, before
-            // the borrow of `self` ends. The parts lie apart.
+        wide_each_ordered(parts.len(), move |i| {
+            // SAFETY: the join returns before the borrow of self ends.
+            // The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
             let (from, to, known) = parts[i];
             this.take(from, to, known);
-        });
+        }, refresh_priority(bytes, priority));
         bytes
     }
 
@@ -2062,4 +2098,67 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod priority_copy_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn refresh_priority_is_bounded_under_contention() {
+        for helpers in 0..16 {
+            for queued in 0..32 {
+                assert_eq!(refresh_priority_slots(false, queued, helpers), 0);
+                assert_eq!(refresh_priority_slots(true, queued, helpers),
+                    usize::from(queued > 0 && queued < helpers && helpers > 1));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "native mapped upload fixture; run explicitly in dedicated CI"]
+    fn real_refresh_copy_paired() {
+        let host = host().expect("native D3D12 host");
+        for (label, sizes, clean) in [
+            ("dominant", vec![8 << 20, 1 << 18, 1 << 18, 1 << 18, 1 << 18], false),
+            ("balanced", vec![4 << 20; 4], false),
+            ("clean", vec![8 << 20, 1 << 18, 1 << 18, 1 << 18, 1 << 18], true),
+        ] {
+            let input: Arc<Vec<Vec<u8>>> = Arc::new(sizes.iter().enumerate().map(|(i, &n)|
+                (0..n).map(|j| ((j * 131 + i * 19) ^ (j >> 13)) as u8).collect()
+            ).collect());
+            let shadows: Arc<Vec<Arc<Shadow>>> = Arc::new(input.iter().map(|src| {
+                let (buffer, ptr) = host.upload_buffer(src.len() as u64).expect("mapped upload");
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                Arc::new(Shadow::new(buffer, ptr, gpu, src.as_ptr() as u64, src.len() as u64))
+            }).collect());
+            let run = |priority: bool| {
+                for s in shadows.iter() {
+                    unsafe { std::ptr::write_bytes(s.data, 0x5a, s.len as usize); }
+                }
+                let copies = shadows.clone();
+                let src = input.clone();
+                let start = Instant::now();
+                wide_each(copies.len(), move |i| {
+                    if clean && i == 0 { return; }
+                    let from = src[i].as_ptr() as usize;
+                    assert_eq!(copies[i].take_all_mode(vec![(from, from + src[i].len(), false)], priority), src[i].len());
+                });
+                let ns = start.elapsed().as_nanos();
+                for (i,s) in shadows.iter().enumerate() {
+                    let actual = unsafe { std::slice::from_raw_parts(s.data,s.len as usize) };
+                    if clean && i == 0 { assert!(actual.iter().all(|&b| b == 0x5a)); }
+                    else { assert_eq!(actual, input[i].as_slice()); }
+                }
+                ns
+            };
+            for _ in 0..2 { run(false); run(true); }
+            for block in 0..8 {
+                for priority in if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] } {
+                    println!("REAL_REFRESH_COPY workload={label} block={block} priority={priority} ns={}", run(priority));
+                }
+            }
+        }
+    }
 }

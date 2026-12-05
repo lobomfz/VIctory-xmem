@@ -7353,6 +7353,92 @@ impl Batch {
     }
 }
 
+#[cfg(test)]
+mod dominant_refresh_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    fn fixture(split: bool, balanced: bool, clean: bool) -> (u128, Vec<u64>) {
+        const PART: usize = 256 << 10;
+        let sizes = if balanced { vec![4 << 20; 4] }
+            else { vec![8 << 20, PART, PART, PART, PART, PART, PART, PART] };
+        let data: Arc<Vec<Vec<u64>>> = Arc::new(sizes.iter().enumerate().map(|(i, n)|
+            (0..n / 8).map(|j| (j as u64).wrapping_mul(0x9e37_79b9).wrapping_add(i as u64)).collect()
+        ).collect());
+        let output = Arc::new((0..sizes.len()).map(|_| AtomicU64::new(0)).collect::<Vec<_>>());
+        let jobs = sizes.iter().copied().enumerate().collect::<Vec<_>>();
+        let dest = output.clone();
+        let started = std::time::Instant::now();
+        crate::shadow::wide_each(jobs.len(), move |job| {
+            let (i, n) = jobs[job];
+            if clean && i == 0 { return; }
+            let data = data.clone();
+            let dest = dest.clone();
+            let part = move |p: usize| {
+                let from = p * (PART / 8);
+                let to = (from + PART / 8).min(data[i].len());
+                let sum = data[i][from..to].iter().fold(0u64, |s, &x| s.wrapping_add(std::hint::black_box(x)));
+                dest[i].fetch_add(sum, Relaxed);
+            };
+            if n >= 1 << 20 {
+                crate::shadow::wide_each_ordered(
+                    n.div_ceil(PART),
+                    part,
+                    crate::shadow::refresh_priority(n, split),
+                );
+            } else {
+                part(0);
+            }
+        });
+        let elapsed = started.elapsed().as_nanos();
+        let actual: Vec<_> = output.iter().map(|x| x.load(Relaxed)).collect();
+        let expected = sizes.iter().enumerate().map(|(i,n)| {
+            if clean && i == 0 { return 0; }
+            (0..n/8).fold(0u64, |s,j| s.wrapping_add((j as u64).wrapping_mul(0x9e37_79b9).wrapping_add(i as u64)))
+        }).collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        (elapsed, actual)
+    }
+
+    #[test]
+    fn refresh_priority_matches_production_threshold() {
+        for bytes in [0, (1 << 20), (4 << 20) - 1, 4 << 20, (4 << 20) + 1] {
+            assert!(!crate::shadow::refresh_priority(bytes, false));
+            assert_eq!(crate::shadow::refresh_priority(bytes, true), bytes >= 4 << 20);
+        }
+    }
+
+    #[test]
+    fn dominant_refresh_priority_preserves_outputs() {
+        for (balanced, clean) in [(false,false),(true,false),(false,true)] {
+            assert_eq!(fixture(false, balanced, clean).1, fixture(true, balanced, clean).1);
+        }
+    }
+
+    #[test]
+    #[ignore = "native worker-pool scheduling model; not GPU copy timing"]
+    fn dominant_refresh_benchmark() {
+        for (label, balanced, clean) in [("dominant",false,false),("balanced",true,false),("clean",false,true)] {
+            let expected = fixture(false, balanced, clean).1;
+            assert_eq!(fixture(true, balanced, clean).1, expected);
+            let mut samples = [Vec::new(), Vec::new()];
+            for block in 0..8 {
+                let order = if block % 2 == 0 { [0,1,1,0] } else { [1,0,0,1] };
+                for arm in order {
+                    let mut sum = 0u128;
+                    for _ in 0..4 {
+                        let (ns, result) = fixture(arm == 1, balanced, clean);
+                        assert_eq!(result, expected);
+                        sum += ns;
+                    }
+                    samples[arm].push(sum);
+                }
+            }
+            eprintln!("DOMINANT_REFRESH_BENCH workload={label} base_ns={:?} candidate_ns={:?}", samples[0],samples[1]);
+        }
+    }
+}
+
 /// Copies title memory at submission. The ranges were checked against their
 /// resources when recorded, but the title may since have unmapped pages of
 /// them (tiled memory, page mappings), which read as zeros here; a title
