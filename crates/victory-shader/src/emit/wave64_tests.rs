@@ -2184,9 +2184,11 @@ fn bounded_relative_native_exact() {
             if wave64 {0xBE8C_246A} else {0xBE8D_3C6A},
             0x7E04_8501, // v[2+m0] = 33, active lanes only
             if wave64 {0xBEFE_040C} else {0xBEFE_030D},
+            0xBEFC_0302, // m0 = runtime index
+            0x7E02_8702, // v1 = v[2+m0], before overwriting v6
             0x340C_0082, // v6 = lane*4
         ]);
-        for (i,reg) in [2u32,3,4,5,127].into_iter().enumerate() {
+        for (i,reg) in [2u32,3,4,5,127,1].into_iter().enumerate() {
             words.extend([0xE070_1000 | (i as u32*256),0x8002_0006 | (reg<<8)]);
         }
         let mut native = native_of(&words,wave64,lanes);
@@ -2198,6 +2200,11 @@ fn bounded_relative_native_exact() {
             let writes = p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.name()=="v_movreld_b32").unwrap().writes.len();
             assert_eq!(writes,if enabled {4} else {126});
             let (wave,mut shader)=lowered_sized(&native,&p,&HashSet::new(),host_wave,false).expect("lower");
+            let read=p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.name()=="v_movrels_b32").unwrap();
+            assert!(read.read(crate::ir::Reg::V(127)).is_some(), "unbounded observer must retain the full source range");
+            if let Some(census)=super::bitcode::census::take(&shader.dxil) {
+                println!("BOUNDED_RELATIVE_DXIL wave64={wave64} enabled={enabled} counts={:?}",census.counts);
+            }
             validator::Validator::load(validator::Validator::default_path().as_deref()).expect("DXIL validator").validate(&mut shader.dxil).expect("strict DXIL");
             (wave,shader)
         };
@@ -2213,22 +2220,28 @@ fn bounded_relative_native_exact() {
         for cutoff in [0u32,1,17,31,32,63,64] {
             for branch in [0u32,1] {
                 let selected=if branch==0 {5} else {3};
+                for index in [0u32,1,3,63,125] {
                 for arm in [0usize,1] {
                     let shader=&shaders[arm].1;
                     let mut ud=vec![0;shader.user_data_dwords().max(1) as usize];
                     for u in &shader.user_data {
-                        if u.root==RootType::Constants { ud[u.index as usize]=[cutoff,branch,0,0][u.dword as usize]; }
+                        if u.root==RootType::Constants { ud[u.index as usize]=[cutoff,branch,index,0][u.dword as usize]; }
                     }
                     let (root,pso)=&pipelines[arm];
                     let out=host.dispatch(root,pso,&Dispatch {
-                        roots:vec![(0,Root::Constants(ud))], views:&[View::RawUav(320)],samplers:&[],groups:[1,1,1],
+                        roots:vec![(0,Root::Constants(ud))], views:&[View::RawUav(384)],samplers:&[],groups:[1,1,1],
                     }).expect("actual dispatch");
                     for (i,reg) in [2u32,3,4,5,127].into_iter().enumerate() {
                         for lane in 0..lanes {
                             assert_eq!(out[0][i*64+lane as usize],if reg==selected && lane<cutoff {33} else {1000+reg}, "wave64={wave64} cutoff={cutoff} branch={branch} arm={arm} reg={reg} lane={lane}");
                         }
                     }
-                    println!("BOUNDED_RELATIVE_EXACT wave64={wave64} cutoff={cutoff} branch={branch} arm={arm}");
+                    for lane in 0..lanes {
+                        let reg=2+index;
+                        assert_eq!(out[0][320+lane as usize],if reg==selected && lane<cutoff {33} else {1000+reg}, "dynamic read {index} lane {lane}");
+                    }
+                    println!("BOUNDED_RELATIVE_EXACT wave64={wave64} cutoff={cutoff} branch={branch} index={index} arm={arm}");
+                }
                 }
             }
         }
