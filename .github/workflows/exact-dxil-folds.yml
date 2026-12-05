@@ -1,0 +1,31 @@
+name: Exact DXIL folds paired execution
+on:
+  push:
+    branches: [test/exact-dxil-folds]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exact:
+    strategy:
+      fail-fast: false
+      matrix:
+        pairs: [4, 8]
+    runs-on: windows-latest
+    env:
+      VICTORY_FOLD_PAIRS: ${{ matrix.pairs }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib exact_integer_folds_preserve_values_and_remove_work
+      - name: Required exact paired WARP dispatch
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-shader --lib exact_folds_native_paired -- --nocapture --test-threads=1 2>&1 | tee exact-folds.txt
+          test "$(grep -c 'EXACT_FOLD_PAIRED seed=' exact-folds.txt)" -eq "$((VICTORY_FOLD_PAIRS * 3))"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exact-folds-${{ matrix.pairs }}
+          path: exact-folds.txt

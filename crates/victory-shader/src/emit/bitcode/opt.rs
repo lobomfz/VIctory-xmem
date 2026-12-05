@@ -39,6 +39,22 @@ use super::{
     successors,
 };
 
+// Test only: compare the new identities with the otherwise identical optimizer.
+#[cfg(test)]
+thread_local! {
+    static EXACT_FOLDS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static EXACT_FOLDS_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+fn exact_folds() -> bool {
+    #[cfg(test)]
+    if let Some(on) = EXACT_FOLDS_TEST.get() { return on; }
+    true
+}
+fn exact_fold_hit() {
+    #[cfg(test)]
+    EXACT_FOLDS_HITS.set(EXACT_FOLDS_HITS.get() + 1);
+}
+
 /// Dead-code elimination.
 pub(crate) const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -537,7 +553,7 @@ impl Module {
                 }
                 // A logical shift already zeros the top bits; a mask that
                 // keeps every remaining bit cannot alter the result.
-                if op == Bin::And {
+                if exact_folds() && op == Bin::And {
                     for (shifted, keep) in [(a, kb), (b, ka)] {
                         if let (V::Inst(j), Some(keep)) = (shifted, keep)
                             && let Op::Bin(Bin::LShr, _, shift) = self.insts[j as usize].op
@@ -545,6 +561,7 @@ impl Module {
                             && shift < u64::from(bits)
                             && keep & mask(bits - shift as u32) == mask(bits - shift as u32)
                         {
+                            exact_fold_hit();
                             return Some(shifted);
                         }
                     }
@@ -565,7 +582,10 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
-                    (Bin::Sub | Bin::Xor, _, _) if a == b => Some(self.k(ty, bits, 0)),
+                    (Bin::Sub | Bin::Xor, _, _) if a == b && exact_folds() => {
+                        exact_fold_hit();
+                        Some(self.k(ty, bits, 0))
+                    }
                     _ => None,
                 }
             }
@@ -636,7 +656,7 @@ impl Module {
                 let mut inner = false;
                 // Negating a one-bit guard exchanges the two arms. Do not
                 // apply this to integer masks or floating point expressions.
-                while let V::Inst(j) = c
+                while exact_folds() && let V::Inst(j) = c
                     && let Op::Bin(Bin::Xor, a, b) = self.insts[j as usize].op
                 {
                     let original = if self.int_k(b) == Some((1, 1)) {
@@ -649,6 +669,7 @@ impl Module {
                     if self.int_bits(self.type_of(original)) != Some(1) {
                         break;
                     }
+                    exact_fold_hit();
                     c = original;
                     std::mem::swap(&mut t, &mut f);
                     inner = true;
@@ -1557,6 +1578,96 @@ mod tests {
         assert!(matches!(m.insts[id as usize].op, Op::Select(c,t,f) if (c,t,f)==(guard,one,x)));
         assert_eq!(body(&m, b), 8);
         m.write();
+    }
+
+    /// Compare only the new folds, in the production Shader::finish optimizer.
+    #[cfg(windows)]
+    #[test]
+    fn exact_folds_native_paired() {
+        use crate::emit::{HostShader, host::{Dispatch, Host, Root, View}, shader::Shader, validator};
+        use crate::native::{HwStage, RootType};
+        const GROUPS: u32 = 4096;
+        const SEED: u32 = 0x7f39a421;
+        let build = |enable| {
+            let mut s = Shader::new(false);
+            s.threads = Some([1, 1, 1]);
+            let entry = s.entry;
+            let seed = s.user_word(0);
+            let dim = s.m.i32(0);
+            let id = s.op(entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[dim]);
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let four = s.m.i32(4);
+            let sixteen = s.m.i32(16);
+            let mult = s.m.i32(0x9e3779b9);
+            let x = s.m.bin(entry, Bin::Mul, id, mult);
+            let x = s.m.bin(entry, Bin::Xor, x, seed);
+            let shifted = s.m.bin(entry, Bin::LShr, x, sixteen);
+            let full = s.m.i32(0xffff);
+            let necessary = s.m.i32(0x7fff);
+            let redundant = s.m.bin(entry, Bin::And, shifted, full);
+            let required = s.m.bin(entry, Bin::And, shifted, necessary);
+            let sub = s.m.bin(entry, Bin::Sub, x, x);
+            let xor = s.m.bin(entry, Bin::Xor, x, x);
+            let cond = s.m.cmp(entry, pred::NE, x, zero);
+            let truth = s.m.bool(true);
+            let inverted = s.m.bin(entry, Bin::Xor, cond, truth);
+            let selected = s.m.select(entry, inverted, x, one);
+            let out = s.heap_handle_at(entry, zero, false, false, (0x100b, 0), true);
+            let stride = s.m.i32(32);
+            let at = s.m.bin(entry, Bin::Mul, id, stride);
+            let u = s.m.undef(s.t.i32);
+            let mask = s.m.i8(15);
+            s.op(entry, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140,
+                &[out, at, u, redundant, required, sub, xor, mask, four]);
+            let second = s.m.bin(entry, Bin::Add, at, sixteen);
+            s.op(entry, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140,
+                &[out, second, u, selected, x, shifted, id, mask, four]);
+            s.m.terminate(entry, Term::Ret);
+            EXACT_FOLDS_TEST.set(Some(enable));
+            EXACT_FOLDS_HITS.set(0);
+            let mut dxil = s.finish();
+            let hits = EXACT_FOLDS_HITS.get();
+            EXACT_FOLDS_TEST.set(None);
+            assert_eq!(hits > 0, enable, "new folds must activate only in B");
+            println!("EXACT_FOLD_ACTIVATION enabled={enable} hits={hits}");
+            let mut v = validator::Validator::load(validator::Validator::default_path().as_deref())
+                .expect("DXIL validator required");
+            v.validate(&mut dxil).expect("DXIL validation");
+            HostShader {
+                stage: HwStage::Cs, dxil,
+                user_data: vec![crate::emit::UserData { root: RootType::Constants, slot: 0, dword: 0, index: 0 }],
+                samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(),
+                root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(),
+            }
+        };
+        let shaders = [build(false), build(true)];
+        assert_ne!(shaders[0].dxil, shaders[1].dxil, "new fold rules must change emitted code");
+        let _one = crate::emit::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = Host::new(true).expect("WARP required");
+        let psos = shaders.each_ref().map(|shader| host.compute_pipeline(shader).expect("pipeline"));
+        let pairs = std::env::var("VICTORY_FOLD_PAIRS").unwrap_or("4".into()).parse::<usize>().unwrap();
+        assert!(pairs == 4 || pairs == 8);
+        for seed in [SEED, 0, u32::MAX] {
+            let expected: Vec<u32> = (0..GROUPS).flat_map(|id| {
+                let x = id.wrapping_mul(0x9e3779b9) ^ seed;
+                [x >> 16, (x >> 16) & 0x7fff, 0, 0, if x == 0 { x } else { 1 }, x, x >> 16, id]
+            }).collect();
+            let dispatch = Dispatch { roots: vec![(0, Root::Constants(vec![seed]))],
+                views: &[View::RawUav(GROUPS * 8)], samplers: &[], groups: [GROUPS, 1, 1] };
+            let run = |arm: usize| {
+                let (root,pso) = &psos[arm];
+                let (words, ns) = host.dispatch_timed(root,pso,&dispatch).expect("dispatch");
+                assert_eq!(words, vec![expected.clone()], "seed {seed} arm {arm}");
+                ns
+            };
+            for arm in [0,1] { run(arm); }
+            for block in 0..pairs {
+                let order = if block % 2 == 0 { [0,1,1,0] } else { [1,0,0,1] };
+                let times = order.map(run);
+                println!("EXACT_FOLD_PAIRED seed={seed} block={block} order={order:?} ns={times:?} oracle=exact");
+            }
+        }
     }
 
     #[test]
