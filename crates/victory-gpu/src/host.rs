@@ -2422,6 +2422,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Distinct stride tables named by commands in this list.
+    stride_tables: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6428,6 +6430,23 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Retains each stride table once, independently of the refresh sweep.
+    pub(crate) fn keep_stride_table(&self, buffer: &ID3D12Resource) {
+        let mut deferred = self.deferred();
+        if deferred.stride_tables.insert(buffer.as_raw() as usize) {
+            if let Ok(object) = buffer.cast::<windows::core::IUnknown>() {
+                deferred.kept.push(object);
+            } else {
+                deferred.stride_tables.remove(&(buffer.as_raw() as usize));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stride_table_count(&self) -> usize {
+        self.deferred().stride_tables.len()
     }
 
     /// Whether this is the first time since the reset that the list asks
