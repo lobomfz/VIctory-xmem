@@ -2681,6 +2681,67 @@ mod tests {
         assert!(!recycle_room(0, u64::MAX, 1, (4,u64::MAX)));
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires D3D12 software or physical adapter; isolated process"]
+    fn recycle_batch_executes_and_reuses_only_completed_lists() {
+        use windows::core::Interface;
+        let host = crate::host::host().expect("selected D3D12 host");
+        let ran = [0usize, 1, 3, 4, 6, 7];
+        let (initial, _) = idle_pool();
+        assert_eq!(initial, 0, "run in an isolated test process");
+        let mut lists = Vec::new();
+        let mut targets = Vec::new();
+        let mut identities = Vec::new();
+        for i in 0..8 {
+            let list = host.new_list().expect("host list");
+            let (src, offset, data) = list.scratch_at(4).expect("list-owned scratch");
+            let (dst, out) = host.shared_buffer(4).expect("copy destination");
+            unsafe {
+                data.cast::<u32>().write(100 + i as u32);
+                out.cast::<u32>().write(0);
+                list.list.CopyBufferRegion(&dst, 0, &src, offset, 4);
+            }
+            drop(src); // the list alone retains the source allocation
+            identities.push(list.list.as_raw() as usize);
+            list.close();
+            lists.push(Detached {host: list, _uploads: Vec::new(), _state: crate::draw::State::default()});
+            targets.push((dst, out));
+        }
+        let runs: Vec<_> = ran.iter().map(|&i| lists[i].host()).collect();
+        host.execute(&runs); // synchronous fence completion
+        drop(runs);
+        unsafe { host.device.GetDeviceRemovedReason().expect("device alive"); }
+        recycle(lists, &ran);
+        assert_eq!(idle_pool().0, ran.len() as u64);
+        for (i, (_, p)) in targets.iter().enumerate() {
+            let expected = if ran.contains(&i) {100+i as u32} else {0};
+            assert_eq!(unsafe {p.cast::<u32>().read_volatile()},expected);
+        }
+        // Every recycled identity must correspond to an executed list.
+        let mut reused = Vec::new();
+        for _ in &ran {
+            let list = fresh_list().expect("recycled list");
+            let id = list.list.as_raw() as usize;
+            assert!(ran.iter().any(|&i| identities[i] == id));
+            assert!(!reused.contains(&id));
+            reused.push(id);
+            let (src, offset, data) = list.scratch_at(4).expect("scratch after reset");
+            let (dst, out) = host.shared_buffer(4).expect("second destination");
+            unsafe {
+                data.cast::<u32>().write(0x1234);
+                out.cast::<u32>().write(0);
+                list.list.CopyBufferRegion(&dst, 0, &src, offset, 4);
+            }
+            drop(src);
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(unsafe {out.cast::<u32>().read_volatile()},0x1234);
+        }
+        assert_eq!(idle_pool().0,0);
+        println!("RECYCLE_EXACT completed={} reused={}",ran.len(),reused.len());
+    }
+
     use crate::object::slot;
 
     #[test]
