@@ -1,0 +1,28 @@
+name: BTD batch host list recycle
+on:
+  push:
+    branches: ['btd/batch-list-recycle-20261206']
+permissions:
+  contents: read
+jobs:
+  gpu:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        enabled: ['0','1']
+    runs-on: ${{ matrix.os }}
+    env:
+      VICTORY_BATCH_LIST_RECYCLE: ${{ matrix.enabled }}
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --lib recycle_batch_membership_and_limits
+      - shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --features diagnostics --lib recycle_batch_executes_and_reuses_only_completed_lists -- --ignored --nocapture --test-threads=1 | tee recycle.log
+          grep -q 'RECYCLE_EXACT completed=6 reused=6' recycle.log
+      - if: always() && runner.os == 'Windows'
+        run: cargo check --locked -p victory-gpu --all-targets --features diagnostics

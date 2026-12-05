@@ -277,6 +277,13 @@ fn detach_host(list: &mut List) -> Option<crate::host::HostList> {
 /// kept for [`fresh_list`].
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if lists.len() >= 4
+        && *BATCH.get_or_init(|| std::env::var_os("VICTORY_BATCH_LIST_RECYCLE").is_some_and(|v| v == "1"))
+    {
+        recycle_batch(lists, ran);
+        return;
+    }
     for (
         i,
         Detached {
@@ -322,6 +329,74 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             drop(gone);
         }
     }
+}
+
+// Keep shallow batches on the original path. For large retirements, build
+// membership once rather than searching the ran slice for every list.
+#[cfg(any(windows, test))]
+fn recycle_mask(len: usize, ran: &[usize]) -> Vec<bool> {
+    let mut mask = vec![false; len];
+    for &i in ran {
+        if let Some(bit) = mask.get_mut(i) { *bit = true; }
+    }
+    mask
+}
+
+#[cfg(any(windows, test))]
+fn recycle_room(count: usize, held: u64, bytes: u64, limit: (usize, u64)) -> bool {
+    count < limit.0 && held.checked_add(bytes).is_some_and(|n| n <= limit.1)
+}
+
+// Adapted in principle from CNF/Larp #185, but keep XMEM's existing
+// fence-completion, reset and idle-age rules. No asynchronous COM reaper.
+#[cfg(windows)]
+fn recycle_batch(lists: Vec<Detached>, ran: &[usize]) {
+    let mask = recycle_mask(lists.len(), ran);
+    let initial = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+    let mut pending = Vec::with_capacity(lists.len().min(IDLE_MOST.0.saturating_sub(initial)));
+    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+        // Release exactly as in the original path, including unsubmitted
+        // lists. Never reset a list not confirmed as executed.
+        drop(_state);
+        drop(_uploads);
+        if !mask[i] || pending.len() >= IDLE_MOST.0.saturating_sub(initial) {
+            continue;
+        }
+        // Host work and resource destruction stay outside the pool lock.
+        host.reset();
+        let bytes = host.scratch_kept();
+        pending.push((host, bytes));
+    }
+    if pending.is_empty() { return; }
+    let age_trim = !crate::host::keep_host_buffers() || crate::host::card_over_budget_lately();
+    let mut rejected = Vec::new();
+    let mut gone = Vec::new();
+    {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = crate::host::now_ms();
+        let mut inserted = false;
+        for (host, bytes) in pending {
+            // Recheck the live limits after concurrent pool activity.
+            if recycle_room(idle.0.len(), idle.1, bytes, IDLE_MOST) {
+                idle.0.push(Idle(host, bytes, now));
+                idle.1 += bytes;
+                inserted = true;
+            } else {
+                rejected.push(host);
+            }
+        }
+        if inserted && age_trim {
+            let n = idle.0.iter()
+                .take_while(|i| now.saturating_sub(i.2) > crate::host::ALLOCATOR_TRIM * 1000)
+                .count();
+            gone.extend(idle.0.drain(..n));
+            idle.1 -= gone.iter().map(|i: &Idle| i.1).sum::<u64>();
+            TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    // Never run driver destruction while holding the pool mutex.
+    drop(rejected);
+    drop(gone);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
@@ -2596,6 +2671,77 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recycle_batch_membership_and_limits() {
+        assert_eq!(recycle_mask(6, &[4, 1, 4, 99]), [false,true,false,false,true,false]);
+        assert!(recycle_room(3, 80, 20, (4,100)));
+        assert!(!recycle_room(4, 80, 0, (4,100)));
+        assert!(!recycle_room(3, 80, 21, (4,100)));
+        assert!(!recycle_room(0, u64::MAX, 1, (4,u64::MAX)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires D3D12 software or physical adapter; isolated process"]
+    fn recycle_batch_executes_and_reuses_only_completed_lists() {
+        use windows::core::Interface;
+        let host = crate::host::host().expect("selected D3D12 host");
+        let ran = [0usize, 1, 3, 4, 6, 7];
+        let (initial, _) = idle_pool();
+        assert_eq!(initial, 0, "run in an isolated test process");
+        let mut lists = Vec::new();
+        let mut targets = Vec::new();
+        let mut identities = Vec::new();
+        for i in 0..8 {
+            let list = host.new_list().expect("host list");
+            let (src, offset, data) = list.scratch_at(4).expect("list-owned scratch");
+            let (dst, out) = host.shared_buffer(4).expect("copy destination");
+            unsafe {
+                data.cast::<u32>().write(100 + i as u32);
+                out.cast::<u32>().write(0);
+                list.list.CopyBufferRegion(&dst, 0, &src, offset, 4);
+            }
+            drop(src); // the list alone retains the source allocation
+            identities.push(list.list.as_raw() as usize);
+            list.close();
+            lists.push(Detached {host: list, _uploads: Vec::new(), _state: crate::draw::State::default()});
+            targets.push((dst, out));
+        }
+        let runs: Vec<_> = ran.iter().map(|&i| lists[i].host()).collect();
+        host.execute(&runs); // synchronous fence completion
+        drop(runs);
+        unsafe { host.device.GetDeviceRemovedReason().expect("device alive"); }
+        recycle(lists, &ran);
+        assert_eq!(idle_pool().0, ran.len() as u64);
+        for (i, (_, p)) in targets.iter().enumerate() {
+            let expected = if ran.contains(&i) {100+i as u32} else {0};
+            assert_eq!(unsafe {p.cast::<u32>().read_volatile()},expected);
+        }
+        // Every recycled identity must correspond to an executed list.
+        let mut reused = Vec::new();
+        for _ in &ran {
+            let list = fresh_list().expect("recycled list");
+            let id = list.list.as_raw() as usize;
+            assert!(ran.iter().any(|&i| identities[i] == id));
+            assert!(!reused.contains(&id));
+            reused.push(id);
+            let (src, offset, data) = list.scratch_at(4).expect("scratch after reset");
+            let (dst, out) = host.shared_buffer(4).expect("second destination");
+            unsafe {
+                data.cast::<u32>().write(0x1234);
+                out.cast::<u32>().write(0);
+                list.list.CopyBufferRegion(&dst, 0, &src, offset, 4);
+            }
+            drop(src);
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(unsafe {out.cast::<u32>().read_volatile()},0x1234);
+        }
+        assert_eq!(idle_pool().0,0);
+        println!("RECYCLE_EXACT completed={} reused={}",ran.len(),reused.len());
+    }
+
     use crate::object::slot;
 
     #[test]
