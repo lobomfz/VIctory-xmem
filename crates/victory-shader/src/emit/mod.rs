@@ -265,6 +265,7 @@ thread_local! {
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
 ///   (not on unless asked: `127` is every pass with it).
+///   512 experimental block-local descriptor reuse (`575` with defaults).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -336,7 +337,9 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
+    parsed.map_or(bitcode::opt::DEFAULT, |n| {
+        n & (bitcode::opt::ALL | bitcode::opt::LOCAL_DESCRIPTOR_REUSE)
+    })
 }
 
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -1344,7 +1347,8 @@ mod tests {
             parse_shader_opt(Some("191")),
             usual | super::bitcode::opt::DOM_LOADS
         );
-        assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
+        assert_eq!(parse_shader_opt(Some("0xffffffff")), all | bitcode::opt::LOCAL_DESCRIPTOR_REUSE);
+        assert_eq!(parse_shader_opt(Some("575")), 63 | bitcode::opt::LOCAL_DESCRIPTOR_REUSE);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
 
