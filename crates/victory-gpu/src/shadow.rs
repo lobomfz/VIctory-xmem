@@ -1310,6 +1310,10 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
+        self.take_all_mode(runs, refresh_priority_enabled())
+    }
+
+    fn take_all_mode(&self, runs: Vec<(usize, usize, bool)>, priority: bool) -> usize {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
@@ -1336,7 +1340,7 @@ impl Shadow {
             let this = unsafe { &*(this as *const Shadow) };
             let (from, to, known) = parts[i];
             this.take(from, to, known);
-        }, refresh_priority(bytes, refresh_priority_enabled()));
+        }, refresh_priority(bytes, priority));
         bytes
     }
 
@@ -2087,4 +2091,56 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod priority_copy_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "native mapped upload fixture; run explicitly in dedicated CI"]
+    fn real_refresh_copy_paired() {
+        let host = host().expect("native D3D12 host");
+        for (label, sizes, clean) in [
+            ("dominant", vec![8 << 20, 1 << 18, 1 << 18, 1 << 18, 1 << 18], false),
+            ("balanced", vec![4 << 20; 4], false),
+            ("clean", vec![8 << 20, 1 << 18, 1 << 18, 1 << 18, 1 << 18], true),
+        ] {
+            let input: Arc<Vec<Vec<u8>>> = Arc::new(sizes.iter().enumerate().map(|(i, &n)|
+                (0..n).map(|j| ((j * 131 + i * 19) ^ (j >> 13)) as u8).collect()
+            ).collect());
+            let shadows: Arc<Vec<Arc<Shadow>>> = Arc::new(input.iter().map(|src| {
+                let (buffer, ptr) = host.upload_buffer(src.len() as u64).expect("mapped upload");
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                Arc::new(Shadow::new(buffer, ptr, gpu, src.as_ptr() as u64, src.len() as u64))
+            }).collect());
+            let run = |priority: bool| {
+                for s in shadows.iter() {
+                    unsafe { std::ptr::write_bytes(s.data, 0x5a, s.len as usize); }
+                }
+                let copies = shadows.clone();
+                let src = input.clone();
+                let start = Instant::now();
+                wide_each(copies.len(), move |i| {
+                    if clean && i == 0 { return; }
+                    let from = src[i].as_ptr() as usize;
+                    assert_eq!(copies[i].take_all_mode(vec![(from, from + src[i].len(), false)], priority), src[i].len());
+                });
+                let ns = start.elapsed().as_nanos();
+                for (i,s) in shadows.iter().enumerate() {
+                    let actual = unsafe { std::slice::from_raw_parts(s.data,s.len as usize) };
+                    if clean && i == 0 { assert!(actual.iter().all(|&b| b == 0x5a)); }
+                    else { assert_eq!(actual, input[i].as_slice()); }
+                }
+                ns
+            };
+            for _ in 0..2 { run(false); run(true); }
+            for block in 0..8 {
+                for priority in if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] } {
+                    println!("REAL_REFRESH_COPY workload={label} block={block} priority={priority} ns={}", run(priority));
+                }
+            }
+        }
+    }
 }
