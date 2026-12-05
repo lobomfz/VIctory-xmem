@@ -1,0 +1,16 @@
+name: Natural loop LICM audit
+on:
+  push:
+    branches: [perf/phase8-exact-loop-hoist-20261205]
+permissions:
+  contents: read
+jobs:
+  shader:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib emit::bitcode::opt::tests -- --nocapture
+      - run: cargo test --locked -p victory-shader --lib natural_loop_ -- --nocapture
+      - run: cargo test --locked -p victory-shader --lib loop_hoist_moves_only_invariant_integer_arithmetic
+      - run: cargo check --locked -p victory-shader --all-targets
