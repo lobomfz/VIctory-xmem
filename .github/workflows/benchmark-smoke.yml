@@ -1,0 +1,100 @@
+name: Benchmark Smoke
+
+on:
+  push:
+    branches:
+      - main
+      - tools/benchmark-suite
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      gpu_mode:
+        description: D3D12 backend for the self-hosted GPU runner
+        type: choice
+        options:
+          - none
+          - hardware
+          - software
+        default: none
+
+jobs:
+  cpu-smoke:
+    name: CPU Benchmark Smoke & Policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check documented switches
+        run: cargo test -p xtask -- switches
+      - name: Run benchmark suite unit and smoke tests
+        run: cargo test -p victory-benchmark-suite --lib --test correctness --test smoke
+      - name: Verify controlled benchmark sensitivity
+        run: cargo test -p victory-benchmark-suite --release --test sensitivity
+      - name: Run quick CPU-only benchmark suite
+        run: ./tools/benchmark-suite/run --quick --cpu-only --out local/benchmarks/ci-smoke
+      - name: Upload benchmark artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-smoke-artifacts
+          path: local/benchmarks/ci-smoke/
+
+  windows-cpu-smoke:
+    name: Windows Native Benchmark Smoke
+    runs-on: windows-latest
+    # allow cold Windows builds and revision-bound GPU probe compilation
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Lint native Windows benchmark targets
+        run: cargo clippy --locked -p victory-benchmark-suite --all-targets --no-deps -- -D clippy::needless_return
+      - name: Run benchmark suite unit and smoke tests
+        run: cargo test --locked -p victory-benchmark-suite --lib --test correctness --test smoke
+      - name: Build native Windows runner
+        run: cargo build --locked --release -p victory-benchmark-suite
+      - name: Run quick CPU-only benchmark suite
+        run: .\target\release\victory-bench.exe --repo-root . --quick --cpu-only --out local/benchmarks/ci-windows-smoke
+      - name: Compare HEAD against itself with an explicit repository root
+        run: .\target\release\victory-bench.exe --repo-root . compare HEAD HEAD --cpu-only --quick --suite mapping --blocks 1 --offline --time-limit 600 --out local/benchmarks/ci-windows-smoke/compare
+      - name: Record native hardware and software capability probes
+        run: |
+          $env:BENCH_GPU_MODE = 'hardware'
+          .\target\release\victory-bench.exe --repo-root . env | Out-File local/benchmarks/ci-windows-smoke/hardware.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:BENCH_GPU_MODE = 'software'
+          .\target\release\victory-bench.exe --repo-root . env | Out-File local/benchmarks/ci-windows-smoke/software.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build the native revision-bound GPU probe
+        run: .\tools\benchmark-suite\build-gpu.ps1
+      - name: Upload Windows benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-windows-smoke-artifacts
+          path: local/benchmarks/ci-windows-smoke/
+
+  gpu-bench:
+    name: Self-Hosted GPU Benchmarks
+    runs-on: [self-hosted, linux, gpu]
+    if: github.event_name == 'workflow_dispatch' && inputs.gpu_mode != 'none'
+    env:
+      BENCH_GPU_MODE: ${{ inputs.gpu_mode }}
+      BENCH_LAVAPIPE_ICD: ${{ vars.BENCH_LAVAPIPE_ICD }}
+      BENCH_WINE_PREFIX: ${{ vars.BENCH_WINE_PREFIX }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build revision-bound D3D12 test binary
+        run: ./tools/benchmark-suite/build-gpu.sh
+      - name: Run the timestamped GPU workload
+        run: |
+          export BENCH_GPU_RUNNER="$GITHUB_WORKSPACE/tools/benchmark-suite/wine-runner.sh"
+          ./tools/benchmark-suite/run --quick --suite memory --require-gpu --out local/benchmarks/ci-gpu
+      - name: Upload GPU benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-gpu-artifacts
+          path: local/benchmarks/ci-gpu/

@@ -747,6 +747,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-benchmark-suite"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "tempfile",
+ "tracing",
+ "victory-core",
+ "victory-formats",
+ "victory-gpu",
+ "victory-hle",
+ "victory-pipeline",
+ "victory-shader",
+ "windows",
+ "zlib-rs",
+]
+
+[[package]]
 name = "victory-core"
 version = "0.1.0"
 dependencies = [

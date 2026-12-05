@@ -152,6 +152,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
     let allowed = ALLOWED_NAMES.contains(&name)
+        || path == "tools/benchmark-suite/run"
         || ext
             .as_deref()
             .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
@@ -244,6 +245,9 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+        assert!(check("tools/benchmark-suite/run", b"#!/usr/bin/env sh\n").is_empty());
+        assert!(!check("tools/unrelated/run", b"#!/usr/bin/env sh\n").is_empty());
+        assert!(!check("tools/benchmark-suite/run", b"DXBC\0").is_empty());
     }
 
     #[test]
