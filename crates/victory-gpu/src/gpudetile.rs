@@ -399,6 +399,24 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_DETILE").is_some_and(|v| v == "1"))
 }
 
+/// Cache the device decision; software fallback must not allocate a pipeline or snapshot.
+pub(crate) fn production_enabled() -> bool {
+    if !enabled() { return false; }
+    static PHYSICAL: OnceLock<bool> = OnceLock::new();
+    *PHYSICAL.get_or_init(|| crate::host::host().is_some_and(|h| h.physical_amd_adapter()))
+}
+
+/// Conservative initial policy, not a measured physical break-even point.
+/// Bound extra tiled upload, padding and dispatch count relative to useful bytes.
+fn profitable_shape(payload: u64, tiled: u64, linear: u64, groups: u64) -> bool {
+    payload >= 2 * 1024 * 1024
+        && tiled >= payload && linear >= payload
+        && tiled <= payload + payload / 8
+        && linear <= payload + payload / 8
+        && tiled.saturating_add(linear) <= 64 * 1024 * 1024
+        && groups > 0 && groups <= payload / 256
+}
+
 fn plan(layout: &Layout, tiled_len: usize, fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32) -> Option<(DispatchConsts, u64)> {
     let d = layout.desc;
     let m = layout.mips.first()?;
@@ -426,8 +444,24 @@ fn plan(layout: &Layout, tiled_len: usize, fp: D3D12_PLACED_SUBRESOURCE_FOOTPRIN
 
 impl Prepared {
     pub(crate) fn prepare(layout: &Layout, tiled: &[u8], fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32) -> Option<Self> {
-        if !enabled() { return None; }
+        if !production_enabled() { return None; }
         let (constants, bytes) = plan(layout, tiled.len(), fp, rows)?;
+        let mip = layout.mips.first()?;
+        let payload = u64::from(mip.width).checked_mul(u64::from(mip.height))?
+            .checked_mul(u64::from(layout.desc.element_bytes))?;
+        let (x, y, z) = constants.groups();
+        let groups = u64::from(x) * u64::from(y) * u64::from(z);
+        if !profitable_shape(payload, layout.size, bytes, groups) { return None; }
+        Self::prepare_planned(layout, tiled, constants, bytes)
+    }
+
+    #[cfg(test)]
+    fn prepare_diagnostic(layout: &Layout, tiled: &[u8], fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32) -> Option<Self> {
+        let (constants, bytes) = plan(layout, tiled.len(), fp, rows)?;
+        Self::prepare_planned(layout, tiled, constants, bytes)
+    }
+
+    fn prepare_planned(layout: &Layout, tiled: &[u8], constants: DispatchConsts, bytes: u64) -> Option<Self> {
         let host = crate::host::host()?;
         static PIPELINE: OnceLock<Option<DetilerPipeline>> = OnceLock::new();
         let pipeline = PIPELINE.get_or_init(|| DetilerPipeline::new(&host.device).ok()).as_ref()?;
@@ -1268,6 +1302,8 @@ mod tests {
         layout.detile(&tiled, 0, 0, &mut expected, pitch, pitch * rows as usize).unwrap();
         assert!(plan(&layout, tiled.len(), fp, rows).is_some());
         assert!(plan(&layout, tiled.len()-1, fp, rows).is_none());
+        assert!(!production_enabled(), "WARP must not enter production");
+        assert!(Prepared::prepare(&layout, &tiled, fp, rows).is_none());
         let run = |gpu: bool| -> (u128,u128) {
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
             let mut tex: Option<ID3D12Resource> = None;
@@ -1278,7 +1314,7 @@ mod tests {
             let list = host.new_list().unwrap();
             let mut input = tiled.clone();
             let start = Instant::now();
-            let prepared = gpu.then(|| Prepared::prepare(&layout, &input, fp, rows).expect("production eligibility"));
+            let prepared = gpu.then(|| Prepared::prepare_diagnostic(&layout, &input, fp, rows).expect("diagnostic eligibility"));
             let cpu = if gpu { None } else {
                 let (buffer, ptr) = host.texture_staging(total).expect("CPU staging");
                 let dst = unsafe { std::slice::from_raw_parts_mut(ptr, total as usize) };
@@ -1358,4 +1394,17 @@ mod tests {
         println!("GPU_DETILE_WARP_EXACT");
     }
 
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_detile_admission_bounds_transfer_and_dispatch() {
+    let n = 2 * 1024 * 1024;
+    assert!(profitable_shape(n, n, n, n / 256));
+    assert!(!profitable_shape(n - 1, n, n, n / 256));
+    assert!(!profitable_shape(n, n + n / 8 + 1, n, 1));
+    assert!(!profitable_shape(n, n, n + n / 8 + 1, 1));
+    assert!(!profitable_shape(n, n, n, n / 256 + 1));
+    assert!(!profitable_shape(n, n, n, 0));
+    assert!(!profitable_shape(64 * n, 64 * n, 64 * n, 1));
 }
