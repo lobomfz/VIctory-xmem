@@ -18,6 +18,9 @@ choices or the accepted range.
 | `VICTORY_FULLSCREEN_RES` | unset | Same sizes as `VICTORY_OUTPUT` | Fullscreen size, if not the screen's |
 | `VICTORY_PILLARBOX` | unset | 0, 1 | With `VICTORY_FULLSCREEN=1`, black bars on non-16:9 screens. Uses a little more VRAM |
 | `VICTORY_FRAME_INTERVAL_MS` | unset | 0, 16.667, 20, 33.333, 50, 100 | Frame interval in ms: 16.667 is 60 fps, 33.333 is 30 fps, 0 is no wait. Unset follows the title |
+| `VICTORY_HDR` | unset | 0, 1 | `1`: HDR10 output; the interface is blended over the HDR scene in nits. Shown in HDR only through `gamescope -f --hdr-enabled -- ./run.sh play`, which offers HDR only when the desktop's SDR brightness is below the display's peak; otherwise tone mapped to SDR. With frame generation the interface is interpolated with the scene, as both are blended before it |
+| `VICTORY_HDR_NITS` | `1000` | 400, 600, 800, 1000, 1500, 2000 | Display peak brightness told to the game, for its HDR tone mapping |
+| `VICTORY_HDR_UI_NITS` | `203` | 100, 150, 203, 250, 300, 400 | With `VICTORY_HDR=1`: brightness in nits of the interface's white (menus, HUD) |
 
 ### Upscaling and frame generation
 

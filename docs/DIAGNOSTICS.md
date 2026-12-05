@@ -16,6 +16,7 @@ PROFILE=diag ./build.sh
 | `VICTORY_SHADER_OPT=63` or `191` | `63`: default shader optimization passes. `191`: adds the experimental pass |
 | `VICTORY_NATIVE_GRAPHICS=1` | Native pipeline variants |
 | `VICTORY_FIDELITYFX_FRAMEGEN_DEBUG=7` | Frame-generation overlay bits, summed: 1 tear lines, 2 reset indicators, 4 debug view, 16 pacing lines (proxy only) |
+| `VICTORY_PLANE_SHOT=<frame>[,<frame>...]`, `VICTORY_PLANE_SHOT_DIR` | Saves those frames' presented planes as `plane<i>-<frame>.png` (top 8 bits as stored, not tone mapped) and logs each channel's range and the share of pixels with alpha |
 
 ### Performance analysis
 

@@ -234,3 +234,131 @@ fn png(width: u32, height: u32, raw: &[u8]) -> Vec<u8> {
     chunk(&mut png, b"IEND", &[]);
     png
 }
+
+/// Diagnostic: with `VICTORY_PLANE_SHOT=<frame>[,<frame>...]`, those frames'
+/// presented planes are saved as `plane<i>-<frame>.png` in `VICTORY_PLANE_SHOT_DIR` (their top
+/// 8 bits as stored, not tone mapped), and each channel's least, mean and
+/// most logged with the share of pixels whose alpha is not 0.
+///
+/// Diagnostic only: it reads the planes back and waits for the card while
+/// the presenter is borrowed, stalling that frame's present. Do not copy
+/// this into a path that runs every frame.
+pub(crate) fn plane_shot(
+    host: &crate::host::Host,
+    frame: u64,
+    planes: &[(&ID3D12Resource, D3D12_RESOURCE_STATES)],
+) {
+    static AT: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let at = AT.get_or_init(|| {
+        std::env::var("VICTORY_PLANE_SHOT")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|v| v.trim().parse().ok())
+            .collect()
+    });
+    if !at.contains(&frame) {
+        return;
+    }
+    let folder = PathBuf::from(std::env::var_os("VICTORY_PLANE_SHOT_DIR").unwrap_or_default());
+    for (i, &(texture, state)) in planes.iter().enumerate() {
+        let Ok(list) = host.new_list() else {
+            continue;
+        };
+        let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // SAFETY: an open list of ours; a live texture in `state`.
+        let shot = unsafe {
+            if state != copy {
+                list.list
+                    .ResourceBarrier(&[crate::host::transition(texture, state, copy)]);
+            }
+            let shot = read_back(&host.device, &list.list, texture);
+            if state != copy {
+                list.list
+                    .ResourceBarrier(&[crate::host::transition(texture, copy, state)]);
+            }
+            shot
+        };
+        list.close();
+        host.execute(&[&list]);
+        let Some((buffer, footprint)) = shot else {
+            continue;
+        };
+        if let Some(stats) = channel_stats(&buffer, &footprint) {
+            tracing::info!(
+                frame,
+                plane = i,
+                format = footprint.Footprint.Format.0,
+                width = footprint.Footprint.Width,
+                height = footprint.Footprint.Height,
+                least = ?stats.0,
+                mean = ?stats.1,
+                most = ?stats.2,
+                alpha_not_0 = stats.3,
+                "plane shot: RGBA from 0 to 1"
+            );
+        }
+        let path = folder.join(format!("plane{i}-{frame}.png"));
+        if let Err(e) = save(&buffer, &footprint, &path) {
+            tracing::warn!(error = %e, plane = i, "plane shot not saved");
+        }
+    }
+}
+
+/// Least, mean and most of each RGBA channel (0 to 1) and the share of
+/// pixels whose alpha is not 0, of an 8-bit or 10:10:10:2 read back plane.
+fn channel_stats(
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) -> Option<([f32; 4], [f32; 4], [f32; 4], f32)> {
+    let f = footprint.Footprint;
+    let decode: fn(&[u8]) -> [f32; 4] = match f.Format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+            |p| [0, 1, 2, 3].map(|c| f32::from(p[c]) / 255.0)
+        }
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+            |p| [2, 1, 0, 3].map(|c| f32::from(p[c]) / 255.0)
+        }
+        DXGI_FORMAT_R10G10B10A2_UNORM => |p| {
+            let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            [
+                (v & 1023) as f32 / 1023.0,
+                ((v >> 10) & 1023) as f32 / 1023.0,
+                ((v >> 20) & 1023) as f32 / 1023.0,
+                (v >> 30) as f32 / 3.0,
+            ]
+        },
+        _ => return None,
+    };
+    let (mut least, mut sum, mut most) = ([f32::MAX; 4], [0f64; 4], [f32::MIN; 4]);
+    let mut seen = 0u64;
+    let mut count = 0u64;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy was waited for; the mapping spans the footprint's rows.
+    unsafe {
+        buffer.Map(0, None, Some(&mut data)).ok()?;
+        for y in 0..f.Height as usize {
+            let row = std::slice::from_raw_parts(
+                data.cast::<u8>().add(y * f.RowPitch as usize),
+                f.Width as usize * 4,
+            );
+            for p in row.chunks_exact(4) {
+                let v = decode(p);
+                for c in 0..4 {
+                    least[c] = least[c].min(v[c]);
+                    most[c] = most[c].max(v[c]);
+                    sum[c] += f64::from(v[c]);
+                }
+                seen += u64::from(v[3] > 0.0);
+                count += 1;
+            }
+        }
+        buffer.Unmap(0, None);
+    }
+    let n = count.max(1) as f64;
+    Some((
+        least,
+        sum.map(|s| (s / n) as f32),
+        most,
+        (seen as f64 / n) as f32,
+    ))
+}

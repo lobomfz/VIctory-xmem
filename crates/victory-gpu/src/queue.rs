@@ -216,6 +216,53 @@ fn planes_seen(planes: u32, parameters: *const Plane) {
     }
 }
 
+/// The color spaces of the title's last present's first two planes, as
+/// [`plane_spaces`] read them: each in 32 bits, `u32::MAX` for none.
+static SPACES: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The color space of each of the first two planes the title last
+/// presented (a `DXGI_COLOR_SPACE_TYPE`: 0 sRGB, 12 HDR10 PQ BT.2020);
+/// `None` where it gave none or it could not be read.
+pub(crate) fn spaces() -> [Option<u32>; 2] {
+    let both = SPACES.load(Ordering::Relaxed);
+    [both as u32, (both >> 32) as u32].map(|s| (s != u32::MAX).then_some(s))
+}
+
+/// The color space the title gives each of its first two planes (a
+/// `DXGI_COLOR_SPACE_TYPE`: 0 sRGB, 12 HDR10 PQ BT.2020), read at the
+/// 72-byte retail PresentX stride; `None` where it cannot be read. Kept
+/// for [`spaces`] and said whenever it changes.
+#[cfg(windows)]
+pub(crate) fn plane_spaces(planes: u32, parameters: *const Plane) -> [Option<u32>; 2] {
+    let space = |i: usize| -> Option<u32> {
+        if i >= planes as usize || parameters.is_null() {
+            return None;
+        }
+        let at = parameters
+            .cast::<RetailPlane>()
+            .wrapping_add(i)
+            .cast::<u8>()
+            .wrapping_add(std::mem::offset_of!(RetailPlane, color_space));
+        let mut bytes = [0; 4];
+        crate::host::read_into(at, &mut bytes).then(|| u32::from_ne_bytes(bytes))
+    };
+    let spaces = [space(0), space(1)];
+    let word = |s: Option<u32>| u64::from(s.unwrap_or(u32::MAX));
+    SPACES.store(word(spaces[0]) | (word(spaces[1]) << 32), Ordering::Relaxed);
+    static LAST: std::sync::Mutex<Option<(u32, [Option<u32>; 2])>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != Some((planes, spaces)) {
+        *last = Some((planes, spaces));
+        tracing::info!(
+            planes,
+            base = ?spaces[0],
+            overlay = ?spaces[1],
+            "the title's planes' color spaces (0 sRGB, 12 HDR10)"
+        );
+    }
+    spaces
+}
+
 #[cfg(windows)]
 fn overlay_resource(parameters: *const Plane) -> Option<This> {
     // Read only the second prefix at the 72-byte retail PresentX stride. A
@@ -476,6 +523,7 @@ extern "system" fn present(
                 (resource as usize, copy, state)
             })
         };
+        plane_spaces(planes, plane_parameters);
         let texture = base_res.and_then(take_copy);
         let overlay = (planes > 1 && !plane_parameters.is_null())
             .then(|| {

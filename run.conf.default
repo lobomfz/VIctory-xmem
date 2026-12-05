@@ -68,9 +68,11 @@ VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=
 # label: Separate 4K HUD
 VICTORY_UI_PLANE=
 
-# HDR10 output: the game is told the display is HDR and renders PQ/BT.2020.
-# Decided at start; needs an HDR display shown through gamescope --hdr-enabled
-# (xmem.sh hdr). Peak brightness told to the game: VICTORY_HDR_NITS (1000).
+# HDR10 output: the game is told the display is HDR and renders its scene in
+# HDR10; its interface is blended over it in nits. Decided at start. Shown in
+# HDR only through gamescope with HDR (gamescope -f --hdr-enabled --
+# ./run.sh play), which offers it only when the desktop's SDR brightness is
+# below the display's peak; else tone mapped to SDR. No frame generation.
 # label: HDR output
 VICTORY_HDR=
 
@@ -78,6 +80,11 @@ VICTORY_HDR=
 # choices: 400|600|800|1000|1500|2000
 # label: HDR peak brightness
 VICTORY_HDR_NITS=1000
+
+# Brightness in nits of the interface's white (menus, HUD) in HDR.
+# choices: 100|150|203|250|300|400
+# label: HDR interface brightness
+VICTORY_HDR_UI_NITS=203
 
 # Ray tracing (0: off).
 # label: Ray tracing
