@@ -1,0 +1,40 @@
+name: Stride lifetime
+on: [push]
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --release -p victory-gpu --lib rebound_stride_tables_gpu_readback_exact -- --ignored --nocapture --test-threads=1
+      - run: cargo test --locked --release -p victory-gpu --lib stride_guard_recording_cost -- --ignored --nocapture --test-threads=1
+      - name: Restore original guard ordering and require regression failure
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          p = Path("crates/victory-gpu/src/draw.rs")
+          s = p.read_text(encoding="utf-8")
+          start = s.index("        // Every bound table must outlive the list, even after rebinding.")
+          end = s.index("        // One key per list", start)
+          guard_end = s.index("        //", end + len("        // One key per list"))
+          # move only the retention block behind the original once guard
+          block = s[start:end]
+          p.write_text(s[:start] + s[end:guard_end] + block + s[guard_end:], encoding="utf-8")
+          PY
+          set +e
+          cargo test --locked --release -p victory-gpu --lib rebound_stride_tables_gpu_readback_exact -- --ignored --nocapture --test-threads=1 > regression.log 2>&1
+          rc=$?
+          set -e
+          cat regression.log
+          test "$rc" -ne 0
+          grep -q 'stride retention at rebind 1' regression.log
+          grep -q 'left: 1' regression.log
+          grep -q 'right: 2' regression.log
+          grep -q 'test result: FAILED. 0 passed; 1 failed' regression.log
+          git restore -- crates/victory-gpu/src/draw.rs
+          echo "STRIDE_ORIGINAL_ORDER_REGRESSION confirmed"

@@ -67,6 +67,21 @@ pub(crate) struct Heap {
     pub(crate) audited: std::sync::atomic::AtomicU32,
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn test_stride_heap() -> Box<Heap> {
+    Box::new(Heap {
+        object: Object::new(&FUNCTIONS),
+        desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
+        start: 0,
+        memory: None,
+        host: Default::default(),
+        pending: Default::default(),
+        canon: true,
+        named: (0..32).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
+        audited: Default::default(),
+    })
+}
+
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     // SAFETY: called from descriptor heap methods only.
     unsafe { &*this.cast::<Heap>() }
