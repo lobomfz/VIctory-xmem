@@ -1040,6 +1040,93 @@ fn a_wave64_backward_permute_stays_within_each_32_lane_half() {
     eprintln!("ran on the hardware device: each half permuted on its own");
 }
 
+#[test]
+fn rdna_wave32_relaxation_is_exact_and_opt_in() {
+    let words = [
+        0x4A04_00FF, 0x0000_4000, // v_add_nc_u32 v2, 0x4000, v0
+        0x3602_009F, // v_and_b32 v1, 31, v0
+        0x3402_0282, // v_lshlrev_b32 v1, 2, v1
+        0x4A02_02FF, 0x0000_0103,
+        0xDACC_000C, 0x0300_0201, // ds_bpermute_b32 v3, v1, v2 offset:12
+        0x340C_0082, // v_lshlrev_b32 v6, 2, v0
+        0xE070_1000, 0x8002_0306, // buffer_store_dword
+    ];
+    let run = |body: &[u32], threads, enabled, rdna, host_wave| {
+        let native = native_of(body, true, threads);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let old_relax = lower::TEST_WAVE32_RELAX.replace(Some(enabled));
+        let old_rdna = lower::TEST_RDNA.replace(Some(rdna));
+        let result = lowered_sized(&native, &p, &HashSet::new(), host_wave, false);
+        lower::TEST_RDNA.set(old_rdna);
+        lower::TEST_WAVE32_RELAX.set(old_relax);
+        result.expect("lower")
+    };
+    let (base_wave, base) = run(&words, 64, false, 1, 64);
+    let (candidate_wave, candidate) = run(&words, 64, true, 1, 64);
+    let (existing_wave, existing) = run(&words, 64, false, 1, 32);
+    assert_eq!(base_wave, Some(64));
+    assert_eq!(candidate_wave, Some(32));
+    assert_eq!(existing_wave, Some(32));
+    assert_ne!(base.dxil, candidate.dxil);
+    assert_eq!(candidate.dxil, existing.dxil);
+    assert_eq!(run(&words, 64, true, 0, 64).0, Some(64));
+    assert_eq!(run(&words, 128, true, 1, 64).0, Some(64));
+
+    // The full-wave lane count must never use the relaxation.
+    let mut cross = words.to_vec();
+    cross.splice(2..3, [0xD765_0001, 0x0001_00C1]); // v_mbcnt_lo v1
+    assert_eq!(run(&cross, 64, true, 1, 64).0, Some(64));
+}
+
+
+#[test]
+#[ignore = "requires physical D3D12 device with Wave32 and Wave64"]
+fn rdna_wave32_relaxation_hardware_exact() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("physical D3D12 device");
+    let words = [
+        0x4A04_00FF, 0x0000_4000, 0x3602_009F, 0x3402_0282,
+        0x4A02_02FF, 0x0000_0103, 0xDACC_000C, 0x0300_0201,
+        0x340C_0082, 0xE070_1000, 0x8002_0306,
+    ];
+    let native = native_of(&words, true, 64);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+    let make = |enabled| {
+        let old_relax = lower::TEST_WAVE32_RELAX.replace(Some(enabled));
+        let old_rdna = lower::TEST_RDNA.replace(Some(1));
+        let result = lowered_sized(&native, &p, &HashSet::new(), 64, false);
+        lower::TEST_RDNA.set(old_rdna);
+        lower::TEST_WAVE32_RELAX.set(old_relax);
+        let (wave, mut shader) = result.expect("lower");
+        assert_eq!(wave, Some(if enabled {32} else {64}));
+        validator::Validator::load(validator::Validator::default_path().as_deref())
+            .expect("DXIL validator").validate(&mut shader.dxil).expect("strict DXIL");
+        shader
+    };
+    let shaders = [make(false), make(true)];
+    let pipelines = shaders.each_ref().map(|shader| host.compute_pipeline(shader).expect("wave-size-specific PSO"));
+    let expected: Vec<u32> = (0..64).map(|l| 0x4000 + ((l & !31) | ((l + 3) & 31))).collect();
+    let blocks = std::env::var("VICTORY_LANE_BLOCKS").unwrap_or("8".into()).parse::<usize>().unwrap();
+    assert!(blocks == 4 || blocks == 8);
+    let run = |arm: usize| {
+        let (root,pso) = &pipelines[arm];
+        let ud = vec![0u32; shaders[arm].user_data_dwords().max(1) as usize];
+        let start = std::time::Instant::now();
+        let out = host.dispatch(root,pso,&Dispatch {
+            roots: vec![(0,Root::Constants(ud))], views: &[View::RawUav(64)], samplers: &[], groups: [1,1,1],
+        }).expect("actual wave-size dispatch");
+        let ns = start.elapsed().as_nanos();
+        assert_eq!(&out[0][..64], expected.as_slice());
+        ns
+    };
+    run(0); run(1);
+    for block in 0..blocks {
+        let order = if block % 2 == 0 { [0,1,1,0] } else { [1,0,0,1] };
+        let ns = order.map(run);
+        println!("PHASE12_RELAX_HARDWARE block={block} order={order:?} host_dispatch_ns={ns:?} oracle=exact");
+    }
+}
+
 /// EXEC is per half too: with lanes 0..39 active, lanes 32..39 read upper-half lanes 40..47,
 /// which are inactive, and get 0 although lower-half lanes 8..15 are active. Lanes 40..63
 /// keep their v3.

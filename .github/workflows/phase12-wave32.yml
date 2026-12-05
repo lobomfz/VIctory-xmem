@@ -1,0 +1,14 @@
+name: Phase 12 Wave32 verification
+on:
+  push:
+    branches: [perf/rdna-half-local-wave32]
+  workflow_dispatch:
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib rdna_wave32_relaxation_is_exact_and_opt_in -- --nocapture
+      - run: cargo test --locked -p victory-shader --release --lib rdna_wave32_relaxation_is_exact_and_opt_in -- --nocapture
+      - run: cargo check --locked -p victory-shader
