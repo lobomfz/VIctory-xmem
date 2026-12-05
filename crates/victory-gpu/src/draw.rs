@@ -6601,3 +6601,30 @@ fn builder_burst(nanos: u64) {
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12"]
+fn rebound_stride_tables_are_retained_once_until_reset() {
+    let host = crate::host::host().unwrap();
+    let list = host.new_list().unwrap();
+    let heaps = [crate::descriptor::test_stride_heap(), crate::descriptor::test_stride_heap()];
+    let mut state = Box::<State>::default();
+    let addresses = heaps.each_ref().map(|heap| heap.host().unwrap().strides_gpu().unwrap());
+    assert_ne!(addresses[0], addresses[1]);
+    for (index, count) in [(0, 1), (1, 2), (0, 2)] {
+        state.set_heaps(&[std::ptr::from_ref(heaps[index].as_ref()).cast()]);
+        assert_eq!(state.heap_buffers(&list), Some(addresses[index]));
+        assert_eq!(list.stride_table_count(), count);
+    }
+    for _ in 0..128 {
+        assert_eq!(state.heap_buffers(&list), Some(addresses[0]));
+        assert_eq!(list.stride_table_count(), 2);
+    }
+    drop(heaps);
+    assert_eq!(list.stride_table_count(), 2);
+    list.close();
+    host.execute(&[&list]);
+    list.reset();
+    assert_eq!(list.stride_table_count(), 0);
+}
