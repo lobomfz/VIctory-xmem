@@ -1619,7 +1619,7 @@ mod tests {
             HostShader {
                 stage: HwStage::Cs, dxil,
                 user_data: vec![crate::emit::UserData { root: RootType::Constants, slot: 0, dword: 0, index: 0 }],
-                samplers: 0, static_samplers: Vec::new(), root_cbvs: Vec::new(),
+                samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(),
                 root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(),
             }
         };
