@@ -54,3 +54,15 @@ submodule_of() {
   name=${name#*.}
   git -C "$1" submodule -q foreach --recursive 'echo "$displaypath"' | awk -F/ -v name="${name%.patch}" '$NF == name && !found { print; found = 1 }'
 }
+
+# dinit, OpenRC and runit do not provide systemd's user scopes. Probe the
+# session as well as the binary: systemd-run may be installed without a user
+# manager. Build the prefix once so a failed child is never run a second time.
+memory_scope() {
+  scope=()
+  if command -v systemd-run >/dev/null && systemd-run --user --scope --collect -q -- true >/dev/null 2>&1; then
+    scope=(systemd-run --user --scope --collect -q "$@" --)
+  else
+    echo "warning: systemd user scopes unavailable; running without memory limits." >&2
+  fi
+}
