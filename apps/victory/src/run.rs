@@ -213,6 +213,12 @@ pub fn run(
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
     victory_loader::keyboard_events::start(image.base());
+    // Mods (DLLs in the mods folder, such as Xbox Game Trainer's F8 cheats)
+    // start before the title, with its image mapped.
+    let mods = crate::mods::load();
+    if mods > 0 {
+        println!("mods           {mods} loaded");
+    }
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),

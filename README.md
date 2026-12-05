@@ -230,6 +230,22 @@ freeze, minutes or hours in, points to a known Wine wait-on-address race. It is
 fixed by Wine commit `81e52628b` (2026-10-14). `tools/wake-race.sh` tests
 whether your Wine or Proton has the fix.
 
+## F8 cheats
+
+[Xbox Game Trainer](https://github.com/edupode/Xbox-game-trainer) by edupode (GPL-3.0) runs in xmem as a mod:
+invincibility, infinite ammo and stamina, never wanted, teleports and saved places, cars, weather and time, a
+memory search. Single player only.
+
+```sh
+tools/cheats.sh          # gets the newest victory_cheats.dll into mods/ and sets VICTORY_MODS_DIR in run.conf
+./run.sh play            # then F8 in the game
+tools/cheats.sh off      # turns them off again
+```
+
+Every DLL in the mods folder (`VICTORY_MODS_DIR`, else `mods` beside victory.exe) is loaded once the title is
+mapped, before it runs; `VICTORY_MODS=0` loads none. The trainer draws its menu in a window of its own over
+the game: gamescope, which composes one window, may not show it; run without gamescope if it does not appear.
+
 ## Patches
 
 Changes to Mesa, vkd3d-proton and Wine are in `patches/`. Edit under
