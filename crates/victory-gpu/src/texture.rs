@@ -1555,7 +1555,7 @@ impl PreludeUpload {
         }
         // Capture the exact version selected by this submission, not the
         // mutable staging object's next refresh.
-        if crate::gpudetile::enabled() {
+        if crate::gpudetile::production_enabled() {
             self.gpu_detile = self.staging.gpu_detile.lock().unwrap_or_else(|e| e.into_inner()).clone();
         }
         Some((first_upload, levels))
@@ -2066,7 +2066,7 @@ impl Staging {
         rows: u32,
     ) -> bool {
         // Any partial or CPU fallback refresh supersedes a prior GPU snapshot.
-        if crate::gpudetile::enabled() {
+        if crate::gpudetile::production_enabled() {
             *self.gpu_detile.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         let _cost = cost(3);
