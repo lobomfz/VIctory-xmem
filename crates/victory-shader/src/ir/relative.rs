@@ -211,6 +211,45 @@ mod tests {
     }
 
     #[test]
+    fn bounded_relative_randomized_upper_bounds() {
+        let mut seed = 0x8c4e6633u32;
+        let mut next = || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+        for _ in 0..50000 {
+            let limits = [next(), next(), next()];
+            let values = limits.map(|limit| next().min(limit));
+            let [a,b,c] = values;
+            let [x,y,z] = limits;
+            let mut sorted = values; sorted.sort();
+            for (name, value) in [
+                ("s_and_b32", a & b), ("s_min_u32", a.min(b)), ("s_max_u32", a.max(b)),
+                ("s_cselect_b32", if c & 1 == 0 {a} else {b}),
+                ("s_add_u32", a.wrapping_add(b)), ("v_min3_u32", a.min(b).min(c)),
+                ("v_max3_u32", a.max(b).max(c)), ("v_med3_u32", sorted[1]),
+            ] {
+                assert!(value <= upper(name,x,y,z), "{name}: {values:?} {limits:?}");
+            }
+        }
+        // Two scalar paths join at M0: upper bound is the larger incoming value.
+        for wave64 in [false,true] {
+            let words = [
+                0xBF06_8001, // s_cmp_eq_u32 s1, 0
+                0xBF85_0002, // s_cbranch_scc1 to second path
+                0xBEFC_0381, // m0 = 1
+                0xBF82_0001, // s_branch join
+                0xBEFC_0383, // m0 = 3
+                0x7E04_8501, // v_movreld_b32 v2, v1
+                0xBF81_0000,
+            ];
+            let original = program(&words,wave64);
+            let p = narrow(original.clone());
+            assert_eq!(p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.name()=="v_movreld_b32").unwrap().writes.len(),4);
+            let mut unknown = words; unknown[4] = 0xBEFC_0300; // unbounded s0
+            let p = program(&unknown,wave64);
+            assert_eq!(narrow(p.clone()),p);
+        }
+    }
+
+    #[test]
     fn bounded_relative_unsigned_rules() {
         for a in 0..32 {
             for b in 0..32 {

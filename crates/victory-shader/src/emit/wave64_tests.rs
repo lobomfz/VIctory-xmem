@@ -2163,3 +2163,74 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+#[test]
+#[ignore = "strict translated execution on the selected D3D12 adapter"]
+fn bounded_relative_native_exact() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let warp = std::env::var("VICTORY_RELATIVE_WARP").as_deref() == Ok("1");
+    let host = Host::new(warp).expect("selected D3D12 adapter");
+    let (host_wave, _) = host.translation_caps().expect("wave caps");
+    println!("BOUNDED_RELATIVE_DEVICE {:?} max_wave={host_wave}",host.adapter_name());
+    for wave64 in [false,true] {
+        let lanes = if wave64 {64} else {32};
+        let mut words = vec![0x7E02_02A1]; // v1 = 33
+        for reg in 2..128u32 {
+            words.extend([0x7E00_02FF | (reg<<17), 1000+reg]); // known inactive register values
+        }
+        words.extend([
+            0xBF06_8001, 0xBF85_0002, 0xBEFC_0381, 0xBF82_0001, 0xBEFC_0383,
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            if wave64 {0xBE8C_246A} else {0xBE8D_3C6A},
+            0x7E04_8501, // v[2+m0] = 33, active lanes only
+            if wave64 {0xBEFE_040C} else {0xBEFE_030D},
+            0x340C_0082, // v6 = lane*4
+        ]);
+        for (i,reg) in [2u32,3,4,5,127].into_iter().enumerate() {
+            words.extend([0xE070_1000 | (i as u32*256),0x8002_0006 | (reg<<8)]);
+        }
+        let mut native = native_of(&words,wave64,lanes);
+        native.vgprs=128;
+        let make = |enabled| {
+            let old = super::TEST_BOUNDED_RELATIVE.replace(Some(enabled));
+            let p = ir::build(&native.code,wave64,128).expect("IR");
+            super::TEST_BOUNDED_RELATIVE.set(old);
+            let writes = p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.name()=="v_movreld_b32").unwrap().writes.len();
+            assert_eq!(writes,if enabled {4} else {126});
+            let (wave,mut shader)=lowered_sized(&native,&p,&HashSet::new(),host_wave,false).expect("lower");
+            validator::Validator::load(validator::Validator::default_path().as_deref()).expect("DXIL validator").validate(&mut shader.dxil).expect("strict DXIL");
+            (wave,shader)
+        };
+        let shaders=[make(false),make(true)];
+        assert_eq!(shaders[0].0,shaders[1].0);
+        // No physical-Wave32 claim from WARP. Explicitly record capability failure.
+        if shaders[0].0==Some(32) && !host.runs_wave32() {
+            assert!(warp,"physical validation must execute both wave modes");
+            println!("BOUNDED_RELATIVE_UNSUPPORTED wave64={wave64} requested=32");
+            continue;
+        }
+        let pipelines=shaders.each_ref().map(|(_,shader)|host.compute_pipeline(shader).expect("actual PSO"));
+        for cutoff in [0u32,1,17,31,32,63,64] {
+            for branch in [0u32,1] {
+                let selected=if branch==0 {5} else {3};
+                for arm in [0usize,1] {
+                    let shader=&shaders[arm].1;
+                    let mut ud=vec![0;shader.user_data_dwords().max(1) as usize];
+                    for u in &shader.user_data {
+                        if u.root==RootType::Constants { ud[u.index as usize]=[cutoff,branch,0,0][u.dword as usize]; }
+                    }
+                    let (root,pso)=&pipelines[arm];
+                    let out=host.dispatch(root,pso,&Dispatch {
+                        roots:vec![(0,Root::Constants(ud))], views:&[View::RawUav(320)],samplers:&[],groups:[1,1,1],
+                    }).expect("actual dispatch");
+                    for (i,reg) in [2u32,3,4,5,127].into_iter().enumerate() {
+                        for lane in 0..lanes {
+                            assert_eq!(out[0][i*64+lane as usize],if reg==selected && lane<cutoff {33} else {1000+reg}, "wave64={wave64} cutoff={cutoff} branch={branch} arm={arm} reg={reg} lane={lane}");
+                        }
+                    }
+                    println!("BOUNDED_RELATIVE_EXACT wave64={wave64} cutoff={cutoff} branch={branch} arm={arm}");
+                }
+            }
+        }
+    }
+}

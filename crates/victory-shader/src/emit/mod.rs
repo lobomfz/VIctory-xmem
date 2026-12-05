@@ -225,7 +225,12 @@ pub fn uniform_guest_loads() -> bool {
     }
 
 /// Limit M0-relative VGPR operands only when the SSA proves an upper bound.
+#[cfg(test)]
+thread_local! { pub(crate) static TEST_BOUNDED_RELATIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
+
 pub fn bounded_relative_vgprs() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BOUNDED_RELATIVE.get() { return on; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_BOUNDED_RELATIVE_VGPRS").is_some_and(|v| v == "1"))
 }

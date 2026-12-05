@@ -13,4 +13,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p victory-shader --lib bounded_relative -- --nocapture
+      - if: matrix.os == 'windows-latest'
+        shell: bash
+        env:
+          VICTORY_RELATIVE_WARP: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-shader --lib bounded_relative_native_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee exact.txt
+          test "$(grep -c 'BOUNDED_RELATIVE_EXACT wave64=true' exact.txt)" -eq 28
       - run: cargo test --locked -p victory-shader --lib
