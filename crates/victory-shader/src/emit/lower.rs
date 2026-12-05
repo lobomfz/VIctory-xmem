@@ -20985,8 +20985,18 @@ mod tests {
                 root_indexed_views: Vec::new(), half_views: Vec::new(),
             }
         };
-        let baseline = build(false);
-        let candidate = build(true);
+        let mut baseline = build(false);
+        let mut candidate = build(true);
+        // Report the validator's actual error rather than accepting a refused
+        // baseline pipeline as an unavailable device. Sign both containers.
+        if let Ok(mut validator) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()
+        ) {
+            validator.validate(&mut baseline.dxil).expect("baseline DXIL validator");
+            validator.validate(&mut candidate.dxil).expect("candidate DXIL validator");
+        } else {
+            eprintln!("PHASE10_NATIVE_VALIDATOR unavailable");
+        }
         let mut ran = 0;
         for (label, warp) in [("hardware", false), ("warp", true)] {
             let Ok(host) = Host::new(warp) else {

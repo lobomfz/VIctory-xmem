@@ -13,6 +13,8 @@ jobs:
       - name: Shader lowering and fallback
         run: cargo test --locked -p victory-shader --lib a_texture_finds_its_slot_at_the_places_its_record_carries
       - name: Native shader output (explicit device coverage)
+        env:
+          VICTORY_D3D12_DEBUG: '1'
         shell: bash
         run: |
           set -euo pipefail
