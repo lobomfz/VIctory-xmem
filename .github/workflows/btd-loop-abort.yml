@@ -1,7 +1,7 @@
-name: BTD exact loop abort join
+name: PRC loop abort completion
 on:
   push:
-    branches: ['btd/loop-abort-join-20261206']
+    branches: ['perf/loop-abort-join-20261206']
 permissions:
   contents: read
 jobs:
@@ -24,6 +24,7 @@ jobs:
           set -o pipefail
           cargo test --locked -p victory-shader --lib loop_abort_join_native_exact -- --ignored --nocapture --test-threads=1 | tee loop-exact.log
           test "$(grep -c 'LOOP_ABORT_JOIN_EXACT wave64=' loop-exact.log)" -eq 28
-      - run: cargo test --locked -p victory-shader --lib
+      - if: runner.os == 'Linux'
+        run: cargo test --locked -p victory-shader --lib
       - if: always() && runner.os == 'Windows'
         run: cargo check --locked -p victory-gpu

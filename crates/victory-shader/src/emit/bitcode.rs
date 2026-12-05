@@ -679,21 +679,25 @@ impl Module {
         }
         let n = self.blocks.len();
         let mut changed = 0;
+        let mut graph = None;
         for latch in 1..n {
             let Some(Term::CondBr(_, a, b)) = self.blocks[latch].term else { continue };
             let header = if a == abort { b } else if b == abort { a } else { continue };
             if header == 0 || header == latch || header == abort { continue; }
-            // Fresh reachable predecessor graph after earlier contractions.
-            let mut seen = vec![false; self.blocks.len()];
-            let mut pred = vec![Vec::new(); self.blocks.len()];
-            let mut stack = vec![0];
-            seen[0] = true;
-            while let Some(p) = stack.pop() {
-                for &q in successors(self.blocks[p].term).iter() {
-                    pred[q].push(p);
-                    if !seen[q] { seen[q] = true; stack.push(q); }
+            // Reuse the reachable predecessor graph until an accepted rewrite.
+            let (seen, pred) = graph.get_or_insert_with(|| {
+                let mut seen = vec![false; self.blocks.len()];
+                let mut pred = vec![Vec::new(); self.blocks.len()];
+                let mut stack = vec![0];
+                seen[0] = true;
+                while let Some(p) = stack.pop() {
+                    for &q in successors(self.blocks[p].term).iter() {
+                        pred[q].push(p);
+                        if !seen[q] { seen[q] = true; stack.push(q); }
+                    }
                 }
-            }
+                (seen, pred)
+            });
             if !seen[latch] { continue; }
             let [from] = pred[latch][..] else { continue };
             let Some(Term::CondBr(_, a, b)) = self.blocks[from].term else { continue };
@@ -741,6 +745,7 @@ impl Module {
             self.set_phi(stop,vec![(no,from),(yes,latch)]);
             self.terminate(join,Term::CondBr(stop,abort,normal));
             changed += 1;
+            graph = None;
         }
         changed
     }
@@ -1623,6 +1628,29 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_abort_join_refuses_additional_exit() {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let header = m.new_block();
+        let from = m.new_block();
+        let latch = m.new_block();
+        let normal = m.new_block();
+        let other = m.new_block();
+        let abort = m.new_block();
+        let cond = m.bool(true);
+        m.terminate(entry, Term::Br(header));
+        m.terminate(header, Term::CondBr(cond, from, other));
+        m.terminate(from, Term::CondBr(cond, latch, normal));
+        m.terminate(latch, Term::CondBr(cond, header, abort));
+        m.terminate(normal, Term::Ret);
+        m.terminate(other, Term::Ret);
+        m.terminate(abort, Term::Ret);
+        m.mark_loop_abort(abort);
+        assert_eq!(m.join_loop_abort_exits(), 0);
+        assert!(matches!(m.blocks[latch].term, Some(Term::CondBr(_, a, b)) if a == header && b == abort));
+    }
 
     #[test]
     fn loop_abort_join_preserves_return_and_normal_phi() {
