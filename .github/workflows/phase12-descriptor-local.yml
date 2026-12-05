@@ -20,7 +20,8 @@ jobs:
           cargo test --locked -p victory-shader --lib descriptor_reuse_stays_local_without_disabling_other_cse -- --nocapture | tee local.txt
           grep -Eq 'test result: ok\. 1 passed' local.txt
           cargo test --locked -p victory-shader --lib emit::bitcode::opt::tests
-          cargo test --locked -p victory-shader --lib shader_opt
+          cargo test --locked -p victory-shader --lib the_clean_up_switch_parses_or_runs_every_pass -- --nocapture | tee switch.txt
+          grep -Eq 'test result: ok\. 1 passed' switch.txt
           cargo check --locked -p victory-shader --lib --tests
   native:
     runs-on: windows-latest
