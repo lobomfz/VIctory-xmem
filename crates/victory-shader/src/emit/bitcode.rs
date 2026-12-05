@@ -676,7 +676,7 @@ impl Module {
     /// Adapted from cool_fox 1e316adbe, CNF/Larp #247.
     pub fn skip_empty_edges(&mut self) {
         let n = self.blocks.len();
-        let reached = {
+        let mut reached = {
             let mut seen = vec![false; n];
             let mut stack = Vec::new();
             if n > 0 {
@@ -701,8 +701,16 @@ impl Module {
         }
         // Revisit only candidates affected by a contraction. A former
         // critical edge can become removable when its other target contracts.
-        let mut work: std::collections::VecDeque<_> = (1..n).collect();
-        let mut queued = vec![true; n];
+        let mut work = std::collections::VecDeque::new();
+        let mut queued = vec![false; n];
+        for b in 1..n {
+            if reached[b] && self.blocks[b].phis.is_empty() && self.blocks[b].body.is_empty()
+                && matches!(self.blocks[b].term, Some(Term::Br(_)))
+            {
+                work.push_back(b);
+                queued[b] = true;
+            }
+        }
         while let Some(t) = work.pop_front() {
             queued[t] = false;
             if !reached[t] || !self.blocks[t].phis.is_empty() || !self.blocks[t].body.is_empty() {
@@ -711,35 +719,52 @@ impl Module {
             let Some(Term::Br(target)) = self.blocks[t].term else {
                 continue;
             };
-            let [p] = preds[t][..] else { continue };
-            if target == t || p == t || self.successors(p).contains(&target) {
+            let sources = preds[t].clone();
+            if sources.is_empty() || target == t { continue; }
+            // Shared empty joins may be bypassed without expanding phis.
+            // Restrict to a small fan-in of unconditional predecessors so
+            // this does not duplicate conditional edges or change phi arity.
+            if sources.len() > 1 && (sources.len() > 4
+                || !self.blocks[target].phis.is_empty()
+                || sources.iter().any(|&p| p == target
+                    || !matches!(self.blocks[p].term, Some(Term::Br(x)) if x == t)))
+            { continue; }
+            if sources.iter().any(|&p| p == t || self.successors(p).contains(&target)) {
                 continue;
             }
             let to = |x: usize| if x == t { target } else { x };
-            self.blocks[p].term = match self.blocks[p].term {
-                Some(Term::Br(x)) => Some(Term::Br(to(x))),
-                Some(Term::CondBr(c, x, y)) => Some(Term::CondBr(c, to(x), to(y))),
-                other => other,
-            };
-            for &id in &self.blocks[target].phis {
-                if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
-                    for (_, from) in incoming.iter_mut() {
-                        if *from == t {
-                            *from = p;
+            for &p in &sources {
+                self.blocks[p].term = match self.blocks[p].term {
+                    Some(Term::Br(x)) => Some(Term::Br(to(x))),
+                    Some(Term::CondBr(c, x, y)) => Some(Term::CondBr(c, to(x), to(y))),
+                    other => other,
+                };
+            }
+            if let [p] = sources[..] {
+                for &id in &self.blocks[target].phis {
+                    if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                        for (_, from) in incoming.iter_mut() {
+                            if *from == t { *from = p; }
                         }
                     }
                 }
             }
-            // (no way in: not written)
+            reached[t] = false;
             preds[t].clear();
             if let Some(k) = preds[target].iter().position(|&q| q == t) {
-                preds[target][k] = p;
+                preds[target].remove(k);
+                preds[target].extend(sources.iter().copied());
             }
             self.blocks[t].term = Some(Term::Ret);
-            for b in std::iter::once(p).chain(self.successors(p).iter().copied()) {
-                if b != 0 && !queued[b] {
-                    queued[b] = true;
-                    work.push_back(b);
+            for p in sources {
+                for b in std::iter::once(p).chain(self.successors(p).iter().copied()) {
+                    if b != 0 && reached[b] && !queued[b]
+                        && self.blocks[b].phis.is_empty() && self.blocks[b].body.is_empty()
+                        && matches!(self.blocks[b].term, Some(Term::Br(_)))
+                    {
+                        queued[b] = true;
+                        work.push_back(b);
+                    }
                 }
             }
         }
@@ -1657,6 +1682,39 @@ mod tests {
         m.terminate(end, Term::Ret);
         m.skip_empty_edges();
         assert!(matches!(m.blocks[entry].term, Some(Term::Br(t)) if t == end));
+    }
+
+    #[test]
+    fn empty_edge_shared_join_without_phi_only() {
+        for has_phi in [false, true] {
+            let mut m = Module::default();
+            let entry = m.new_block();
+            let left = m.new_block();
+            let right = m.new_block();
+            let shared = m.new_block();
+            let target = m.new_block();
+            let ty = m.int(32);
+            let one = m.i32(1);
+            let two = m.i32(2);
+            let cond = m.bool(true);
+            m.terminate(entry, Term::CondBr(cond, left, right));
+            let x = m.bin(left, Bin::Add, one, two);
+            let _y = m.bin(right, Bin::Sub, two, one);
+            m.terminate(left, Term::Br(shared));
+            m.terminate(right, Term::Br(shared));
+            m.terminate(shared, Term::Br(target));
+            if has_phi {
+                let p = m.phi(target, ty);
+                // A constant dominates the shared join.
+                m.set_phi(p, vec![(one, shared)]);
+            }
+            m.terminate(target, Term::Ret);
+            m.skip_empty_edges();
+            let expected = if has_phi { shared } else { target };
+            assert!(matches!(m.blocks[left].term, Some(Term::Br(t)) if t == expected));
+            assert!(matches!(m.blocks[right].term, Some(Term::Br(t)) if t == expected));
+            assert!(matches!(x, V::Inst(_)));
+        }
     }
 
     #[test]

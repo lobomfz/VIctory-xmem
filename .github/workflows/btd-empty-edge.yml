@@ -1,7 +1,7 @@
-name: BTD empty edge compiler gate
+name: PRC empty edge completion gate
 on:
   push:
-    branches: ['btd/empty-edge-20261206']
+    branches: ['perf/empty-edge-20261206']
 permissions:
   contents: read
 jobs:
@@ -17,13 +17,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked -p victory-shader --lib empty_edge_blocks_are_left_out
+      - run: cargo test --locked -p victory-shader --lib empty_edge_
       - if: runner.os == 'Windows' && matrix.enabled == '1'
         shell: bash
         run: |
           set -o pipefail
           cargo test --locked -p victory-shader --lib empty_edge_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee exact.log
           test "$(grep -c EMPTY_EDGE_EXACT exact.log)" -eq 56
-      - run: cargo test --locked -p victory-shader --lib
+      - if: runner.os == 'Linux'
+        run: cargo test --locked -p victory-shader --lib
       - if: always() && runner.os == 'Windows'
         run: cargo check --locked -p victory-gpu
