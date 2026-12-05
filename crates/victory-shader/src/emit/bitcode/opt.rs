@@ -1684,6 +1684,121 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "native nested loop execution and paired device timestamps"]
+    fn natural_loop_nested_native_execution() {
+        use crate::emit::{HostShader, host::{Dispatch, Host, Root, View}, shader::Shader, validator};
+        use crate::native::{HwStage, RootType};
+        const GROUPS: u32 = 4096;
+        const SEED: u32 = 0x7f39a421;
+        let build = |enable| {
+            let mut s = Shader::new(false);
+            s.threads = Some([1, 1, 1]);
+            let entry = s.entry;
+            let seed = s.user_word(0);
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let four = s.m.i32(4);
+            let stride = s.m.i32(32);
+            let mask = s.m.i32(0xffff);
+            let outer_limit = s.m.i32(8);
+            let inner_limit = s.m.i32(32);
+            let odd = s.m.i32(0x85ebca77);
+            let id = s.op(entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+            let at = s.m.bin(entry, Bin::Mul, id, four);
+            let out = s.heap_handle_at(entry, zero, false, false, (0x100b, 0), true);
+            let outer = s.m.new_block();
+            let pre = s.m.new_block();
+            let inner = s.m.new_block();
+            let body = s.m.new_block();
+            let latch = s.m.new_block();
+            let exit = s.m.new_block();
+            s.m.terminate(entry, Term::Br(outer));
+            let i = s.m.phi(outer, s.t.i32);
+            let accum = s.m.phi(outer, s.t.i32);
+            let more = s.m.cmp(outer, pred::IULT, i, outer_limit);
+            s.m.terminate(outer, Term::CondBr(more, pre, exit));
+            s.m.terminate(pre, Term::Br(inner));
+            let j = s.m.phi(inner, s.t.i32);
+            let value = s.m.phi(inner, s.t.i32);
+            let more = s.m.cmp(inner, pred::IULT, j, inner_limit);
+            s.m.terminate(inner, Term::CondBr(more, body, latch));
+            // Descriptor-like byte index arithmetic: globally invariant
+            // base and outer-iteration-dependent inner invariant.
+            let base = s.m.bin(body, Bin::Xor, seed, id);
+            let global = s.m.bin(body, Bin::And, base, mask);
+            let offset = s.m.bin(body, Bin::Mul, i, stride);
+            let local = s.m.bin(body, Bin::Add, global, offset);
+            let mixed = s.m.bin(body, Bin::Xor, value, local);
+            let mixed = s.m.bin(body, Bin::Mul, mixed, odd);
+            let next_value = s.m.bin(body, Bin::Add, mixed, j);
+            let next_j = s.m.bin(body, Bin::Add, j, one);
+            s.m.terminate(body, Term::Br(inner));
+            s.m.set_phi(j, vec![(zero, pre), (next_j, body)]);
+            s.m.set_phi(value, vec![(accum, pre), (next_value, body)]);
+            let next_i = s.m.bin(latch, Bin::Add, i, one);
+            s.m.terminate(latch, Term::Br(outer));
+            s.m.set_phi(i, vec![(zero, entry), (next_i, latch)]);
+            s.m.set_phi(accum, vec![(id, entry), (value, latch)]);
+            let u = s.m.undef(s.t.i32);
+            let write_mask = s.m.i8(1);
+            s.op(exit, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140,
+                &[out, at, u, accum, u, u, u, write_mask, four]);
+            s.m.terminate(exit, Term::Ret);
+            let V::Inst(global_id) = global else { panic!() };
+            let V::Inst(local_id) = local else { panic!() };
+            if enable { s.m.optimise(LOOP_HOIST); }
+            assert!(s.m.blocks[if enable { entry } else { body }].body.contains(&global_id));
+            assert!(s.m.blocks[if enable { pre } else { body }].body.contains(&local_id));
+            let mut dxil = s.finish();
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut dxil).expect("nested DXIL validation");
+            }
+            if let Some(dir) = std::env::var_os("VICTORY_LICM_EXPORT_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join(if enable { "nested-licm-on.dxil" } else { "nested-licm-off.dxil" }), &dxil).unwrap();
+            }
+            HostShader {
+                stage: HwStage::Cs, dxil,
+                user_data: vec![crate::emit::UserData { root: RootType::Constants, slot: 0, dword: 0, index: 0 }],
+                samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(),
+                root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(),
+            }
+        };
+        let shaders = [build(false), build(true)];
+        assert_ne!(shaders[0].dxil, shaders[1].dxil);
+        let expected: Vec<u32> = (0..GROUPS).map(|id| {
+            let global = (SEED ^ id) & 0xffff;
+            let mut acc = id;
+            for i in 0..8 {
+                let local = global + i * 32;
+                for j in 0..32 {
+                    acc = (acc ^ local).wrapping_mul(0x85ebca77).wrapping_add(j);
+                }
+            }
+            acc
+        }).collect();
+        let _one = crate::emit::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = Host::new(true).expect("WARP device");
+        let psos = shaders.each_ref().map(|shader| host.compute_pipeline(shader).expect("pipeline"));
+        let dispatch = Dispatch { roots: vec![(0, Root::Constants(vec![SEED]))],
+            views: &[View::RawUav(GROUPS)], samplers: &[], groups: [GROUPS, 1, 1] };
+        let run = |arm: usize| {
+            let (root,pso) = &psos[arm];
+            let (words, ns) = host.dispatch_timed(root,pso,&dispatch).expect("nested dispatch");
+            assert_eq!(words, vec![expected.clone()], "nested arm {arm}");
+            ns
+        };
+        run(0); run(1);
+        for block in 0..8 {
+            let order = if block % 2 == 0 { [0,1,1,0] } else { [1,0,0,1] };
+            let times = order.map(run);
+            println!("LICM_NESTED block={block} order={order:?} ns={times:?} oracle=exact");
+        }
+    }
+
     #[test]
     fn branch_conditions_and_phi_cycles() {
         let Kit {
