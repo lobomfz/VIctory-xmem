@@ -15458,14 +15458,19 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a packed result outside a VGPR");
         };
-        let c = self.cur;
         let half = self.s.f16_ty();
         let i16t = self.s.m.int(16);
         let i32t = self.s.t.i32;
-        let mut results = Vec::with_capacity(2);
+        let f32t = self.s.t.f32;
+        let bin = if op == "add_f16" { Bin::Add } else { Bin::Mul };
         let mut words = Vec::with_capacity(2);
+        // Keep the original f32 conversion for every potentially inexact or
+        // exceptional result. Native half rounding/overflow can differ from
+        // legacyF32ToF16 (WARP saturates finite overflow, for example).
         for high in [false, true] {
+            let c = self.cur;
             let mut xs = Vec::with_capacity(2);
+            let mut wide = Vec::with_capacity(2);
             for k in 0..2 {
                 let sel = ((if high { v.opsel_hi } else { v.opsel }) >> k & 1) != 0;
                 let cached = match v.src.get(k) {
@@ -15475,27 +15480,55 @@ impl<'a> Lower<'a> {
                         .map(|(_, pair)| pair[usize::from(sel)]),
                     _ => None,
                 };
-                let h = match cached {
-                    Some(h) => h,
+                let (h, bits) = match cached {
+                    Some(h) => {
+                        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+                        let bits = self.s.m.cast(c, Cast::ZExt, bits, i32t);
+                        (h, bits)
+                    }
                     None => {
                         let bits = self.packed_src(inst, k, high, true)?;
-                        let bits = self.s.m.cast(c, Cast::Trunc, bits, i16t);
-                        self.s.m.cast(c, Cast::Bitcast, bits, half)
+                        let narrow = self.s.m.cast(c, Cast::Trunc, bits, i16t);
+                        (self.s.m.cast(c, Cast::Bitcast, narrow, half), bits)
                     }
                 };
                 xs.push(h);
+                wide.push(self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[bits]));
             }
-            let h = self.s.m.bin(c, if op == "add_f16" { Bin::Add } else { Bin::Mul }, xs[0], xs[1]);
-            results.push(h);
-            let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
-            words.push(self.s.m.cast(c, Cast::ZExt, bits, i32t));
+            let h = self.s.m.bin(c, bin, xs[0], xs[1]);
+            let narrow = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+            let native = self.s.m.cast(c, Cast::ZExt, narrow, i32t);
+            let full = self.s.m.bin(c, bin, wide[0], wide[1]);
+            let widened = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[native]);
+            let exact = self.s.m.cmp(c, pred::OEQ, full, widened);
+            let exp_mask = self.s.m.i32(0x7c00);
+            let zero = self.s.m.i32(0);
+            let exp = self.s.m.bin(c, Bin::And, native, exp_mask);
+            let nonzero = self.s.m.cmp(c, pred::NE, exp, zero);
+            let finite = self.s.m.cmp(c, pred::NE, exp, exp_mask);
+            let normal = self.s.m.bin(c, Bin::And, nonzero, finite);
+            let safe = self.s.m.bin(c, Bin::And, normal, exact);
+            let yes = self.s.m.bool(true);
+            let fallback = self.s.m.bin(c, Bin::Xor, safe, yes);
+            let at = self.begin_guarded(Some(fallback));
+            let c = self.cur;
+            let legacy = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[full]);
+            let mask = self.s.m.i32(0xffff);
+            let legacy = self.s.m.bin(c, Bin::And, legacy, mask);
+            let word = self.end_guarded(at, &[(legacy, native)])[0];
+            words.push(word);
         }
+        let c = self.cur;
         let k16 = self.s.m.i32(16);
         let hi = self.s.m.bin(c, Bin::Shl, words[1], k16);
         let packed = self.s.m.bin(c, Bin::Or, words[0], hi);
         self.write(inst, Reg::V(reg), packed, None);
         if let Some(new) = inst.write(Reg::V(reg)) {
-            self.native_halves.insert(new, (c, [results[0], results[1]]));
+            let results = std::array::from_fn(|i| {
+                let bits = self.s.m.cast(c, Cast::Trunc, words[i], i16t);
+                self.s.m.cast(c, Cast::Bitcast, bits, half)
+            });
+            self.native_halves.insert(new, (c, results));
         }
         Ok(())
     }
