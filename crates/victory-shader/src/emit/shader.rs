@@ -1143,6 +1143,11 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        if compute && super::join_loop_aborts() {
+            let _joined = self.m.join_loop_abort_exits();
+            #[cfg(test)]
+            super::TEST_LOOP_ABORT_JOINS.set(_joined);
+        }
         self.m.single_latches();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
