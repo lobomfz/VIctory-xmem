@@ -100,6 +100,8 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    #[cfg(test)]
+    pub mesh_index_calls: usize,
     /// The outputs the module stores, by the test evaluator (`Module::eval_stores`), or why it
     /// could not run the module.
     #[cfg(test)]
@@ -393,6 +395,82 @@ fn lower_mode(
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
+
+#[cfg(test)]
+thread_local! {
+    static MESH_OPTIMIZATIONS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_mesh_optimizations<T>(counts: bool, init: bool, f: impl FnOnce() -> T) -> T {
+    let previous = MESH_OPTIMIZATIONS.replace(Some(u32::from(counts) | (u32::from(init) << 1)));
+    let output = f();
+    MESH_OPTIMIZATIONS.set(previous);
+    output
+}
+
+/// Mesh experiments: bit 0 reduces proven fixed counts, bit 1 skips redundant index writes.
+/// Off by default pending native validation.
+pub fn mesh_optimization_mask() -> u32 {
+    #[cfg(test)]
+    if let Some(mask) = MESH_OPTIMIZATIONS.get() {
+        return mask;
+    }
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        crate::envs::var_os("VICTORY_MESH_OPT")
+            .and_then(|v| v.to_str()?.parse().ok())
+            .filter(|&v| v <= 3)
+            .unwrap_or(0)
+    })
+}
+
+/// Recover a single wave's fixed allocation before any control flow or
+/// export. SSA identifies the M0 write actually read by the request.
+fn fixed_mesh_counts(p: &Program, threads: u32) -> Option<(u32, u32)> {
+    let entry = p.blocks.first()?;
+    if threads > if p.wave64 { 64 } else { 32 } || !entry.preds.is_empty() {
+        return None;
+    }
+    let allocation = |i: &Inst| {
+        matches!(i.name(), "s_sendmsg" | "s_sendmsghalt")
+            && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+    };
+    let mut requests = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| allocation(i));
+    let request = requests.next()?;
+    if requests.next().is_some()
+        || request.name() != "s_sendmsg"
+        || request.fields != (Fields::Sopp { imm: GS_ALLOC_REQ })
+    {
+        return None;
+    }
+    let at = entry.insts.iter().position(|i| std::ptr::eq(i, request))?;
+    let prefix = &entry.insts[..at];
+    if prefix.iter().any(|i| {
+        i.name() == "exp" || i.write(Reg::S(EXEC)).is_some() || i.write(Reg::S(EXEC + 1)).is_some()
+    }) {
+        return None;
+    }
+    let m0 = Reg::S(crate::ir::M0);
+    let value = request.read(m0)?;
+    let def = prefix.iter().find(|i| i.write(m0) == Some(value))?;
+    let (Fields::Sop { src, .. }, "s_mov_b32") = (&def.fields, def.name()) else {
+        return None;
+    };
+    let packed = match src.as_slice() {
+        [Operand::Literal(value)] => *value,
+        [Operand::Const(code)] => crate::resource::inline(*code)?,
+        _ => return None,
+    };
+    let vertices = packed & 0xfff;
+    let primitives = packed >> 12;
+    (vertices != 0 && primitives != 0).then_some((vertices, primitives))
+}
+
 /// `s_sendmsg` id that ends a pixel wave's ordered section.
 const ORDERED_PS_DONE: u16 = 7;
 /// Hardware register (of `s_setreg_b32`) a pixel wave names its packer in
@@ -3535,6 +3613,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(test)]
+            mesh_index_calls: self.s.m.test_call_count("dx.op.emitIndices"),
             #[cfg(test)]
             stores: self.s.m.eval_stores(),
             #[cfg(test)]
@@ -7281,14 +7361,8 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Mesh: the counts and the primitives no lane exports. The console's
-    /// counts come from one lane's allocation request, which DXIL cannot
-    /// express (one call, dominating every output write).
-    // shortcut: the counts are the declared maxima and each lane first culls
-    // its primitive (all indices 0, zero area), so primitives past the
-    // program's count are culled and vertices past it unused; this costs
-    // the host the unused vertex and primitive slots. Pass the program's own
-    // counts if that shows in frame time.
+    /// Mesh: set the counts once at uniform entry, before every output
+    /// write. Keep the declared maxima for allocations we cannot prove.
     fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {
@@ -7318,6 +7392,33 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
+        let mode = mesh_optimization_mask();
+        let allocation = if mode == 0 {
+            None
+        } else {
+            fixed_mesh_counts(self.x.p, threads).filter(|&(vertices, primitives)| {
+                vertices <= mesh.max_vertices.min(threads) && primitives <= mesh.max_primitives
+            })
+        };
+        if mode & 1 != 0 && let Some((vertices, primitives)) = allocation {
+            // These declarations also bound the export guards and the
+            // connectivity checks. Use the same limits everywhere.
+            mesh.max_vertices = vertices;
+            mesh.max_primitives = primitives;
+            self.s.mesh = Some(mesh);
+        }
+        // A straight-line shader with an unmasked primitive export writes
+        // every allocated index when each has a lane. No output can observe
+        // the degenerate indices the prologue would write first.
+        let all_primitives_written = mode & 2 != 0
+            && allocation.is_some()
+            && mesh.max_primitives <= threads
+            && matches!(self.x.st.exits.as_slice(), [LaneExit::End])
+            && self.x.io.exports.iter().any(|e| {
+                e.target == Target::Primitive
+                    && e.values[0].is_some()
+                    && self.x.st.guards[e.site.0][e.site.1].is_none()
+            });
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -7326,6 +7427,9 @@ impl<'a> Lower<'a> {
         );
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if all_primitives_written {
+            return Ok(());
+        }
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those

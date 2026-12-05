@@ -353,6 +353,11 @@ VICTORY_BVH_LOOKAHEAD=
 # label: Reuse guest page lookups
 VICTORY_REUSE_GUEST_PAGES=0
 
+# Experimental: 1 reduces proven fixed mesh output limits; 2 skips proven redundant index initialization; 3 enables both.
+# choices: 0|1|2|3
+# label: Mesh shader optimization
+VICTORY_MESH_OPT=0
+
 # group: Misc
 
 # PC-style keyboard and mouse controls (see Controls in the README).
