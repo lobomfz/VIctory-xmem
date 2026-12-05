@@ -242,6 +242,7 @@ pub(crate) struct Module {
     func_ids: HashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
+    loop_abort: Option<usize>,
     shortcuts: Vec<(usize, usize, usize, V)>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
@@ -657,6 +658,91 @@ impl Module {
 
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+
+    /// The actual safety-abort block, not a guessed ordinary return.
+    pub(crate) fn mark_loop_abort(&mut self, block: usize) {
+        self.loop_abort = Some(block);
+    }
+
+    /// Join a counted loop's normal and safety exits without continuing
+    /// aborted lanes. Restrict to a single-entry natural loop with one
+    /// normal exit and one abort edge, from a private latch. The normal
+    /// source dominates the latch and therefore the new join, so existing
+    /// values and phi incoming operands remain valid.
+    pub(crate) fn join_loop_abort_exits(&mut self) -> usize {
+        let Some(abort) = self.loop_abort else { return 0 };
+        if !matches!(self.blocks[abort].term, Some(Term::Ret))
+            || !self.blocks[abort].body.is_empty() || !self.blocks[abort].phis.is_empty()
+        {
+            return 0; // discard or other effects: unchanged
+        }
+        let n = self.blocks.len();
+        let mut changed = 0;
+        for latch in 1..n {
+            let Some(Term::CondBr(_, a, b)) = self.blocks[latch].term else { continue };
+            let header = if a == abort { b } else if b == abort { a } else { continue };
+            if header == 0 || header == latch || header == abort { continue; }
+            // Fresh reachable predecessor graph after earlier contractions.
+            let mut seen = vec![false; self.blocks.len()];
+            let mut pred = vec![Vec::new(); self.blocks.len()];
+            let mut stack = vec![0];
+            seen[0] = true;
+            while let Some(p) = stack.pop() {
+                for &q in successors(self.blocks[p].term).iter() {
+                    pred[q].push(p);
+                    if !seen[q] { seen[q] = true; stack.push(q); }
+                }
+            }
+            if !seen[latch] { continue; }
+            let [from] = pred[latch][..] else { continue };
+            let Some(Term::CondBr(_, a, b)) = self.blocks[from].term else { continue };
+            let normal = if a == latch { b } else if b == latch { a } else { continue };
+            if normal == latch || normal == abort || normal == 0 || from == latch { continue; }
+
+            // Reverse closure to the header. If entry is reached before the
+            // header this is not a single-entry natural loop.
+            let mut inside = vec![false; self.blocks.len()];
+            inside[header] = true;
+            inside[latch] = true;
+            let mut work = vec![latch];
+            while let Some(p) = work.pop() {
+                for &q in &pred[p] {
+                    if !inside[q] { inside[q] = true; work.push(q); }
+                }
+            }
+            if inside[0] || !inside[from] || inside[normal] || inside[abort] { continue; }
+            let mut exits = Vec::new();
+            for p in (0..inside.len()).filter(|&p| inside[p]) {
+                for &q in successors(self.blocks[p].term).iter() {
+                    if !inside[q] { exits.push((p,q)); }
+                }
+            }
+            if exits.len() != 2 || !exits.contains(&(from,normal)) || !exits.contains(&(latch,abort)) {
+                continue;
+            }
+
+            // No instruction moves. Abort still returns immediately after
+            // the limit check; normal lanes see the original continuation.
+            let join = self.new_block();
+            for (p, old) in [(from,normal),(latch,abort)] {
+                let Some(Term::CondBr(c,a,b)) = self.blocks[p].term else { unreachable!() };
+                self.blocks[p].term = Some(Term::CondBr(c, if a == old {join} else {a}, if b == old {join} else {b}));
+            }
+            for &id in &self.blocks[normal].phis {
+                if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                    for (_, p) in incoming { if *p == from { *p = join; } }
+                }
+            }
+            let ty = self.int(1);
+            let stop = self.phi(join,ty);
+            let no = self.bool(false);
+            let yes = self.bool(true);
+            self.set_phi(stop,vec![(no,from),(yes,latch)]);
+            self.terminate(join,Term::CondBr(stop,abort,normal));
+            changed += 1;
+        }
+        changed
     }
 
     /// Gives every loop header one back edge: where several blocks branch
@@ -1537,6 +1623,41 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_abort_join_preserves_return_and_normal_phi() {
+        let mut m = Module::default();
+        let entry=m.new_block();
+        let header=m.new_block();
+        let from=m.new_block();
+        let latch=m.new_block();
+        let normal=m.new_block();
+        let abort=m.new_block();
+        let ty=m.int(32);
+        let zero=m.i32(0);
+        let one=m.i32(1);
+        let cond=m.bool(true);
+        m.terminate(entry,Term::Br(header));
+        m.terminate(header,Term::Br(from));
+        let v=m.bin(from,Bin::Add,zero,one);
+        m.terminate(from,Term::CondBr(cond,latch,normal));
+        m.terminate(latch,Term::CondBr(cond,header,abort));
+        let p=m.phi(normal,ty);
+        m.set_phi(p,vec![(v,from)]);
+        m.terminate(normal,Term::Ret);
+        m.terminate(abort,Term::Ret);
+        m.mark_loop_abort(abort);
+        assert_eq!(m.join_loop_abort_exits(),1);
+        let join=m.blocks.len()-1;
+        assert!(matches!(m.blocks[from].term,Some(Term::CondBr(_,a,b)) if a==latch && b==join));
+        assert!(matches!(m.blocks[latch].term,Some(Term::CondBr(_,a,b)) if a==header && b==join));
+        assert!(matches!(m.blocks[join].term,Some(Term::CondBr(_,a,b)) if a==abort && b==normal));
+        let V::Inst(i)=p else {unreachable!()};
+        assert!(matches!(&m.insts[i as usize].op,Op::Phi(inc) if inc.as_slice()==[(v,join)]));
+        assert!(matches!(m.blocks[abort].term,Some(Term::Ret)));
+        assert_eq!(m.join_loop_abort_exits(),0);
+    }
+
 
     #[test]
     fn only_a_proven_user_buffer_can_supply_uniform_guest_addresses() {

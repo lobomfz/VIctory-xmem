@@ -1,0 +1,23 @@
+name: BTD exact loop abort join
+on:
+  push:
+    branches: ['btd/loop-abort-join-20261206']
+permissions:
+  contents: read
+jobs:
+  shader:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        enabled: ['0','1']
+    runs-on: ${{ matrix.os }}
+    env:
+      VICTORY_JOIN_LOOP_ABORTS: ${{ matrix.enabled }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib loop_abort_join
+      - run: cargo test --locked -p victory-shader --lib
+      - if: always() && runner.os == 'Windows'
+        run: cargo check --locked -p victory-gpu
