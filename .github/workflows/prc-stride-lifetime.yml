@@ -1,0 +1,11 @@
+name: Stride lifetime
+on: [push]
+jobs:
+  native:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --release -p victory-gpu --lib rebound_stride_tables_are_retained_once_until_reset -- --ignored --nocapture --test-threads=1
