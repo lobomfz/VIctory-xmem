@@ -106,6 +106,7 @@ pub mod ray_probe;
 mod rect;
 mod sampler;
 mod shader;
+mod semantic_relocation;
 pub mod shadow_mask;
 pub mod glass_dirt;
 pub mod glass_dither;
@@ -535,6 +536,12 @@ pub fn graphics_container(stage: &crate::native::GraphicsStage) -> Result<Vec<u8
     Ok(c)
 }
 
+/// Experimental semantic relocation scan for two audited title containers.
+pub fn semantic_relocation_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_SEMANTIC_RELOCATION").is_some_and(|v| v == "1"))
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
@@ -565,14 +572,69 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
-    let p = crate::spill::build(&native)?;
+    if semantic_relocation_on()
+        && lower::host_max_wave() == 32
+        && let Some(candidate) = semantic_relocation::replacement(container, &native)
+    {
+        // Compare the actual production binding ABI, not just native metadata.
+        // This is a one-time translation cost for the two admitted containers.
+        let original = translate_native(&c, &native)?;
+        if let Ok(shader) = translate_native(&c, &candidate) {
+            if semantic_relocation_binding_abi_equal(&original, &shader) {
+                if cfg!(feature = "diagnostics") {
+                    eprintln!("SEMANTIC_RELOCATION_TRANSLATED {}", blake3::hash(container).to_hex());
+                }
+                return Ok(shader);
+            }
+            if cfg!(feature = "diagnostics") {
+                eprintln!("SEMANTIC_RELOCATION_ABI_MISMATCH {}", blake3::hash(container).to_hex());
+            }
+        }
+        return Ok(original);
+    }
+    translate_native(&c, &native)
+}
+
+// The executable body may differ; every host-visible binding must not.
+fn semantic_relocation_binding_abi_equal(a: &HostShader, b: &HostShader) -> bool {
+    a.stage == b.stage
+        && a.user_data == b.user_data
+        && a.samplers == b.samplers
+        && a.static_samplers == b.static_samplers
+        && a.root_cbvs == b.root_cbvs
+        && a.root_srvs == b.root_srvs
+        && a.root_uavs == b.root_uavs
+        && a.root_indexed_views == b.root_indexed_views
+        && a.half_views == b.half_views
+}
+
+#[cfg(test)]
+#[test]
+fn semantic_relocation_rejects_binding_abi_changes() {
+    let a = HostShader {
+        stage: HwStage::Cs, dxil: vec![1], user_data: vec![], samplers: vec![],
+        static_samplers: vec![], root_cbvs: vec![], root_srvs: vec![0],
+        root_uavs: vec![], root_indexed_views: vec![], half_views: vec![],
+    };
+    let mut b = a.clone();
+    b.dxil = vec![2];
+    assert!(semantic_relocation_binding_abi_equal(&a, &b));
+    b.root_srvs.push(1);
+    assert!(!semantic_relocation_binding_abi_equal(&a, &b));
+    b = a.clone();
+    b.half_views.push((0, 0));
+    assert!(!semantic_relocation_binding_abi_equal(&a, &b));
+}
+
+fn translate_native(c: &Container, native: &NativeProgram) -> Result<HostShader, ShaderError> {
+    let p = crate::spill::build(native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let io = io::raise(&p, native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    emit(c, native, &p, &st, &io, &res)
 }
 
 /// [`emit`] with the same second tries as [`translate`] (first halves of
