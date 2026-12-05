@@ -19,32 +19,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p victory-shader --lib resolved_texture_native_output_oracle -- --nocapture --test-threads=1 2>&1 | tee snapshot-native.txt
-          grep -Eq 'PHASE10_NATIVE_TOTAL arms=(9|18)
-      - name: Two prepared texture records (required WARP execution)
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked -p victory-shader --lib resolved_two_texture_native_output_oracle -- --nocapture --test-threads=1 2>&1 | tee snapshot-multi.txt
-          grep -Eq 'PHASE10_MULTI_TOTAL arms=9$' snapshot-multi.txt
-      - name: Record key oracle
-        run: cargo test --locked -p victory-gpu --lib snapshot_record_key_validation
-      - name: Fence-held snapshot range allocator
-        run: cargo test --locked -p victory-gpu --lib snapshot_aside_ranges_do_not_overlap_live_lists
-      - name: Concurrent canonical lease and reclaim exclusion
-        run: cargo test --locked -p victory-gpu --lib snapshot_lease_excludes_reclaim_and_rest
-      - name: Prepared table late updates and cache identity
-        run: cargo test --locked -p victory-gpu --lib prepared_record_reuse_requires_full_table_and_exact_capture
-      - name: Production compile
-        run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: snapshot-native
-          path: |
-            snapshot-native.txt
-            snapshot-multi.txt
-          if-no-files-found: warn
- snapshot-native.txt
+          grep -Eq 'PHASE10_NATIVE_TOTAL arms=(9|18)$' snapshot-native.txt
       - name: Two prepared texture records (required WARP execution)
         shell: bash
         run: |
