@@ -1,0 +1,19 @@
+name: BTD batch host list recycle
+on:
+  push:
+    branches: ['btd/batch-list-recycle-20261206']
+permissions:
+  contents: read
+jobs:
+  gpu:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --lib recycle_batch_membership_and_limits
+      - if: runner.os == 'Windows'
+        run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
