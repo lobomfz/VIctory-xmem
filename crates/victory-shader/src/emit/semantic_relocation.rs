@@ -176,6 +176,86 @@ mod tests {
         n
     }
 
+
+    // Independently authored reference for the generated header/footer ABI.
+    // Repeats lane-prefix walks as the title does; group barriers and prefix
+    // reduction differ from the console's wave instructions. Do not treat
+    // this as a timing of the unmodified title.
+    #[cfg(windows)]
+    const REPEATED_WALK: &str = r#"
+cbuffer Params : register(b0) { uint capacity; uint last; uint first; };
+groupshared uint cursor[2], counts[2], active[2];
+groupshared uint tags[128], offsets[128], selected[128], slots[128], nexts[128];
+[numthreads(128,1,1)]
+void main(uint lane : SV_GroupIndex) {
+    ByteAddressBuffer heap = ResourceDescriptorHeap[0];
+    RWByteAddressBuffer output = ResourceDescriptorHeap[1];
+    uint dir=lane/64, local=lane%64;
+    if(local==0) {
+        cursor[dir]=dir==0 ? last:first;
+        counts[dir]=0; active[dir]=cursor[dir]!=0xffffffffu;
+    }
+    output.Store(lane*4,0); output.Store((128+lane)*4,0);
+    output.Store((256+lane)*4,0); output.Store((384+lane)*4,0);
+    GroupMemoryBarrierWithGroupSync();
+    while(active[0]!=0 || active[1]!=0) {
+        uint p=cursor[dir], tag=0, endpoint=0, next=0xffffffffu, yes=0;
+        if(active[dir]!=0) {
+            for(uint k=0;k<=local;k++) {
+                if(p==0xffffffffu) break;
+                tag=heap.Load(p);
+                uint span=(tag&0xffffffu)<<2;
+                endpoint=dir==0 ? p-4-span:p+4+span;
+                next=dir==0 ? endpoint-4:endpoint+4;
+                if(dir==0 ? int(next)<int(first):next>last) next=0xffffffffu;
+                if(k==local) {
+                    yes=dir==0 ? ((tag>>31)!=0):((tag>>31)==0 && (tag&0xfffffeu)>1);
+                } else p=next;
+            }
+        }
+        tags[lane]=tag; offsets[lane]=endpoint; selected[lane]=yes; nexts[lane]=next;
+        GroupMemoryBarrierWithGroupSync();
+        if(local==0) {
+            uint total=counts[dir];
+            for(uint k=0;k<64;k++) {
+                uint at=dir*64+k;
+                slots[at]=total;
+                total+=selected[at];
+            }
+            counts[dir]=total;
+            cursor[dir]=nexts[dir*64+63];
+            active[dir]=active[dir]!=0 && cursor[dir]!=0xffffffffu && total<capacity;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if(selected[lane]!=0 && slots[lane]<capacity) {
+            uint out_at=dir*256+slots[lane];
+            output.Store(out_at*4,tags[lane]);
+            output.Store((out_at+128)*4,offsets[lane]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    output.Store((512+lane)*4,counts[0]);
+    output.Store((640+lane)*4,counts[1]);
+}
+"#;
+
+    #[cfg(windows)]
+    fn compile_reference() -> Vec<u8> {
+        let dxc=std::env::var_os("VICTORY_DXC").map(std::path::PathBuf::from).or_else(|| {
+            let mut paths: Vec<_>=std::fs::read_dir(r"C:\Program Files (x86)\Windows Kits\10\bin").ok()?
+                .filter_map(Result::ok).map(|p|p.path().join(r"x64\dxc.exe")).filter(|p|p.exists()).collect();
+            paths.sort(); paths.pop()
+        }).expect("DXC required");
+        let dir=std::env::temp_dir().join(format!("victory-relocation-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src=dir.join("reference.hlsl"); let dst=dir.join("reference.dxil");
+        std::fs::write(&src,REPEATED_WALK).unwrap();
+        let r=std::process::Command::new(dxc).args(["-T","cs_6_6","-E","main","-O3","-Fo"])
+            .arg(&dst).arg(&src).output().unwrap();
+        assert!(r.status.success(),"{}",String::from_utf8_lossy(&r.stderr));
+        let code=std::fs::read(dst).unwrap(); let _=std::fs::remove_dir_all(dir); code
+    }
+
     #[cfg(windows)]
     #[test]
     fn semantic_relocation_translated_scan_oracle() {
@@ -189,6 +269,10 @@ mod tests {
         v.validate(&mut shader.dxil).expect("valid DXIL");
         let host = Host::new(true).expect("WARP required");
         let (root,pso) = host.compute_pipeline(&shader).expect("pipeline");
+        let reference=compile_reference();
+        let reference_pso=host.compute_pipeline_with(&root,&reference).expect("reference pipeline");
+        let pairs=std::env::var("VICTORY_RELOCATION_BLOCKS").unwrap_or("4".into()).parse::<usize>().unwrap();
+        assert!(pairs==4||pairs==8);
         for (blocks,cap) in [(0usize,64u32),(1,1),(63,1),(64,32),(65,32),(127,65),(260,128)] {
             let mut heap = Vec::new();
             let mut tags = Vec::new();
@@ -235,8 +319,39 @@ mod tests {
             let start=std::time::Instant::now();
             let got=host.dispatch(&root,&pso,&Dispatch {roots:vec![(0,Root::Constants(ud))], views:&[
                 View::Buffer {data:&heap,stride:Stride::Raw},View::RawUav(768)],samplers:&[],groups:[1,1,1]}).expect("execute");
-            assert_eq!(got,vec![want],"blocks={blocks} cap={cap}");
+            assert_eq!(got,vec![want.clone()],"blocks={blocks} cap={cap}");
             println!("SEMANTIC_RELOCATION_EXACT blocks={blocks} cap={cap} wall_us={}",start.elapsed().as_micros());
+            // Separate independently compiled repeated-walk reference, identical host
+            // dispatch, data, result and fence. Time includes setup/readback.
+            let mut ref_ud=vec![0;shader.user_data_dwords().max(4) as usize];
+            ref_ud[..3].copy_from_slice(&[cap,last,first]);
+            let execute=|candidate:bool| {
+                let args=if candidate {
+                    let mut a=vec![0;shader.user_data_dwords().max(1) as usize];
+                    for u in &shader.user_data {
+                        if u.root==RootType::Constants { a[u.index as usize]=[cap,last,first,0][u.dword as usize]; }
+                    }
+                    a
+                } else { ref_ud.clone() };
+                let begin=std::time::Instant::now();
+                let got=host.dispatch(&root,if candidate{&pso}else{&reference_pso},&Dispatch {
+                    roots:vec![(0,Root::Constants(args))], views:&[
+                    View::Buffer{data:&heap,stride:Stride::Raw},View::RawUav(768)],samplers:&[],groups:[1,1,1]
+                }).expect("paired dispatch");
+                let elapsed=begin.elapsed().as_nanos();
+                assert_eq!(got,vec![want.clone()],"candidate={candidate} blocks={blocks} cap={cap}");
+                elapsed
+            };
+            execute(false);
+            if blocks>=65 {
+                execute(true);
+                for pair in 0..pairs {
+                    for (arm,candidate) in (if pair%2==0{[false,true,true,false]}else{[true,false,false,true]}).into_iter().enumerate() {
+                        let ns=execute(candidate);
+                        println!("SEMANTIC_RELOCATION_PAIRED blocks={blocks} cap={cap} pair={pair} arm={arm} candidate={} ns={ns}",candidate as u8);
+                    }
+                }
+            }
         }
     }
 }

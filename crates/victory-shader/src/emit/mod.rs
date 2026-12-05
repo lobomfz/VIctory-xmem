@@ -573,6 +573,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
     if semantic_relocation_on()
+        && lower::host_max_wave() == 32
         && let Some(candidate) = semantic_relocation::replacement(container, &native)
     {
         // Only accept a fully translated candidate. Unknown or refused forms
