@@ -3,9 +3,10 @@ on: [push]
 jobs:
   native:
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       VICTORY_D3D12_WARP: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked --release -p victory-gpu --lib rebound_stride_tables_are_retained_once_until_reset -- --ignored --nocapture --test-threads=1
+      - run: cargo test --locked --release -p victory-gpu --lib rebound_stride_tables_gpu_readback_exact -- --ignored --nocapture --test-threads=1
