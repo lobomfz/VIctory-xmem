@@ -4,9 +4,21 @@ on:
     branches: ['btd/phase13-announced-shadow-feed-20261206']
 jobs:
   exact:
+    strategy:
+      fail-fast: false
+      matrix:
+        enabled: ['0','1']
     runs-on: windows-latest
+    env:
+      VICTORY_ANNOUNCED_SHADOW_COPY: ${{ matrix.enabled }}
+      VICTORY_D3D12_WARP: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test -p victory-gpu announced_copy_credits_only_complete_shadow_pages
+      - shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --features diagnostics --lib announced_copy_production_readback -- --ignored --nocapture --test-threads=1 | tee exact.log
+          grep -q 'ANNOUNCED_SHADOW_EXACT' exact.log
       - run: cargo check -p victory-gpu --features diagnostics

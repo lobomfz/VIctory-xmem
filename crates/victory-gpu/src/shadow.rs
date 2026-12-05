@@ -172,6 +172,9 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// A title buffer copy was done on the CPU into `[dst, dst + len)`: all of it
 /// goes up to the copies in the card's memory that hold it, whether their
 /// CPU side held the same before or not.
+#[cfg(test)]
+static ANNOUNCED_CREDIT: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn send_copied(dst: usize, len: usize, announcement: Option<u64>) {
     static FEED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = *FEED.get_or_init(|| {
@@ -202,6 +205,8 @@ pub(crate) fn send_copied(dst: usize, len: usize, announcement: Option<u64>) {
                 if bytes != 0 {
                     tracing::trace!(bytes, "announced shadow bytes credited");
                 }
+                #[cfg(test)]
+                ANNOUNCED_CREDIT.fetch_add(bytes as u64, Ordering::Relaxed);
                 let _ = bytes;
                 continue;
             }
@@ -271,6 +276,50 @@ mod card_tests {
         assert_eq!(copied, [12; 4]);
         assert_eq!(credit_announced_pages(&mut copied, start, end, start, end, 0), 0);
         assert_eq!(copied, [12; 4]);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 software or physical adapter; isolated process"]
+    fn announced_copy_production_readback() {
+        use super::*;
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE,
+        };
+        let host = host().expect("selected D3D12 host");
+        let len = 3 * PAGE;
+        let ptr = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE | 0x0020_0000, PAGE_READWRITE)
+        }.cast::<u8>();
+        assert!(!ptr.is_null());
+        let mut expected = vec![0x17u8; len];
+        unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(), ptr, len); }
+        let shadow = two_sided(ptr as u64, len as u64, false).expect("two-sided production shadow");
+        assert!(shadow.card.as_ref().unwrap().on_card, "must test the GPU-local route");
+        shadow.update(ptr as usize, len);
+        assert_eq!(shadow.watched.load(Ordering::Relaxed), 1);
+        let enabled = std::env::var("VICTORY_ANNOUNCED_SHADOW_COPY").as_deref() == Ok("1");
+        let before = ANNOUNCED_CREDIT.load(Ordering::Relaxed);
+        for (off, count, value) in [(0, PAGE, 0x91u8), (PAGE + 32, PAGE / 2, 0x43), (PAGE, PAGE, 0x52)] {
+            let src = vec![value; count];
+            expected[off..off+count].fill(value);
+            // an independent title write must still be found by the watch
+            expected[2 * PAGE + 9] = value ^ 0xff;
+            unsafe { ptr.add(2 * PAGE + 9).write(value ^ 0xff); }
+            let list = host.new_list().expect("host list");
+            list.defer_copy(unsafe { ptr.add(off) }, src.as_ptr(), count);
+            list.defer_refresh(&shadow, ptr as usize, len);
+            let (dst, out) = host.shared_buffer(len as u64).expect("readback");
+            unsafe { list.list.CopyBufferRegion(&dst, 0, &shadow.buffer, 0, len as u64); }
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(unsafe { std::slice::from_raw_parts(out.cast::<u8>(), len) }, expected);
+            assert_eq!(unsafe { std::slice::from_raw_parts(ptr, len) }, expected);
+        }
+        let credited = ANNOUNCED_CREDIT.load(Ordering::Relaxed) - before;
+        assert_eq!(credited, if enabled { (2 * PAGE) as u64 } else { 0 });
+        println!("ANNOUNCED_SHADOW_EXACT enabled={enabled} bytes={credited} readback={}", 3 * len);
+        drop(shadow);
+        unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE); }
     }
 
     #[test]
