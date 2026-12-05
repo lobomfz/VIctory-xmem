@@ -1017,6 +1017,7 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
         return None;
     }
     let mut in_plane: Option<bool> = None;
+    let in_menu = in_menu_now(base);
     for &id in actions {
         if PLANE_ONLY_ACTIONS.contains(&id) && !*in_plane.get_or_insert_with(|| in_plane_now(base)) {
             continue;
@@ -1027,7 +1028,31 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
         else {
             continue;
         };
-        if read32(action + 0x158) & 2 == 0 || read32(action + 4) == 0 || read(action + 8) == 0 {
+        let state = read32(action + 0x158);
+
+        // if in menu, use bit 4 to allow input on override save menu and certain storyline menus, otherwise use old detection logic
+        let eligible = if in_menu {
+            state & (2 | 8) != 0
+        } else {
+            state & 2 != 0
+        };
+
+        tracing::trace!(
+            target: "keyboard_events",
+            action = format_args!("{:#010x}", id),
+            state = format_args!("{:#010x}", state),
+            eligible,
+            in_menu,
+            bit_2 = state & 2 != 0,
+            bit_4 = state & 8 != 0,
+            bit_2_or_4 = state & (2 | 8) != 0,
+            "action +0x158 state monitor"
+        );
+
+        if !eligible
+            || read32(action + 4) == 0
+            || read(action + 8) == 0
+        {
             continue;
         }
         let entry = read(read(action + 8));
