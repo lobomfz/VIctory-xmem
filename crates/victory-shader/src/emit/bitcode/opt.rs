@@ -66,11 +66,13 @@ pub(crate) const WIDE: u32 = 64;
 /// every path preserves its memory. Opt in until replay timings are available.
 pub(crate) const DOM_LOADS: u32 = 128;
 /// The passes over the module.
-pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
+pub(crate) const LOOP_HOIST: u32 = 256;
+/// The passes over the module.
+pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | LOOP_HOIST;
 /// Every pass.
 pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
 /// The established passes. WIDE and DOM_LOADS can be compared separately.
-pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS);
+pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS | LOOP_HOIST);
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -462,8 +464,118 @@ impl Module {
                 }
             }
         }
+        if passes & LOOP_HOIST != 0 {
+            self.hoist_natural_loops();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
+        }
+    }
+
+    /// Exact integer LICM for natural loops with a unique, dedicated preheader.
+    /// No CFG rewriting or speculative memory, calls, shifts, tagged values,
+    /// float arithmetic or potentially trapping operations.
+    fn hoist_natural_loops(&mut self) {
+        let n = self.blocks.len();
+        if n < 3 {
+            return;
+        }
+        let tree = self.dominator_tree();
+        let mut parent = vec![usize::MAX; n];
+        for (p, children) in tree.children.iter().enumerate() {
+            for &child in children {
+                parent[child] = p;
+            }
+        }
+        let dominates = |ancestor: usize, mut b: usize| {
+            loop {
+                if b == ancestor { return true; }
+                b = parent[b];
+                if b == usize::MAX { return false; }
+            }
+        };
+        let mut owner = vec![usize::MAX; self.insts.len()];
+        for (b, block) in self.blocks.iter().enumerate() {
+            for &i in block.phis.iter().chain(&block.body) {
+                owner[i as usize] = b;
+            }
+        }
+        // Inner loops first; moving into an inner preheader can expose an
+        // invariant of its enclosing loop without repeating the CFG walk.
+        for &head in tree.order.iter().rev() {
+            if head == 0 { continue; }
+            let mut latches = Vec::new();
+            let mut entries = Vec::new();
+            for &p in &tree.preds[head] {
+                if dominates(head, p) { latches.push(p); }
+                else { entries.push(p); }
+            }
+            if latches.is_empty() || entries.len() != 1 { continue; }
+            let preheader = entries[0];
+            if parent[head] != preheader
+                || !matches!(self.blocks[preheader].term, Some(Term::Br(to)) if to == head)
+            { continue; }
+            let mut in_loop = vec![false; n];
+            in_loop[head] = true;
+            let mut work = latches.clone();
+            let mut valid = true;
+            while let Some(b) = work.pop() {
+                if in_loop[b] { continue; }
+                if !dominates(head, b) { valid = false; break; }
+                in_loop[b] = true;
+                work.extend(tree.preds[b].iter().copied());
+            }
+            if !valid { continue; }
+            // Every non-header block must be entered from inside this loop.
+            if tree.order.iter().any(|&b| b != head && in_loop[b]
+                && tree.preds[b].iter().any(|&p| !in_loop[p]))
+            { continue; }
+            let mut available = vec![false; n];
+            let mut p = preheader;
+            loop {
+                available[p] = true;
+                if parent[p] == usize::MAX { break; }
+                p = parent[p];
+            }
+            // A conservative bound on newly loop-live scalar words, not an ISA register count.
+            const LIVE_WORD_BUDGET: u32 = 8;
+            let mut moved_words = 0u32;
+            let mut moved = Vec::new();
+            for &b in &tree.order {
+                if !in_loop[b] || !latches.iter().all(|&latch| dominates(b, latch)) { continue; }
+                for &i in &self.blocks[b].body {
+                    let inst = &self.insts[i as usize];
+                    let Some(bits) = self.int_bits(inst.ty) else { continue; };
+                    let words = bits.div_ceil(32);
+                    if self.tags.contains_key(&i) || moved_words.saturating_add(words) > LIVE_WORD_BUDGET {
+                        continue;
+                    }
+                    if !matches!(inst.op, Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, _, _)) {
+                        continue;
+                    }
+                    let mut invariant = true;
+                    for_each_operand(&inst.op, |v| {
+                        invariant &= match v {
+                            V::Const(c) => matches!(self.consts[c as usize].1, Const::Int(_)),
+                            V::Inst(j) => available.get(owner[j as usize]).copied().unwrap_or(false),
+                            _ => false,
+                        };
+                    });
+                    if invariant {
+                        moved_words += words;
+                        moved.push(i);
+                        owner[i as usize] = preheader;
+                    }
+                }
+            }
+            if !moved.is_empty() {
+                for &b in &tree.order {
+                    if in_loop[b] {
+                        self.blocks[b].body.retain(|i| owner[*i as usize] == b);
+                    }
+                }
+                self.blocks[preheader].body.extend(moved);
+            }
         }
     }
 
@@ -1726,6 +1838,325 @@ mod tests {
         m.optimise(DEAD);
         assert_eq!(body(&m, b), 3, "the load, the add and the store");
         m.write();
+    }
+
+    #[test]
+    fn loop_hoist_moves_only_invariant_integer_arithmetic() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let ty = m.int(32);
+        let one = m.i32(1);
+        let zero = m.i32(0);
+        let input = m.call(b, reads, vec![one, one]);
+        let head = m.new_block();
+        let exit = m.new_block();
+        m.terminate(b, Term::Br(head));
+        let count = m.phi(head, ty);
+        let invariant = m.bin(head, Bin::Mul, input, one);
+        let chain = m.bin(head, Bin::Xor, invariant, one);
+        let variant = m.bin(head, Bin::Add, count, chain);
+        let memory = m.call(head, reads, vec![input, one]);
+        let next = m.bin(head, Bin::Add, count, one);
+        let more = m.cmp(head, pred::IULT, next, input);
+        m.call(head, writes, vec![variant, memory]);
+        m.terminate(head, Term::CondBr(more, head, exit));
+        m.set_phi(count, vec![(zero, b), (next, head)]);
+        m.terminate(exit, Term::Ret);
+        let V::Inst(i) = invariant else { panic!() };
+        let V::Inst(j) = chain else { panic!() };
+        let V::Inst(k) = variant else { panic!() };
+        let V::Inst(l) = memory else { panic!() };
+        m.optimise(LOOP_HOIST);
+        assert!(m.blocks[b].body.ends_with(&[i,j]));
+        assert!(m.blocks[head].body.contains(&k));
+        assert!(m.blocks[head].body.contains(&l));
+        assert_eq!(m.blocks[head].phis.len(), 1);
+        m.write();
+    }
+
+    #[test]
+    fn natural_loop_hoists_across_blocks_without_moving_memory() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let ty = m.int(32);
+        let one = m.i32(1);
+        let zero = m.i32(0);
+        let input = m.call(b, reads, vec![one, one]);
+        let head = m.new_block();
+        let body = m.new_block();
+        let exit = m.new_block();
+        m.terminate(b, Term::Br(head));
+        let count = m.phi(head, ty);
+        let invariant = m.bin(head, Bin::Mul, input, one);
+        let more = m.cmp(head, pred::IULT, count, input);
+        m.terminate(head, Term::CondBr(more, body, exit));
+        let chain = m.bin(body, Bin::Xor, invariant, one);
+        let variant = m.bin(body, Bin::Add, count, chain);
+        let memory = m.call(body, reads, vec![input, one]);
+        m.call(body, writes, vec![variant, memory]);
+        let next = m.bin(body, Bin::Add, count, one);
+        m.terminate(body, Term::Br(head));
+        m.set_phi(count, vec![(zero, b), (next, body)]);
+        m.terminate(exit, Term::Ret);
+        let V::Inst(i) = invariant else { panic!() };
+        let V::Inst(j) = chain else { panic!() };
+        let V::Inst(k) = variant else { panic!() };
+        let V::Inst(l) = memory else { panic!() };
+        m.optimise(LOOP_HOIST);
+        assert!(m.blocks[b].body.ends_with(&[i, j]));
+        assert!(m.blocks[body].body.contains(&k));
+        assert!(m.blocks[body].body.contains(&l));
+        assert_eq!(m.blocks[head].phis.len(), 1);
+        m.write();
+    }
+
+    #[test]
+    fn natural_loop_refuses_non_dedicated_preheader() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let one = m.i32(1);
+        let input = m.call(b, reads, vec![one, one]);
+        let head = m.new_block();
+        let exit = m.new_block();
+        let cond = m.cmp(b, pred::EQ, input, one);
+        m.terminate(b, Term::CondBr(cond, head, exit));
+        let invariant = m.bin(head, Bin::Mul, input, one);
+        m.call(head, writes, vec![invariant, one]);
+        m.terminate(head, Term::CondBr(cond, head, exit));
+        m.terminate(exit, Term::Ret);
+        let V::Inst(i) = invariant else { panic!() };
+        m.optimise(LOOP_HOIST);
+        assert!(m.blocks[head].body.contains(&i));
+        m.write();
+    }
+
+    #[test]
+    fn natural_loop_caps_new_live_words_and_refuses_conditional_arm() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let one = m.i32(1);
+        let input = m.call(b, reads, vec![one, one]);
+        let head = m.new_block();
+        let conditional = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        m.terminate(b, Term::Br(head));
+        let cond = m.cmp(head, pred::EQ, input, one);
+        let values: Vec<_> = (0..12).map(|k| {
+            let constant = m.i32(k + 2);
+            let value = m.bin(head, Bin::Mul, input, constant);
+            m.call(head, writes, vec![value, constant]);
+            match value { V::Inst(i) => i, _ => panic!() }
+        }).collect();
+        m.terminate(head, Term::CondBr(cond, conditional, latch));
+        let rare = m.bin(conditional, Bin::Xor, input, one);
+        m.call(conditional, writes, vec![rare, one]);
+        m.terminate(conditional, Term::Br(latch));
+        m.terminate(latch, Term::CondBr(cond, head, exit));
+        m.terminate(exit, Term::Ret);
+        let V::Inst(rare) = rare else { panic!() };
+        m.optimise(LOOP_HOIST);
+        assert!(values[..8].iter().all(|i| m.blocks[b].body.contains(i)));
+        assert!(values[8..].iter().all(|i| m.blocks[head].body.contains(i)));
+        assert!(m.blocks[conditional].body.contains(&rare));
+        m.write();
+    }
+
+    /// Actual DXIL execution of the production LICM pass, not an instruction
+    /// count proxy. The host compiler may independently hoist these operations.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "native shader execution and paired device timestamps"]
+    fn natural_loop_native_execution() {
+        use crate::emit::{HostShader, host::{Dispatch, Host, Root, View}, shader::Shader, validator};
+        use crate::native::{HwStage, RootType};
+        const GROUPS: u32 = 4096;
+        const SEED: u32 = 0x7f39a421;
+        let build = |enable| {
+            let mut s = Shader::new(false);
+            s.threads = Some([1, 1, 1]);
+            let entry = s.entry;
+            let seed = s.user_word(0);
+            let dim = s.m.i32(0);
+            let id = s.op(entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[dim]);
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let four = s.m.i32(4);
+            let k = s.m.i32(0x9e3779b9);
+            let odd = s.m.i32(0x85ebca77);
+            let at = s.m.bin(entry, Bin::Mul, id, four);
+            let out = s.heap_handle_at(entry, zero, false, false, (0x100b, 0), true);
+            let head = s.m.new_block();
+            let body = s.m.new_block();
+            let exit = s.m.new_block();
+            s.m.terminate(entry, Term::Br(head));
+            let count = s.m.phi(head, s.t.i32);
+            let acc = s.m.phi(head, s.t.i32);
+            let limit = s.m.i32(256);
+            let more = s.m.cmp(head, pred::IULT, count, limit);
+            s.m.terminate(head, Term::CondBr(more, body, exit));
+            let a = s.m.bin(body, Bin::Xor, seed, id);
+            let b = s.m.bin(body, Bin::Mul, a, k);
+            let inv = s.m.bin(body, Bin::Or, b, one);
+            let t = s.m.bin(body, Bin::Xor, acc, inv);
+            let t = s.m.bin(body, Bin::Mul, t, odd);
+            let next_acc = s.m.bin(body, Bin::Add, t, count);
+            let next = s.m.bin(body, Bin::Add, count, one);
+            s.m.terminate(body, Term::Br(head));
+            s.m.set_phi(count, vec![(zero, entry), (next, body)]);
+            s.m.set_phi(acc, vec![(id, entry), (next_acc, body)]);
+            let u = s.m.undef(s.t.i32);
+            let mask = s.m.i8(1);
+            s.op(exit, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140,
+                &[out, at, u, acc, u, u, u, mask, four]);
+            s.m.terminate(exit, Term::Ret);
+            let V::Inst(inv) = inv else { panic!() };
+            if enable { s.m.optimise(LOOP_HOIST); }
+            assert_eq!(s.m.blocks[entry].body.contains(&inv), enable, "LICM activation");
+            let mut dxil = s.finish();
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut dxil).expect("DXIL validation");
+            }
+            HostShader {
+                stage: HwStage::Cs, dxil,
+                user_data: vec![crate::emit::UserData { root: RootType::Constants, slot: 0, dword: 0, index: 0 }],
+                samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(),
+                root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(),
+            }
+        };
+        let shaders = [build(false), build(true)];
+        assert_ne!(shaders[0].dxil, shaders[1].dxil);
+        let expected: Vec<u32> = (0..GROUPS).map(|id| {
+            let inv = ((SEED ^ id).wrapping_mul(0x9e3779b9)) | 1;
+            (0..256).fold(id, |acc, n| (acc ^ inv).wrapping_mul(0x85ebca77).wrapping_add(n))
+        }).collect();
+        let _one = crate::emit::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = Host::new(true).expect("WARP device");
+        println!("LICM_DEVICE {:?}", host.adapter_name());
+        let psos = shaders.each_ref().map(|shader| host.compute_pipeline(shader).expect("pipeline"));
+        let dispatch = Dispatch { roots: vec![(0, Root::Constants(vec![SEED]))],
+            views: &[View::RawUav(GROUPS)], samplers: &[], groups: [GROUPS, 1, 1] };
+        for block in 0..8 {
+            let order = if block % 2 == 0 { [0,1,1,0] } else { [1,0,0,1] };
+            let times = order.map(|arm| {
+                let (root,pso) = &psos[arm];
+                let (words, ns) = host.dispatch_timed(root,pso,&dispatch).expect("dispatch");
+                assert_eq!(words, vec![expected.clone()], "block {block} arm {arm}");
+                ns
+            });
+            println!("LICM_NATIVE block={block} order={order:?} ns={times:?} oracle=exact");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "native nested loop execution and paired device timestamps"]
+    fn natural_loop_nested_native_execution() {
+        use crate::emit::{HostShader, host::{Dispatch, Host, Root, View}, shader::Shader, validator};
+        use crate::native::{HwStage, RootType};
+        const GROUPS: u32 = 4096;
+        const SEED: u32 = 0x7f39a421;
+        let build = |enable| {
+            let mut s = Shader::new(false);
+            s.threads = Some([1, 1, 1]);
+            let entry = s.entry;
+            let seed = s.user_word(0);
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let four = s.m.i32(4);
+            let stride = s.m.i32(32);
+            let mask = s.m.i32(0xffff);
+            let outer_limit = s.m.i32(8);
+            let inner_limit = s.m.i32(32);
+            let odd = s.m.i32(0x85ebca77);
+            let id = s.op(entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+            let at = s.m.bin(entry, Bin::Mul, id, four);
+            let out = s.heap_handle_at(entry, zero, false, false, (0x100b, 0), true);
+            let outer = s.m.new_block();
+            let pre = s.m.new_block();
+            let inner = s.m.new_block();
+            let body = s.m.new_block();
+            let latch = s.m.new_block();
+            let exit = s.m.new_block();
+            s.m.terminate(entry, Term::Br(outer));
+            let i = s.m.phi(outer, s.t.i32);
+            let accum = s.m.phi(outer, s.t.i32);
+            let more = s.m.cmp(outer, pred::IULT, i, outer_limit);
+            s.m.terminate(outer, Term::CondBr(more, pre, exit));
+            s.m.terminate(pre, Term::Br(inner));
+            let j = s.m.phi(inner, s.t.i32);
+            let value = s.m.phi(inner, s.t.i32);
+            let more = s.m.cmp(inner, pred::IULT, j, inner_limit);
+            s.m.terminate(inner, Term::CondBr(more, body, latch));
+            // Descriptor-like byte index arithmetic: globally invariant
+            // base and outer-iteration-dependent inner invariant.
+            let base = s.m.bin(body, Bin::Xor, seed, id);
+            let global = s.m.bin(body, Bin::And, base, mask);
+            let offset = s.m.bin(body, Bin::Mul, i, stride);
+            let local = s.m.bin(body, Bin::Add, global, offset);
+            let mixed = s.m.bin(body, Bin::Xor, value, local);
+            let mixed = s.m.bin(body, Bin::Mul, mixed, odd);
+            let next_value = s.m.bin(body, Bin::Add, mixed, j);
+            let next_j = s.m.bin(body, Bin::Add, j, one);
+            s.m.terminate(body, Term::Br(inner));
+            s.m.set_phi(j, vec![(zero, pre), (next_j, body)]);
+            s.m.set_phi(value, vec![(accum, pre), (next_value, body)]);
+            let next_i = s.m.bin(latch, Bin::Add, i, one);
+            s.m.terminate(latch, Term::Br(outer));
+            s.m.set_phi(i, vec![(zero, entry), (next_i, latch)]);
+            s.m.set_phi(accum, vec![(id, entry), (value, latch)]);
+            let u = s.m.undef(s.t.i32);
+            let write_mask = s.m.i8(1);
+            s.op(exit, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140,
+                &[out, at, u, accum, u, u, u, write_mask, four]);
+            s.m.terminate(exit, Term::Ret);
+            let V::Inst(global_id) = global else { panic!() };
+            let V::Inst(local_id) = local else { panic!() };
+            if enable { s.m.optimise(LOOP_HOIST); }
+            assert!(s.m.blocks[if enable { entry } else { body }].body.contains(&global_id));
+            assert!(s.m.blocks[if enable { pre } else { body }].body.contains(&local_id));
+            let mut dxil = s.finish();
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut dxil).expect("nested DXIL validation");
+            }
+            if let Some(dir) = std::env::var_os("VICTORY_LICM_EXPORT_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join(if enable { "nested-licm-on.dxil" } else { "nested-licm-off.dxil" }), &dxil).unwrap();
+            }
+            HostShader {
+                stage: HwStage::Cs, dxil,
+                user_data: vec![crate::emit::UserData { root: RootType::Constants, slot: 0, dword: 0, index: 0 }],
+                samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(),
+                root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(),
+            }
+        };
+        let shaders = [build(false), build(true)];
+        assert_ne!(shaders[0].dxil, shaders[1].dxil);
+        let expected: Vec<u32> = (0..GROUPS).map(|id| {
+            let global = (SEED ^ id) & 0xffff;
+            let mut acc = id;
+            for i in 0..8 {
+                let local = global + i * 32;
+                for j in 0..32 {
+                    acc = (acc ^ local).wrapping_mul(0x85ebca77).wrapping_add(j);
+                }
+            }
+            acc
+        }).collect();
+        let _one = crate::emit::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = Host::new(true).expect("WARP device");
+        let psos = shaders.each_ref().map(|shader| host.compute_pipeline(shader).expect("pipeline"));
+        let dispatch = Dispatch { roots: vec![(0, Root::Constants(vec![SEED]))],
+            views: &[View::RawUav(GROUPS)], samplers: &[], groups: [GROUPS, 1, 1] };
+        let run = |arm: usize| {
+            let (root,pso) = &psos[arm];
+            let (words, ns) = host.dispatch_timed(root,pso,&dispatch).expect("nested dispatch");
+            assert_eq!(words, vec![expected.clone()], "nested arm {arm}");
+            ns
+        };
+        run(0); run(1);
+        for block in 0..8 {
+            let order = if block % 2 == 0 { [0,1,1,0] } else { [1,0,0,1] };
+            let times = order.map(run);
+            println!("LICM_NESTED block={block} order={order:?} ns={times:?} oracle=exact");
+        }
     }
 
     #[test]
