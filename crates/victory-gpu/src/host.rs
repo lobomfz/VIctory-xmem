@@ -335,24 +335,33 @@ fn sweep() {
 
 /// The sweep's steps, each once a second. Taken together they held the
 /// submitting thread 25-47 ms at once in a busy scene (a timeline of the
-/// dec3 build, a frame of that every second); one at a time, a fifth of a
-/// second apart, a frame waits for one step at most. `all`: every step
+/// dec3 build, a frame of that every second); one at a time, evenly spaced,
+/// a frame waits for one step at most. `all`: every step
 /// that is due at once (after a drain made for them, `VICTORY_SWEEP_SETTLE=1`).
 fn sweep_steps(all: bool) {
-    const STEPS: usize = 5;
+    const STEPS: usize = 6;
+    const RESOURCE_STEP: usize = 4;
+    const RECLAIM_STEP: usize = 5;
     const NAMES: [&str; STEPS] = [
         "sweep: the pools' room",
         "sweep: the pipeline library",
         "sweep: host copies of windows",
         "sweep: staging buffers of textures",
         "sweep: host copies of textures",
+        "sweep: idle dynamic descriptors",
     ];
     static LAST: [std::sync::atomic::AtomicU64; STEPS] =
         [const { std::sync::atomic::AtomicU64::new(0) }; STEPS];
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static STEP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // Keep the original five-step cadence when reclamation is disabled.
+    static RECLAIM_DYNAMIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let reclaim = *RECLAIM_DYNAMIC.get_or_init(|| {
+        std::env::var_os("VICTORY_RECLAIM_DYNAMIC").is_some_and(|v| v == "1")
+    });
+    let steps = if reclaim { STEPS } else { STEPS - 1 };
     let now = now_ms();
-    let spaced = 1000 / STEPS as u64;
+    let spaced = 1000 / steps as u64;
     // A look at the textures for the card's memory spread over looks
     // (`resource::lap_open`) goes on at every other turn until it is done.
     static LAP_TURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -363,12 +372,12 @@ fn sweep_steps(all: bool) {
     {
         STEP_AT.store(now, Ordering::Relaxed);
         // The rotation's own turn for this step counts from here too, so
-        // that it does not look again a fifth of a second later.
-        LAST[STEPS - 1].store(now, Ordering::Relaxed);
+        // that it does not look again one rotation slot later.
+        LAST[RESOURCE_STEP].store(now, Ordering::Relaxed);
         let began = crate::clock::Instant::now();
-        let _span = crate::timeline::span(NAMES[STEPS - 1]);
+        let _span = crate::timeline::span(NAMES[RESOURCE_STEP]);
         crate::resource::let_go_idle();
-        sweep_step_timed(NAMES[STEPS - 1], began.elapsed());
+        sweep_step_timed(NAMES[RESOURCE_STEP], began.elapsed());
         return;
     }
     // After a drain made for the sweep (`all`) an open lap is carried to
@@ -376,22 +385,22 @@ fn sweep_steps(all: bool) {
     // every 1.5 s) would leave textures unlet go for minutes. Bounded, in
     // case the members keep coming.
     if all && crate::resource::lap_open() {
-        LAST[STEPS - 1].store(now, Ordering::Relaxed);
+        LAST[RESOURCE_STEP].store(now, Ordering::Relaxed);
         let began = crate::clock::Instant::now();
-        let _span = crate::timeline::span(NAMES[STEPS - 1]);
+        let _span = crate::timeline::span(NAMES[RESOURCE_STEP]);
         for _ in 0..64 {
             crate::resource::let_go_idle();
             if !crate::resource::lap_open() {
                 break;
             }
         }
-        sweep_step_timed(NAMES[STEPS - 1], began.elapsed());
+        sweep_step_timed(NAMES[RESOURCE_STEP], began.elapsed());
     }
-    for _ in 0..STEPS {
-        let step = NEXT.load(Ordering::Relaxed) % STEPS;
+    for _ in 0..steps {
+        let step = NEXT.load(Ordering::Relaxed) % steps;
         let last = LAST[step].load(Ordering::Relaxed);
-        // Each step once a second, and (unless `all`) one step per a fifth
-        // of a second, so that two never fall on one submission.
+        // Each step once a second, and (unless `all`) one step per rotation
+        // slot, so that two never fall on one submission.
         if now < last + 1000 || (!all && now < STEP_AT.load(Ordering::Relaxed) + spaced) {
             return;
         }
@@ -415,7 +424,11 @@ fn sweep_steps(all: bool) {
             1 => crate::pipeline::trim_library(),
             2 => crate::shadow::let_go_idle(),
             3 => crate::texture::let_go_idle(),
-            _ => crate::resource::let_go_idle(),
+            RESOURCE_STEP => crate::resource::let_go_idle(),
+            RECLAIM_STEP => {
+                let _ = crate::descriptor::with_view_heap(|heap| heap.reclaim_free_dynamic_budgeted());
+            }
+            _ => unreachable!(),
         }
         sweep_step_timed(NAMES[step], began.elapsed());
         if !all {
