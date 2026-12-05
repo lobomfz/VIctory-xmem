@@ -143,6 +143,9 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    if victory_shader::emit::native_fp16() {
+        hash.update(b"experimental packed native fp16 v4 exact scale proof");
+    }
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }

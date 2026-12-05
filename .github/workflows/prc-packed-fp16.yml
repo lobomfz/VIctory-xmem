@@ -1,0 +1,13 @@
+name: Packed FP16 validation
+on:
+  push:
+    branches: ['test/native-packed-fp16']
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked --release -p victory-shader --lib native_packed_fp16 -- --nocapture --test-threads=1

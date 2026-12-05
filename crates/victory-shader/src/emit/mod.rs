@@ -268,6 +268,31 @@ thread_local! {
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
+pub fn native_fp16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE_FP16.get() {
+        return on && TEST_NATIVE_FP16_CAPABLE.get().unwrap_or(true);
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_NATIVE_FP16").is_some_and(|v| v == "1"))
+        && HOST_NATIVE_FP16.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static HOST_NATIVE_FP16: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set only after the actual D3D12 device reports native 16-bit support.
+pub fn set_host_native_fp16(supported: bool) {
+    HOST_NATIVE_FP16.store(supported, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_NATIVE_FP16_CAPABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Which exact bitcode clean-up passes run.
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(crate::envs::var("VICTORY_SHADER_OPT").ok().as_deref()))
