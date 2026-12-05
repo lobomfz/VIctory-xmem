@@ -18,7 +18,7 @@ enum Def<'a> {
 
 // An active-lane proof is valid only in the same block under the same EXEC.
 // Never propagate that proof through a phi or across a block boundary.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Scope {
     block: usize,
     lo: Value,
@@ -62,6 +62,8 @@ fn upper(name: &str, a: u32, b: u32, c: u32) -> u32 {
         "s_and_b32" | "v_and_b32" | "s_min_u32" | "v_min_u32" => a.min(b),
         "s_max_u32" | "v_max_u32" | "s_cselect_b32" | "v_cndmask_b32" => a.max(b),
         "s_add_u32" | "v_add_nc_u32" => a.checked_add(b).unwrap_or(UNKNOWN),
+        "s_lshr_b32" => a,
+        "v_lshrrev_b32" => b,
         "v_min3_u32" => a.min(b).min(c),
         "v_max3_u32" => a.max(b).max(c),
         "v_med3_u32" => a.min(b).max(a.max(b).min(c)),
@@ -107,7 +109,18 @@ fn bound(
     for (out, &op) in args.iter_mut().zip(src) {
         *out = operand(op, inst, defs, src_scope, budget, depth - 1);
     }
-    let n = upper(inst.name(), args[0], args[1], args[2]);
+    // A literal shift uses the ISA's low five shift bits; a dynamic
+    // unsigned right shift never exceeds its input's upper bound.
+    let constant = |index: usize| match src.get(index) {
+        Some(Operand::Literal(n)) => Some(*n),
+        Some(Operand::Const(n)) => crate::resource::inline(*n),
+        _ => None,
+    };
+    let n = match inst.name() {
+        "s_lshr_b32" => constant(1).map_or(args[0], |n| args[0] >> (n & 31)),
+        "v_lshrrev_b32" => constant(0).map_or(args[1], |n| args[1] >> (n & 31)),
+        name => upper(name, args[0], args[1], args[2]),
+    };
     if matches!(reg, Reg::V(_)) && !same_exec {
         n.max(inst.read(reg).map_or(UNKNOWN, |old| bound(old, defs, None, budget, depth - 1)))
     } else {
@@ -127,11 +140,16 @@ pub(super) fn narrow(mut p: Program) -> Program {
         }
     }
     let mut changes = Vec::new();
+    // Repeated relative instructions under identical EXEC reuse the same proof.
+    let mut proofs = HashMap::<(Value, Option<Scope>), u32>::new();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             if !supported(inst.name()) { continue; }
             let Some(m0) = inst.read(Reg::S(M0)) else { continue; };
-            let max = bound(m0, &defs, Scope::at(b, inst, p.wave64), &mut 128, 24);
+            let scope = Scope::at(b, inst, p.wave64);
+            let max = *proofs.entry((m0, scope)).or_insert_with(|| {
+                bound(m0, &defs, scope, &mut 128, 24)
+            });
             if max >= u32::from(p.vgprs) { continue; }
             let (mut r, mut w) = (Vec::new(), Vec::new());
             if !matches!(effects_into_bounded(
@@ -224,6 +242,7 @@ mod tests {
                 ("s_and_b32", a & b), ("s_min_u32", a.min(b)), ("s_max_u32", a.max(b)),
                 ("s_cselect_b32", if c & 1 == 0 {a} else {b}),
                 ("s_add_u32", a.wrapping_add(b)), ("v_min3_u32", a.min(b).min(c)),
+                ("s_lshr_b32", a >> (b & 31)), ("v_lshrrev_b32", b >> (a & 31)),
                 ("v_max3_u32", a.max(b).max(c)), ("v_med3_u32", sorted[1]),
             ] {
                 assert!(value <= upper(name,x,y,z), "{name}: {values:?} {limits:?}");
@@ -246,6 +265,60 @@ mod tests {
             let mut unknown = words; unknown[4] = 0xBEFC_0300; // unbounded s0
             let p = program(&unknown,wave64);
             assert_eq!(narrow(p.clone()),p);
+        }
+    }
+
+    #[test]
+    fn bounded_relative_repeated_proofs_same_exec() {
+        for wave64 in [false, true] {
+            let words = [
+                0xBEFC_0382, // m0=2
+                0x7E04_8501, // v_movreld_b32 v2, v1
+                0x7E08_8501, // v_movreld_b32 v4, v1
+                0x7E0C_8501, // v_movreld_b32 v6, v1
+                0xBF81_0000,
+            ];
+            let p = narrow(program(&words, wave64));
+            for inst in p.blocks.iter().flat_map(|b| &b.insts).filter(|i| supported(i.name())) {
+                assert_eq!(inst.writes.len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired CPU translation/IR-size benchmark"]
+    fn bounded_relative_translation_cost() {
+        use std::{hint::black_box, time::Instant};
+        const REPS: usize = 32;
+        for wave64 in [false, true] {
+            for sites in [1, 16, 64] {
+                let mut words = vec![0xBEFC_0382u32];
+                words.extend(std::iter::repeat_n(0x7E04_8501, sites));
+                words.push(0x7E00_8704);
+                words.push(0xBF81_0000);
+                let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let build_mode = |on| {
+                    let old = crate::emit::TEST_BOUNDED_RELATIVE.replace(Some(on));
+                    let p = build(black_box(&code), wave64, 128).unwrap();
+                    crate::emit::TEST_BOUNDED_RELATIVE.set(old);
+                    p
+                };
+                let counts = |p: &Program| {
+                    p.blocks.iter().flat_map(|b| &b.insts).map(|i| i.reads.len() + i.writes.len()).sum::<usize>()
+                };
+                let base = build_mode(false);
+                let candidate = build_mode(true);
+                assert!(counts(&candidate) < counts(&base));
+                for block in 0..8 {
+                    let order = if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] };
+                    let ns = order.map(|on| {
+                        let start = Instant::now();
+                        for _ in 0..REPS { black_box(build_mode(on)); }
+                        start.elapsed().as_nanos() / REPS as u128
+                    });
+                    println!("RELATIVE_TRANSLATE wave64={wave64} sites={sites} block={block} order={order:?} ns={ns:?} operands={}→{}", counts(&base), counts(&candidate));
+                }
+            }
         }
     }
 
