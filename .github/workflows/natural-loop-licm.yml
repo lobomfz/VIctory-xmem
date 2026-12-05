@@ -16,34 +16,8 @@ jobs:
       - run: cargo test --locked -p victory-shader --lib natural_loop_ -- --nocapture
       - run: cargo test --locked -p victory-shader --lib loop_hoist_moves_only_invariant_integer_arithmetic
       - run: cargo check --locked -p victory-shader --lib --tests --examples
-      - name: Compare all-targets failure against pinned main
-        shell: bash
-        run: |
-          set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/licm-base" 8bf487840d4758a23df7ae47506a439d049e1dba
-          set +e
-          (cd "$RUNNER_TEMP/licm-base" && cargo check --locked -p victory-shader --all-targets) > base-all-targets.txt 2>&1
-          base=$?
-          cargo check --locked -p victory-shader --all-targets > candidate-all-targets.txt 2>&1
-          cand=$?
-          set -e
-          cat base-all-targets.txt candidate-all-targets.txt
-          if [ "$base" -eq 0 ]; then
-            test "$cand" -eq 0
-          else
-            test "$cand" -eq "$base"
-            grep -q 'function `build` is private' base-all-targets.txt
-            grep -q 'function `build` is private' candidate-all-targets.txt
-            echo "::warning::Both revisions fail the unrelated guard_runs bench (private ir::build); all-targets NOT passed"
-            test "$(grep -c 'error\[E' base-all-targets.txt)" -eq 1
-            test "$(grep -c 'error\[E' candidate-all-targets.txt)" -eq 1
-          fi
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: licm-all-targets-controls
-          path: '*-all-targets.txt'
-          if-no-files-found: warn
+      - run: cargo check --locked -p victory-shader --all-targets
+      - run: cargo check --locked -p victory-shader --all-targets --features diagnostics
 
   native:
     runs-on: windows-latest
