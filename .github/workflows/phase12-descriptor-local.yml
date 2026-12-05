@@ -1,0 +1,50 @@
+name: Phase 12 local descriptor reuse
+on:
+  push:
+    branches: [perf/phase12-descriptor-local-reuse-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  optimizer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact optimizer and switch tests
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib descriptor_reuse_stays_local_without_disabling_other_cse -- --nocapture | tee local.txt
+          grep -Eq 'test result: ok\. 1 passed' local.txt
+          cargo test --locked -p victory-shader --lib emit::bitcode::opt::tests
+          cargo test --locked -p victory-shader --lib shader_opt
+          cargo check --locked -p victory-shader --lib --tests
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        opt: [63, 575]
+    env:
+      VICTORY_SHADER_OPT: ${{ matrix.opt }}
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Production translated scalar buffer output
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib scalar_buffer_loads_read_the_same_dwords_one_call_or_four -- --nocapture --test-threads=1 2>&1 | tee parity.txt
+          grep -Eq 'test result: ok\. 1 passed' parity.txt
+          if grep -Ei 'no software adapter|dispatch is skipped' parity.txt; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: descriptor-opt-${{ matrix.opt }}
+          path: parity.txt

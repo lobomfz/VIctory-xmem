@@ -65,6 +65,10 @@ pub(crate) const WIDE: u32 = 64;
 /// Reuse raw SRV loads across blocks dominated by the original load, while
 /// every path preserves its memory. Opt in until replay timings are available.
 pub(crate) const DOM_LOADS: u32 = 128;
+/// Keep descriptor materialization and explicitly immutable loads local
+/// to their block. Avoid extending the lifetime of their multiword values
+/// across branches. Experimental; the backend may still merge them.
+pub(crate) const LOCAL_DESCRIPTOR_REUSE: u32 = 512;
 /// The passes over the module.
 pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
 /// Every pass.
@@ -805,6 +809,18 @@ impl Module {
         entry
     }
 
+    fn descriptor_local(&self, i: u32) -> bool {
+        if self.pure_loads.contains(&i) {
+            return true;
+        }
+        let Op::Call(f, _) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let name = &self.funcs[*f as usize].name;
+        matches!(name.as_str(), "dx.op.createHandleFromHeap" | "dx.op.annotateHandle")
+            || name.starts_with("dx.op.cbufferLoadLegacy.")
+    }
+
     fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return None;
@@ -888,6 +904,7 @@ impl Module {
         let mut known: HashMap<Key, V> = HashMap::new();
         // The reads of the block being walked since its last store.
         let mut read: HashMap<Key, V> = HashMap::new();
+        let mut local_pure: HashMap<Key, V> = HashMap::new();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -929,6 +946,7 @@ impl Module {
             };
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
             read.clear();
+            local_pure.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
@@ -983,7 +1001,18 @@ impl Module {
                     continue;
                 }
                 let class = self.class(&effects, i);
-                let across = if passes & REUSE != 0 && class == Effect::Pure {
+                let local = passes & (REUSE | LOCAL_DESCRIPTOR_REUSE)
+                    == (REUSE | LOCAL_DESCRIPTOR_REUSE)
+                    && class == Effect::Pure && self.descriptor_local(i);
+                if local && let Some(key) = self.key(i) {
+                    if let Some(&first) = local_pure.get(&key) {
+                        repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
+                    }
+                    local_pure.insert(key, V::Inst(i));
+                }
+                let across = if !local && passes & REUSE != 0 && class == Effect::Pure {
                     self.key(i)
                 } else if regions.is_some() && class == Effect::Reads {
                     self.raw_srv_key(i, region)
@@ -1594,6 +1623,38 @@ mod tests {
         assert_eq!(body(&m, other), 2);
         assert_eq!(body(&m, join), 2);
         m.write();
+    }
+
+    #[test]
+    fn descriptor_reuse_stays_local_without_disabling_other_cse() {
+        for local in [false, true] {
+            let Diamond {
+                k: Kit { mut m, b, reads, pure, writes },
+                x, y, then, other, join, ..
+            } = diamond();
+            let top = m.call(b, reads, vec![x, y]);
+            m.mark_pure(top);
+            let common = m.call(b, pure, vec![x, y]);
+            m.call(b, writes, vec![top, common]);
+            for block in [then, other, join] {
+                let first = m.call(block, reads, vec![x, y]);
+                let second = m.call(block, reads, vec![x, y]);
+                m.mark_pure(first);
+                m.mark_pure(second);
+                let ordinary = m.call(block, pure, vec![x, y]);
+                m.call(block, writes, vec![first, second]);
+                m.call(block, writes, vec![ordinary, ordinary]);
+            }
+            m.optimise(REUSE | LOADS | if local { LOCAL_DESCRIPTOR_REUSE } else { 0 });
+            for block in [then, other, join] {
+                let out = stores(&m, block);
+                assert_eq!(out[0][0], out[0][1]);
+                assert_eq!(out[0][0] != top, local);
+                assert_eq!(out[1], vec![common, common]);
+                assert_eq!(body(&m, block), if local { 3 } else { 2 });
+            }
+            m.write();
+        }
     }
 
     #[test]
