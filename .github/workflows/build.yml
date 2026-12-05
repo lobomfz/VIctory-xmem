@@ -1,0 +1,356 @@
+name: Build
+
+# Two artifacts:
+#
+#   victory.exe   the driver, built for Windows
+#   AppImage      that driver with everything it needs on a Linux host:
+#                 Wine (with patches/wine.patch in its server), vkd3d-proton's
+#                 d3d12, DXVK's dxgi, d3dcompiler_47, DXC and Mesa's RADV,
+#                 laid out by packaging/appimage/mkappdir.sh
+#
+# The dependencies are built once and published as a prerelease tag named after
+# a checksum of the files they are built from. A run that finds that tag
+# downloads it instead of spending 35 minutes on Wine and Mesa, so the common
+# case is a three-minute job.
+#
+# The title is never packaged: the image asks for the folder holding
+# game_scarlett_master.exe on first run and keeps the answer in the user's
+# run.conf. What is packaged needs a host at least as new as the build image,
+# which is why the AppImage job pins ubuntu-22.04 (glibc 2.35).
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  # Pull requests do not run this: a fork's pull request would run the
+  # dependencies step in a repository that cannot publish them, and 35 minutes
+  # of Wine per push is not a review aid. A branch is built by dispatching it,
+  # which is also how an AppImage for a commit no tag points at is made: put
+  # the commit in "ref" and the artifact lands in that run named after it.
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit (full SHA), branch or tag (empty: this ref)"
+        required: false
+        type: string
+      rebuild-deps:
+        description: "Rebuild the dependencies even if a bundle is published"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+# The actions are taken at their major tag, which is how their publishers keep
+# them: a pinned commit stops receiving the runner-side fixes these jobs rely
+# on, and what the image is built from is this repository's own code.
+
+jobs:
+  exe:
+    name: victory.exe
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      # The version and components pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: exe
+      - name: Build
+        # build.sh compiles for x86-64-v3 so the title's code paths get AVX2;
+        # the Windows build is the same binary, so it takes the same setting.
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: cargo build --release --locked -p victory
+      - name: Report
+        shell: bash
+        run: |
+          echo "commit $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "size $(stat -c %s target/release/victory.exe) bytes" \
+            >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: victory-exe
+          path: target/release/victory.exe
+          if-no-files-found: error
+
+  deps:
+    name: dependencies
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    outputs:
+      # Everything the image carries is built from setup.sh, the Wine patch and
+      # build-deps.sh, so their contents name the bundle: the same files are
+      # the same bundle, and a tag cannot hold one it was not built for. The
+      # job leaves that tag published either way, so this is the only hand-off.
+      tag: deps-${{ steps.key.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - name: Key
+        id: key
+        run: |
+          key=$(cat setup.sh patches/wine.patch \
+                  packaging/appimage/build-deps.sh \
+                  .github/workflows/build.yml | sha256sum | cut -c1-12)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Published?
+        id: found
+        env:
+          TAG: deps-${{ steps.key.outputs.key }}
+          REBUILD: ${{ inputs.rebuild-deps }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          if [ "$REBUILD" = "true" ]; then
+            echo "the dispatch asked for a rebuild"; exit 0
+          fi
+          repo=$GITHUB_REPOSITORY
+          if ! gh release view "$TAG" --repo "$repo" >/dev/null; then
+            echo "$TAG is not published"; exit 0
+          fi
+          if ! gh release download "$TAG" --repo "$repo" --dir dist \
+               --pattern '*.tar.zst' --pattern '*.tar.zst.sha256'; then
+            echo "$TAG cannot be downloaded"; rm -rf dist; exit 0
+          fi
+          # A tag that was moved, or a download that was cut short, rebuilds
+          # rather than feeding the next job something else.
+          if ( cd dist && sha256sum -c -- *.sha256 ); then
+            echo "hit=1" >> "$GITHUB_OUTPUT"
+          else
+            rm -rf dist
+          fi
+
+      - name: Dependencies
+        if: steps.found.outputs.hit != '1'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config ninja-build python3-venv python3-pip \
+            cmake xz-utils unzip curl git patch flex bison gettext file zstd \
+            clang lld llvm \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
+            binutils-mingw-w64-x86-64 \
+            libvulkan-dev libelf-dev zlib1g-dev libzstd-dev \
+            libx11-dev libx11-xcb-dev libxext-dev libxshmfence-dev \
+            libxrandr-dev libxi-dev libxfixes-dev libxcb1-dev \
+            libxcb-dri2-0-dev libxcb-dri3-dev libxcb-present-dev \
+            libxcb-shm0-dev libxcb-randr0-dev libxcb-sync-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libudev-dev \
+            libwayland-dev wayland-protocols libwayland-bin \
+            libxcursor-dev libxinerama-dev libfreetype-dev \
+            libfontconfig1-dev libgnutls28-dev libpulse-dev \
+            libasound2-dev libdbus-1-dev mingw-w64-tools
+
+      # setup.sh asks for these by the names it uses and the packages keep
+      # them elsewhere: LLVM's tools under /usr/lib/llvm-<version>/bin, and
+      # mingw-w64-tools' widl only as x86_64-w64-mingw32-widl (Debian's plain
+      # widl belongs to wine64-tools, which is not installed here).
+      - name: Cross tools
+        if: steps.found.outputs.hit != '1'
+        run: |
+          llvm=$(ls -d /usr/lib/llvm-* | sort -V | tail -n 1)
+          for tool in clang-cl lld-link llvm-lib; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              sudo ln -sf "$llvm/bin/$tool" "/usr/local/bin/$tool"
+            fi
+          done
+          if ! command -v widl >/dev/null 2>&1; then
+            sudo ln -sf /usr/bin/x86_64-w64-mingw32-widl /usr/local/bin/widl
+          fi
+          for tool in clang-cl lld-link llvm-lib widl; do
+            command -v "$tool" >/dev/null 2>&1 || {
+              echo "missing $tool: setup.sh would refuse this host" >&2
+              exit 1
+            }
+          done
+
+      # The interesting step: ~35 minutes of Mesa, vkd3d-proton and Wine.
+      - name: Build
+        if: steps.found.outputs.hit != '1'
+        run: packaging/appimage/build-deps.sh
+
+      - name: Bundle
+        if: steps.found.outputs.hit != '1'
+        env:
+          TAG: deps-${{ steps.key.outputs.key }}
+        run: packaging/appimage/build-deps.sh bundle "dist/$TAG-x86_64.tar.zst"
+
+      - name: Publish
+        if: steps.found.outputs.hit != '1'
+        env:
+          TAG: deps-${{ steps.key.outputs.key }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo=$GITHUB_REPOSITORY
+          if gh release view "$TAG" --repo "$repo" >/dev/null; then
+            gh release upload "$TAG" --repo "$repo" --clobber \
+              dist/*.tar.zst dist/*.tar.zst.sha256
+          else
+            gh release create "$TAG" --repo "$repo" --prerelease \
+              --title "Dependency bundle ${TAG#deps-}" \
+              --notes "What the AppImage carries: Wine 11.20 with
+          patches/wine.patch in its server, Mesa 26.3.1's RADV, vkd3d-proton,
+          dxgi, d3dcompiler_47 and DXC, built on Ubuntu 22.04 (glibc 2.35). Not
+          a release: nothing here is for players." \
+              dist/*.tar.zst dist/*.tar.zst.sha256
+          fi
+
+  appimage:
+    name: AppImage
+    needs: [exe, deps]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Version
+        id: meta
+        run: |
+          # -dirty would mean the checkout is not what was pushed; the name of
+          # the image below would then say so.
+          describe=$(git describe --tags --always --dirty)
+          echo "version=$describe" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # The one package this job needs: mkappdir.sh compresses nothing, but the
+      # bundle arrives compressed.
+      - run: sudo apt-get update && sudo apt-get install -y zstd
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: victory-exe
+          path: build
+
+      # The bundle the dependencies job found, or built and published.
+      - name: Dependency bundle
+        env:
+          TAG: ${{ needs.deps.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern '*.tar.zst' --pattern '*.tar.zst.sha256'
+
+      - name: Unpack dependencies
+        run: |
+          bundle=$(ls dist/deps-*.tar.zst)
+          packaging/appimage/build-deps.sh unbundle "$bundle"
+
+      - name: Assemble and package
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          REF: ${{ inputs.ref || github.ref }}
+        run: |
+          image="VIctory-$VERSION-x86_64.AppImage"
+          packaging/appimage/mkappdir.sh \
+            --exe build/victory.exe \
+            --version "$VERSION" \
+            --output "dist/$image"
+          ( cd dist && sha256sum "$image" > "$image.sha256" )
+          wine=$(deps/wine-inst/usr/bin/wine --version 2>/dev/null || true)
+          {
+            echo "version $VERSION"
+            echo "commit $COMMIT"
+            echo "ref $REF"
+            echo "deps $(ls dist/deps-*.tar.zst | xargs -n1 basename)"
+            echo "appimage $(du -h "dist/$image" | cut -f1)"
+            echo "wine $wine"
+            echo "built $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > build.txt
+
+      - name: Summary
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          {
+            echo "### VIctory AppImage"
+            echo "| | |"
+            echo "|--|--|"
+            echo "| version | \`$VERSION\` |"
+            echo "| commit | \`$COMMIT\` |"
+            echo "| deps | \`$(ls dist/deps-*.tar.zst | xargs -n1 basename)\` |"
+            echo "| appimage | \`$(du -h dist/*.AppImage | cut -f1)\` |"
+            echo "| sha256 | \`$(cut -d' ' -f1 dist/*.AppImage.sha256)\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: victory-appimage
+          path: |
+            dist/*.AppImage
+            dist/*.AppImage.sha256
+            build.txt
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: [exe, appimage]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: victory-exe
+          path: assets
+      - uses: actions/download-artifact@v8
+        with:
+          name: victory-appimage
+          path: assets
+      - name: Checksums
+        run: |
+          cd assets
+          sha256sum victory.exe > victory.exe.sha256
+          cat victory.exe.sha256 ./*.AppImage.sha256 > SHA256SUMS
+      # gh rather than a third-party action: it is on the runner already.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          commit=$(grep '^commit ' assets/build.txt | cut -d' ' -f2)
+          notes=$(printf '%s\n\n%s\n' \
+            'victory.exe, and the AppImage that carries everything it loads.' \
+            "Built from commit $commit.")
+          # A tag can be moved and pushed again; upload over the old assets
+          # rather than failing on a release that already exists.
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$REPO" --clobber \
+              assets/VIctory-*-x86_64.AppImage \
+              assets/victory.exe \
+              assets/SHA256SUMS
+          else
+            gh release create "$TAG" --repo "$REPO" --title "VIctory $TAG" \
+              --notes "$notes" \
+              assets/VIctory-*-x86_64.AppImage \
+              assets/victory.exe \
+              assets/SHA256SUMS
+          fi
