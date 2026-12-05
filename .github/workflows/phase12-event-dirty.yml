@@ -1,0 +1,37 @@
+name: Phase 12 event-driven dirty shadows
+on:
+  push:
+    branches: [perf/phase12-event-dirty-shadows-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Concurrent generation oracle and paired dirty-range costs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib event_dirty_tests -- --nocapture --test-threads=1 2>&1 | tee event.txt
+          grep -Eq 'test result: ok\. 2 passed' event.txt
+          test "$(grep -c 'EVENT_DIRTY n=' event.txt)" = 288
+          cargo test --locked --release -p victory-gpu --lib adaptive_dense_transition_preserves_pending_generations -- --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib adaptive_production_upload_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee upload.txt
+          grep -Eq 'test result: ok\. 1 passed' upload.txt
+          test "$(grep -c 'ADAPTIVE_UPLOAD_EXACT n=' upload.txt)" = 288
+          cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: event-dirty-paired
+          path: |
+            event.txt
+            upload.txt
