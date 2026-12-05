@@ -342,6 +342,70 @@ fn native_packed_fp16_chain_matches_exact_cases() {
     }
 }
 
+#[test]
+fn native_packed_fp16_multiply_exceptional_and_join() {
+    // v_pk_mul_f16 and v_pk_add_f16 with independent high/low operands.
+    let mul = [0xcc104000, 0x1a020501];
+    let add = [0xcc0f4000, 0x1a020501];
+    let mixed = [mul[0], mul[1], add[0], 0x1a020500];
+    let join = [
+        add[0], add[1],
+        0xbf06_0302, // s_cmp_eq_u32 s2, s3
+        0xbf85_0002, // skip the multiply on the equal path
+        mul[0], 0x1a020500,
+        add[0], 0x1a020300,
+    ];
+    let build = |body: &[u32], on, capable| {
+        let old = super::TEST_NATIVE_FP16.replace(Some(on));
+        let cap = super::TEST_NATIVE_FP16_CAPABLE.replace(Some(capable));
+        let rdna = lower::TEST_RDNA.replace(Some(1));
+        let shader = build_valu_cs(body);
+        lower::TEST_RDNA.set(rdna);
+        super::TEST_NATIVE_FP16_CAPABLE.set(cap);
+        super::TEST_NATIVE_FP16.set(old);
+        shader
+    };
+    let cases = [
+        [0x3c00_4000, 0x4000_4200, 0, 0], // 1*2 and 2*3
+        [0x8000_0000, 0x4000_bc00, 0, 0], // signed zeros
+        [0x0001_03ff, 0x4000_3c00, 0, 0], // subnormal input/result
+        [0x0400_7bff, 0x3800_4000, 0, 0], // underflow/overflow
+        [0x7c00_fc00, 0x0000_c000, 0, 0], // infinity * zero / negative
+        [0x7e01_7c01, 0x3c00_3c00, 0, 0], // qNaN/sNaN
+        [0x3c01_3c03, 0x3800_3800, 0, 0], // near-rounding boundaries
+        [0x3c00_3c00, 0x4000_4000, 1, 0],
+        [0x3c00_3c00, 0x4000_4000, 1, 1],
+    ];
+    for (name, body) in [("mul", mul.as_slice()), ("add", add.as_slice()),
+        ("mixed", mixed.as_slice()), ("join", join.as_slice())] {
+        let base = build(body, false, true);
+        let native = build(body, true, true);
+        let refused = build(body, true, false);
+        assert_eq!(base.dxil, refused.dxil, "{name}: unsupported device must fall back");
+        assert_ne!(base.dxil, native.dxil, "{name}: native path must activate");
+        let mut expected = vec![None; cases.len()];
+        run_cases_on(&base, &cases, &[("warp", true)], |_, i, _, got| {
+            assert!(expected[i].replace(got).is_none());
+        });
+        assert!(expected.iter().all(Option::is_some), "{name}: baseline execution missing");
+        let mut executed = 0;
+        run_cases_on(&native, &cases, &[("warp", true)], |backend, i, _, got| {
+            let want = expected[i].unwrap();
+            for shift in [0, 16] {
+                let (a, b) = ((got >> shift) as u16, (want >> shift) as u16);
+                if is_f16_nan(b) {
+                    assert!(is_f16_nan(a), "{backend} {name} case={i} NaN class");
+                } else {
+                    assert_eq!(a, b, "{backend} {name} case={i} half={shift}");
+                }
+            }
+            executed += 1;
+        });
+        assert_eq!(executed, cases.len(), "{name}: native execution missing");
+        println!("PACKED_FP16_EXACT op={name} cases={executed}");
+    }
+}
+
 fn is_f16_nan(bits: u16) -> bool {
     (bits & 0x7FFF) > 0x7C00
 }
