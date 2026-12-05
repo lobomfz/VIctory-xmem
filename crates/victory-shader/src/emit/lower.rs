@@ -19684,6 +19684,17 @@ mod tests {
         wave64: bool,
         threads: [u32; 3],
     ) -> Result<Lowered, crate::ShaderError> {
+        lower_group_with_lds(words, layout, used, wave64, threads, true)
+    }
+
+    fn lower_group_with_lds(
+        words: &[u32],
+        layout: Vec<RootParam>,
+        used: Vec<UsedResource>,
+        wave64: bool,
+        threads: [u32; 3],
+        lds: bool,
+    ) -> Result<Lowered, crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
         let native = NativeProgram {
@@ -19694,7 +19705,7 @@ mod tests {
             used,
             io: StageIo::Cs(ComputeIo {
                 // The layout's user SGPRs (at least two), 512 bytes of LDS.
-                rsrc2: 1 << 15 | sgprs.max(2) << 1,
+                rsrc2: (u32::from(lds) << 15) | sgprs.max(2) << 1,
                 threads,
             }),
             code,
@@ -20970,12 +20981,14 @@ mod tests {
             CARRY_RANGES_HERE.set(Some(false));
             RESOLVED_RECORDS_HERE.set(Some(resolved));
             let (layout, used) = texture_and_uav_tables();
-            let lowered = lower_wave(WORDS, layout, used, false);
+            // This fixture has no LDS or cross-lane instructions: do not require a fixed wave size.
+            let lowered = lower_group_with_lds(WORDS, layout, used, false, [1, 1, 1], false);
             RECORDS_HERE.set(None);
             CARRY_PLACES_HERE.set(None);
             CARRY_RANGES_HERE.set(None);
             RESOLVED_RECORDS_HERE.set(None);
             let l = lowered.expect("lower");
+            assert_eq!(l.wave_size, None, "wave-independent fixture");
             assert_eq!(l.record_places, (0, 1));
             assert_eq!(l.user_data.iter().any(|u| u.root == RootType::Other(USER_RESOLVED_RECORD)), resolved);
             HostShader {
