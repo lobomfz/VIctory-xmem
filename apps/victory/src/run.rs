@@ -171,13 +171,7 @@ pub fn run(
         } else {
             &display_mode
         };
-        // 4: the driver's ML generator, on the direct path only (3.x direct if it is unavailable).
-        if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1" || v == "4") {
-            match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
-                Ok(dll) => println!("frame gen      {dll}"),
-                Err(why) => eprintln!("VIctory: no frame generation: {why}"),
-            }
-        }
+        maybe_use_frame_generation(dir);
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
         unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", &display_mode) };
@@ -201,6 +195,7 @@ pub fn run(
             victory_hle::modules::fidelityfx::use_host_dir(dir)
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
+            maybe_use_frame_generation(dir);
         }
         victory_loader::load(&prepared, &images)?
     };
@@ -253,9 +248,11 @@ pub fn run(
     // output) unless run.conf or the command line chose another.
     // `VICTORY_FSR_HOST=1` serves FidelityFX on the host instead;
     // `VICTORY_UPSCALER` always wins over this default.
-    if matches!(console, Console::SeriesS)
-        && std::env::var("VICTORY_UPSCALER").map_or(true, |v| v.trim().is_empty())
-    {
+    if should_force_series_s_upscaler(
+        console,
+        victory_hle::modules::fidelityfx::serving(),
+        std::env::var("VICTORY_UPSCALER").ok().as_deref(),
+    ) {
         // SAFETY: no title code has run yet.
         unsafe { std::env::set_var("VICTORY_UPSCALER", "6") };
         println!("series s       upscaler: the title's own (6); the console's FidelityFX is refused on the host");
@@ -890,6 +887,34 @@ mod cpu_check_tests {
     }
 }
 
+/// `1`: AMD FSR 3.1 frame generation; `4`: the driver's ML generator on the
+/// direct path (3.x direct if unavailable).
+#[cfg(any(windows, test))]
+fn framegen_requested(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim(), "1" | "4"))
+}
+
+#[cfg(windows)]
+fn maybe_use_frame_generation(dir: &Path) {
+    if framegen_requested(std::env::var("VICTORY_FIDELITYFX_FRAMEGEN").ok().as_deref()) {
+        match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
+            Ok(dll) => println!("frame gen      {dll}"),
+            Err(why) => eprintln!("VIctory: no frame generation: {why}"),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn should_force_series_s_upscaler(
+    console: Console,
+    host_fsr_serving: bool,
+    explicit_upscaler: Option<&str>,
+) -> bool {
+    matches!(console, Console::SeriesS)
+        && !host_fsr_serving
+        && explicit_upscaler.is_none_or(|v| v.trim().is_empty())
+}
+
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
@@ -897,7 +922,7 @@ pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<(
 
 #[cfg(test)]
 mod series_s_output_tests {
-    use super::series_s_output;
+    use super::{Console, framegen_requested, series_s_output, should_force_series_s_upscaler};
 
     #[test]
     fn unset_gets_1080p() {
@@ -917,6 +942,43 @@ mod series_s_output_tests {
         for asked in ["2560x1440", "3840x2160"] {
             assert!(series_s_output(Some(asked)).is_err(), "{asked}");
         }
+    }
+
+    #[test]
+    fn series_s_forces_upscaler_only_without_host_fsr_or_override() {
+        assert!(should_force_series_s_upscaler(Console::SeriesS, false, None));
+        assert!(should_force_series_s_upscaler(
+            Console::SeriesS,
+            false,
+            Some("  ")
+        ));
+        assert!(!should_force_series_s_upscaler(
+            Console::SeriesS,
+            true,
+            None
+        ));
+        assert!(!should_force_series_s_upscaler(
+            Console::SeriesS,
+            false,
+            Some("7")
+        ));
+        assert!(!should_force_series_s_upscaler(
+            Console::SeriesX,
+            false,
+            None
+        ));
+    }
+
+    #[test]
+    fn framegen_env_accepts_one_and_four_with_whitespace() {
+        assert!(framegen_requested(Some("1")));
+        assert!(framegen_requested(Some(" 1 ")));
+        assert!(framegen_requested(Some("4")));
+        assert!(framegen_requested(Some(" 4 ")));
+        assert!(!framegen_requested(None));
+        assert!(!framegen_requested(Some("")));
+        assert!(!framegen_requested(Some("0")));
+        assert!(!framegen_requested(Some("2")));
     }
 
     /// The refusal says what to do about it: the size to use on this profile,
