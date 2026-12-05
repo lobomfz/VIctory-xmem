@@ -1337,6 +1337,15 @@ impl State {
         };
     }
 
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(crate) fn test_resolved_words(&self, p: &HostPipeline) -> Vec<u32> {
+        p.stages.iter().flat_map(|stage| {
+            stage.translated().host.user_data.iter()
+                .filter(|u| u.root == RootType::Other(victory_shader::emit::USER_RESOLVED_RECORD))
+                .map(|u| self.user[u.index as usize])
+        }).collect()
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
     }

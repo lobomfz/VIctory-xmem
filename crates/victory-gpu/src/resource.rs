@@ -4094,6 +4094,12 @@ mod tests {
         assert_eq!(family(66), 66);
     }
 
+    #[cfg(all(windows, feature = "diagnostics"))]
+    mod resolved_records {
+        use super::*;
+        include!("resource/resolved_records_test.rs");
+    }
+
     type Release = extern "system" fn(This) -> u32;
     type Map = extern "system" fn(This, u32, *const c_void, *mut *mut u8) -> HRESULT;
     type Address = extern "system" fn(This) -> u64;
