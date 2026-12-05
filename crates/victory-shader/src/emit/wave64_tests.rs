@@ -2226,15 +2226,24 @@ fn phase12_lane_batch_hardware_exact() {
     let host = Host::new(false).expect("physical D3D12 device required");
     assert!(host.runs_wave32(), "Wave32 required");
     let native = phase12_lane_batch_large([40; 27], 64);
-    let shaders = [phase12_lane_batch_lower(&native, false, 0), phase12_lane_batch_lower(&native, true, 27)];
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+    lower::TEST_BATCH_LANE_READS.set(Some(false));
+    let (wave, mut native64) = lowered_sized(&native, &p, &HashSet::new(), 64, false).expect("native Wave64");
+    lower::TEST_BATCH_LANE_READS.set(None);
+    assert_eq!(wave, Some(64));
+    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("DXIL validator required");
+    validator.validate(&mut native64.dxil).expect("native Wave64 validation");
+    let shaders = [phase12_lane_batch_lower(&native, false, 0), phase12_lane_batch_lower(&native, true, 27), native64];
     let pipelines = shaders.each_ref().map(|shader| host.compute_pipeline(shader).expect("pipeline"));
     let expected: Vec<u32> = (0..64).flat_map(|t| (0..32).map(move |n| match n {
         0..=26 => 41 + n,
         27 => t,
         _ => 0,
     })).collect();
-    for block in 0..8 {
-        for arm in if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] } {
+    let blocks = std::env::var("VICTORY_LANE_BLOCKS").unwrap_or("8".into()).parse::<usize>().unwrap();
+    assert!(blocks == 4 || blocks == 8);
+    let run = |arm: usize| {
             let (root, pso) = &pipelines[arm];
             let ud = vec![0u32; shaders[arm].user_data_dwords().max(1) as usize];
             let start = std::time::Instant::now();
@@ -2244,7 +2253,14 @@ fn phase12_lane_batch_hardware_exact() {
             }).expect("dispatch");
             let elapsed = start.elapsed().as_nanos();
             assert_eq!(out[0], expected);
-            eprintln!("PHASE12_LANE_BATCH_HARDWARE block={block} arm={arm} host_dispatch_ns={elapsed} oracle=exact");
+            elapsed
+    };
+    for arm in [0,1,2] { run(arm); }
+    for reference in [0,2] {
+        for block in 0..blocks {
+            let order = if block % 2 == 0 { [reference,1,1,reference] } else { [1,reference,reference,1] };
+            let times = order.map(run);
+            eprintln!("PHASE12_LANE_BATCH_HARDWARE reference={reference} block={block} order={order:?} host_dispatch_ns={times:?} oracle=exact");
         }
     }
 }
@@ -2260,6 +2276,7 @@ fn phase12_lane_batch_admission() {
 }
 
 #[test]
+#[ignore = "known unsupported WARP Wave32; use physical hardware test instead"]
 fn phase12_lane_batch_exact() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let native = phase12_lane_batch_fixture([40; 3]);

@@ -11,14 +11,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p victory-shader --lib phase12_lane_batch_admission -- --nocapture
       - run: cargo test --locked -p victory-shader --lib phase12_lane_batch_large_admission -- --nocapture
-  exact:
-    runs-on: windows-latest
-    env:
-      VICTORY_D3D12_DEBUG: '1'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - shell: pwsh
-        run: |
-          cargo test --locked -p victory-shader --lib phase12_lane_batch_exact -- --nocapture
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile physical Wave32/Wave64 exact benchmark (execution not available on hosted WARP)
+        run: cargo test --locked -p victory-shader --lib phase12_lane_batch_hardware_exact --no-run
