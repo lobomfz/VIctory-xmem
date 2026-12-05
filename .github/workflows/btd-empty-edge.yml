@@ -1,0 +1,23 @@
+name: BTD empty edge compiler gate
+on:
+  push:
+    branches: ['btd/empty-edge-20261206']
+permissions:
+  contents: read
+jobs:
+  shader:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        enabled: ['0', '1']
+    runs-on: ${{ matrix.os }}
+    env:
+      VICTORY_JOIN_EDGES: ${{ matrix.enabled }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib empty_edge_blocks_are_left_out
+      - run: cargo test --locked -p victory-shader --lib
+      - if: runner.os == 'Windows'
+        run: cargo check --locked -p victory-gpu
