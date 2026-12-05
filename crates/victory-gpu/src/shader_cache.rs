@@ -134,10 +134,13 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"uniform guest scalar load handles");
         }
         if victory_shader::emit::cluster_guest_loads() {
-            bytes.extend_from_slice(b"bounded guest global load clusters v2");
+            bytes.extend_from_slice(b"bounded guest global load clusters v3");
+        }
+        if victory_shader::emit::reuse_guest_pages() {
+            bytes.extend_from_slice(b"reuse guest page lookup within aligned bands");
         }
         if victory_shader::emit::wave32_relax() {
-            bytes.extend_from_slice(b"exact half-local wave32 experiment v1");
+            bytes.extend_from_slice(b"wave32_relax");
         }
         bytes
     });
