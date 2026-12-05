@@ -244,8 +244,10 @@ pub(crate) fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, Sh
     }
     let order = split_irreducible(&mut blocks)?;
 
+    let unresolved = crate::emit::bounded_relative_vgprs()
+        && relative::narrow_local(&mut blocks, wave64, vgprs);
     let p = rename_with_order(blocks, wave64, vgprs, order);
-    Ok(if crate::emit::bounded_relative_vgprs() { relative::narrow(p) } else { p })
+    Ok(if unresolved { relative::narrow(p) } else { p })
 }
 
 /// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.

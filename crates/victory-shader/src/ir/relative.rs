@@ -128,6 +128,48 @@ fn bound(
     }
 }
 
+/// Resolve block-local literal M0 before liveness and SSA construction.
+/// Only unresolved sites need the full SSA proof/rebuild.
+pub(super) fn narrow_local(blocks: &mut [Block], wave64: bool, vgprs: u16) -> bool {
+    let mut unresolved = false;
+    for block in blocks {
+        let mut m0 = None;
+        for inst in &mut block.insts {
+            if supported(inst.name()) {
+                if let Some(max) = m0.filter(|&max| max < u32::from(vgprs)) {
+                    let (mut r, mut w) = (Vec::new(), Vec::new());
+                    if matches!(effects_into_bounded(
+                        &inst.machine, &inst.fields, inst.name(), 1 + u8::from(wave64),
+                        vgprs, Some(max), &mut r, &mut w,
+                    ), Ok(true)) {
+                        for &reg in &w {
+                            if matches!(reg, Reg::V(_)) && !r.contains(&reg) { r.push(reg); }
+                        }
+                        inst.reads = r.into_iter().map(|reg| (reg, NONE)).collect();
+                        inst.writes = w.into_iter().map(|reg| (reg, NONE)).collect();
+                    } else {
+                        unresolved = true;
+                    }
+                } else {
+                    unresolved = true;
+                }
+            }
+            if inst.writes.iter().any(|&(reg, _)| reg == Reg::S(M0)) {
+                m0 = match &inst.fields {
+                    Fields::Sop { dst: Some(Operand::Scalar { code: M0, dwords: 1 }), src, .. }
+                        if inst.name() == "s_mov_b32" => match src.first() {
+                            Some(Operand::Literal(n)) => Some(*n),
+                            Some(Operand::Const(n)) => crate::resource::inline(*n),
+                            _ => None,
+                        },
+                    _ => None,
+                };
+            }
+        }
+    }
+    unresolved
+}
+
 pub(super) fn narrow(mut p: Program) -> Program {
     if !p.blocks.iter().any(|b| b.insts.iter().any(|i| supported(i.name()))) {
         return p;
@@ -265,6 +307,24 @@ mod tests {
             let mut unknown = words; unknown[4] = 0xBEFC_0300; // unbounded s0
             let p = program(&unknown,wave64);
             assert_eq!(narrow(p.clone()),p);
+        }
+    }
+
+    #[test]
+    fn bounded_relative_pre_ssa_matches_full_proof() {
+        for wave64 in [false, true] {
+            for words in [
+                vec![0xBEFC_0382, 0x7E04_8501, 0x7E08_8501, 0xBF81_0000],
+                vec![0xBEFC_0382, 0x7E04_8501, 0xBEFC_0300, 0x7E08_8501, 0xBF81_0000],
+                vec![0xBEFC_0300, 0x7E04_8501, 0xBEFC_0382, 0x7E08_8501, 0xBF81_0000],
+            ] {
+                let old = crate::emit::TEST_BOUNDED_RELATIVE.replace(Some(false));
+                let reference = narrow(program(&words, wave64));
+                crate::emit::TEST_BOUNDED_RELATIVE.set(Some(true));
+                let candidate = program(&words, wave64);
+                crate::emit::TEST_BOUNDED_RELATIVE.set(old);
+                assert_eq!(candidate, reference, "wave64={wave64} words={words:?}");
+            }
         }
     }
 
