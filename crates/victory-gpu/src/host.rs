@@ -937,6 +937,11 @@ fn create() -> windows::core::Result<Host> {
 
 impl Host {
     /// The driver's version, as the system counts it (0: not known).
+    pub(crate) fn physical_amd_adapter(&self) -> bool {
+        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1().ok() })
+            .is_some_and(|d| d.VendorId == 0x1002 && d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+    }
+
     pub(crate) fn adapter_id(&self) -> [u8; 16] {
         let desc = self
             .adapter
