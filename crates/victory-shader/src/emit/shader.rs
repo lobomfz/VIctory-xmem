@@ -170,8 +170,8 @@ pub fn record_place_offsets(first: u32, second: u32) -> [u32; 2] {
 /// their slots at the places the record carries ([`RECORD_PLACES_AT`]), not
 /// at places hashed from the key again (some 16 scalar instructions less for
 /// each one a program resolves, every wave).
-/// - unset or `0`: none.
-/// - `1`: textures. The same slot either way where the record was written
+/// - `0`: none.
+/// - `1` (also when unset): textures. The same slot either way where the record was written
 ///   by the host or copied whole, as a console texture descriptor (eight
 ///   dwords) always is.
 /// - `2`: every view found by its slot, typed buffers too (whose console
@@ -187,9 +187,9 @@ pub fn records_carry_places() -> u32 {
     static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| {
         match crate::envs::var("VICTORY_RECORD_PLACES").ok().as_deref().map(str::trim) {
-            Some("1") => 1,
+            Some("0") => 0,
             Some("2") => 2,
-            _ => 0,
+            _ => 1,
         }
     })
 }
@@ -235,7 +235,7 @@ pub fn record_range_words(first: u32, second: u32, start: u64, len: u32) -> ([u3
 /// (copied by halves, which a title never did that we know of) reads as an
 /// empty view. Typed buffers then hash their key's places at any
 /// [`records_carry_places`] level: a buffer's record carries its range
-/// where the places would be.
+/// where the places would be. On unless set to `0`.
 ///
 /// Part of the translation: the shader cache keys on it.
 pub fn records_carry_ranges() -> bool {
@@ -247,7 +247,7 @@ pub fn records_carry_ranges() -> bool {
     *ON.get_or_init(|| {
         crate::envs::var("VICTORY_RECORD_RANGES")
             .ok()
-            .is_some_and(|v| v.trim() == "1")
+            .is_none_or(|v| v.trim() != "0")
     })
 }
 
