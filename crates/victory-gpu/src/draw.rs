@@ -3312,7 +3312,8 @@ impl State {
             let Some(view) = crate::descriptor::view(handle) else {
                 continue;
             };
-            let placed = crate::descriptor::host::placed_texture(&view);
+            // Whole: what a bake reads is baked for good.
+            let placed = crate::descriptor::host::placed_texture_whole(&view);
             let resource = match placed.as_deref().or(Some(&view)) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => continue,
@@ -3638,6 +3639,11 @@ impl State {
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
         let baking = crate::texture::BAKING.get();
+        // Copies that came back small first and waited for room grow now
+        // (while the pass is behind, those that waited long enough).
+        if room {
+            crate::resource::grow_parked();
+        }
         if room && (baking) {
             host.texture_slots_room(frame);
         }
@@ -3664,6 +3670,11 @@ impl State {
         let on_time = due.len();
         if let Some(m) = &mut measure {
             m.due = on_time;
+        }
+        // Behind: new copies are made small first; caught up again: those
+        // grow (`crate::vram::small_backlog`).
+        if !baking && crate::vram::backlog_due(on_time) {
+            crate::resource::grow_parked();
         }
         if baking {
             let known: std::collections::HashSet<u32> =
@@ -4046,7 +4057,7 @@ impl State {
             };
             let placed = phase(&mut measure, 3, || {
                 view.as_ref()
-                    .and_then(crate::descriptor::host::placed_texture)
+                    .and_then(crate::descriptor::host::placed_texture_growing)
             });
             let resource = match placed.as_deref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
@@ -4056,6 +4067,14 @@ impl State {
                     continue;
                 }
             };
+            // A slot this frame reads whose texture's copy was let go: it
+            // shows nothing until the copy is made again (`crate::vram`).
+            if late
+                && crate::resource::was_let_go(resource)
+                && crate::resource::host_waits(resource)
+            {
+                crate::vram::SLOTS_AFTER_LET_GO.fetch_add(1, Ordering::Relaxed);
+            }
             let texture = phase(&mut measure, 3, || crate::resource::host_resource(resource));
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {
@@ -6131,7 +6150,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
 
 fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: bool) {
     const UNORDERED_ACCESS: u32 = 0x8;
-    let placed = crate::descriptor::host::placed_texture(view);
+    let placed = crate::descriptor::host::placed_texture_growing(view);
     let view = placed.as_deref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
