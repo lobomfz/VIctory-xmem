@@ -32,7 +32,7 @@ const MOST: u64 = 64 << 10;
 // zero before a failed fetch_add's compensating decrement.
 fn acquire_record_ref(refs: &AtomicU32) -> bool {
     refs.fetch_update(AcqRel, Acquire, |n| {
-        (n < BUSY - 1).then_some(n + 1)
+        (n < BUSY - 1).then(|| n + 1)
     }).is_ok()
 }
 
@@ -719,6 +719,10 @@ impl Canon {
                     if refs.compare_exchange(0, BUSY, AcqRel, Acquire).is_err() {
                         continue;
                     }
+                    if self.keys[slot as usize].load(Acquire) != key {
+                        refs.store(0, Release);
+                        continue;
+                    }
                     if aged(slot) >= rest {
                         self.host.rest(slot);
                         STATS[RESTED].fetch_add(1, Relaxed);
@@ -726,12 +730,13 @@ impl Canon {
                     // Release the exclusive state before the normal remirror:
                     // a new lease will see quick_key=0 and fail until ready.
                     refs.store(0, Release);
-                    if refs.load(Acquire) != 0 || aged(slot) < rest {
+                    if (refs.load(Acquire) != 0 || aged(slot) < rest) && self.hold(slot, key) {
                         self.host.mirror(
                             slot,
                             self.handle(slot),
                             matches!(kind(&view), Kind::Buffer),
                         );
+                        self.release(slot);
                     }
                     continue;
                 }
@@ -745,6 +750,10 @@ impl Canon {
                         .compare_exchange(0, BUSY, AcqRel, Acquire)
                         .is_err()
                 {
+                    continue;
+                }
+                if self.keys[slot as usize].load(Acquire) != key {
+                    self.refs[slot as usize].store(0, Release);
                     continue;
                 }
                 map.remove(&key);
