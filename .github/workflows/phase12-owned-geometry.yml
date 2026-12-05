@@ -34,7 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --features diagnostics --lib owned_geometry_against_shadow_cache -- --ignored --nocapture --test-threads=1 2>&1 | tee geometry-shadow.txt
-          test "$(grep -c '^GEOMETRY_SHADOW_EXACT' geometry-shadow.txt)" = "$((GEOMETRY_BLOCKS*24))"
+          test "$(grep -Ec '(^| \.\.\. )GEOMETRY_SHADOW_EXACT size=[0-9]+ period=' geometry-shadow.txt)" = "$((GEOMETRY_BLOCKS*24))"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
