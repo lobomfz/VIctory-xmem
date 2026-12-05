@@ -546,7 +546,7 @@ pub(crate) struct State {
     tables_gone: bool,
     scanned: std::collections::HashMap<
         (u64, usize, bool, usize),
-        (u64, u32, bool),
+        (u64, u32, bool, Option<(u32, u32)>),
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
     ready: std::collections::HashMap<
@@ -2093,7 +2093,11 @@ impl State {
             } else {
                 None
             };
+            #[cfg(feature = "diagnostics")]
+            let resolved_started = request.is_some().then(crate::clock::Instant::now);
             let (made, resolved) = self.record_tables(list, canon, &t.tables, compute, request);
+            #[cfg(feature = "diagnostics")]
+            let resolved_cpu_ns = resolved_started.map(|t| t.elapsed().as_nanos() as u64);
             WRITE_PAGES.set(false);
             #[cfg(feature = "diagnostics")]
             {
@@ -2245,6 +2249,25 @@ impl State {
                         l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     } else {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                if let (Some((slot, dword)), Some(cpu_ns)) = (request, resolved_cpu_ns)
+                    && let Some(u) = t.host.user_data.iter().find(|u| {
+                        u.root == RootType::Other(victory_shader::emit::USER_RESOLVED_RECORD)
+                            && u.slot == slot && u.dword == dword
+                    })
+                {
+                    static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+                    static BOUND: AtomicU64 = AtomicU64::new(0);
+                    static COST: AtomicU64 = AtomicU64::new(0);
+                    let bound = values[u.index as usize] != 0;
+                    let hits = BOUND.fetch_add(u64::from(bound), Ordering::Relaxed) + u64::from(bound);
+                    let cost = COST.fetch_add(cpu_ns, Ordering::Relaxed) + cpu_ns;
+                    let attempts = ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if attempts.is_power_of_two() {
+                        tracing::info!(attempts, hits, total_record_table_cpu_ns = cost,
+                            "resolved texture root constants recorded (CPU census; not GPU execution)");
                     }
                 }
             }
@@ -2708,11 +2731,8 @@ impl State {
                 continue;
             }
             if crate::um::cpu_ask(table, u64::from(group.max_dword) * 4 + 32, "record table") {
-                if let Some((copy, snapshot)) = self.beside_snapshot(list, table, group.max_dword / 8 + 1, &[], capture) {
-                    let offset = self.scan(list, c, group, table, copy, compute);
-                    if offset == copy && capture.is_some() {
-                        resolved = self.resolve_snapshot(list, c, table, capture, snapshot);
-                    }
+                if let Some((offset, slot)) = self.copy_record_table(list, c, group, table, group.max_dword / 8 + 1, compute, capture) {
+                    if capture.is_some() { resolved = slot; }
                     made.push((group.slot, offset));
                     continue;
                 }
@@ -2732,12 +2752,9 @@ impl State {
                 if self.heap_of(table).is_some_and(|h| {
                     h.index(table)
                         .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
-                }) && let Some((copy, snapshot)) = self.beside_snapshot(list, table, n, &[], capture)
+                }) && let Some((offset, slot)) = self.copy_record_table(list, c, group, table, n, compute, capture)
                 {
-                    let offset = self.scan(list, c, group, table, copy, compute);
-                    if offset == copy && capture.is_some() {
-                        resolved = self.resolve_snapshot(list, c, table, capture, snapshot);
-                    }
+                    if capture.is_some() { resolved = slot; }
                     made.push((group.slot, offset));
                     continue;
                 }
@@ -2757,6 +2774,37 @@ impl State {
         (made, resolved)
     }
 
+    // Reuse only the exact pinned table and canonical lease already chosen by
+    // the ordinary scan cache. The existing list epoch invalidates both.
+    fn copy_record_table(
+        &mut self, list: &HostList, c: &'static crate::records::Canon,
+        group: &TableGroup, table: u64, n: u32, compute: bool, capture: Option<u32>,
+    ) -> Option<(u32, u32)> {
+        let tested = TESTED_DEPTH.get();
+        let key = (table, std::ptr::from_ref(group) as usize, STORES.get(), tested.0);
+        let reusable = capture.filter(|_| !group.has_uav && group.indexed.is_empty());
+        if let Some(k) = reusable
+            && let Some(&(epoch, offset, depth, Some((saved_k, slot)))) = self.scanned.get(&key)
+            && epoch == list.epoch() && saved_k == k && slot != 0
+        {
+            if depth { TESTED_DEPTH.set((tested.0, true)); }
+            return Some((offset, slot));
+        }
+        let (copy, snapshot) = self.beside_snapshot(list, table, n, &[], capture)?;
+        let offset = self.scan(list, c, group, table, copy, compute);
+        let slot = if offset == copy && capture.is_some() {
+            self.resolve_snapshot(list, c, table, capture, snapshot)
+        } else { 0 };
+        if let Some(k) = reusable
+            && slot != 0
+            && let Some((epoch, scanned_offset, _, saved)) = self.scanned.get_mut(&key)
+            && *epoch == list.epoch() && *scanned_offset == copy
+        {
+            *saved = Some((k, slot));
+        }
+        Some((offset, slot))
+    }
+
     fn resolve_snapshot(
         &self, list: &HostList, c: &'static crate::records::Canon, table: u64,
         capture: Option<u32>, snapshot: Option<[u32; 8]>,
@@ -2770,16 +2818,7 @@ impl State {
         if current != words || !self.ready.get(&key).is_some_and(|v| v.0 == list.epoch()) {
             return 0;
         }
-        let slot = list.resolved_record(c, key);
-        #[cfg(feature = "diagnostics")]
-        if slot != 0 {
-            static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let hits = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if hits.is_power_of_two() {
-                tracing::info!(hits, "resolved texture records activated");
-            }
-        }
-        slot
+        list.resolved_record(c, key)
     }
 
     fn scan(
@@ -2814,7 +2853,7 @@ impl State {
         }
         let once = !group.has_uav && picked.is_empty();
         if once
-            && let Some(&(epoch, offset, depth)) = self.scanned.get(&key)
+            && let Some(&(epoch, offset, depth, _)) = self.scanned.get(&key)
             && epoch == list.epoch()
         {
             if depth {
@@ -2938,7 +2977,7 @@ impl State {
                 .unwrap_or(direct)
         };
         if once {
-            self.scanned.insert(key, (list.epoch(), offset, read_depth));
+            self.scanned.insert(key, (list.epoch(), offset, read_depth, None));
         }
         offset
     }
