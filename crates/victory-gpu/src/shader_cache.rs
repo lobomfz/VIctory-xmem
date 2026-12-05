@@ -140,7 +140,7 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"reuse guest page lookup within aligned bands");
         }
         if victory_shader::emit::semantic_relocation_on() {
-            bytes.extend_from_slice(b"semantic relocation scan v1\0");
+            bytes.extend_from_slice(b"semantic relocation scan v2 binding ABI\0");
         }
         bytes
     });
