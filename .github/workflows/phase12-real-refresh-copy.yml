@@ -16,6 +16,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --release -p victory-gpu --lib refresh_priority_is_bounded_under_contention
       - name: Real production take_all copy path with byte oracle
         shell: bash
         run: |
