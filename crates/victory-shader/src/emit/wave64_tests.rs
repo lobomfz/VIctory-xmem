@@ -2163,3 +2163,138 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+fn phase12_lane_batch_fixture(lanes: [u32; 3]) -> NativeProgram {
+    let mut words = vec![vop2(0x25, 6, k(1), 0), vop2(0x25, 7, k(2), 0), vop2(0x25, 8, k(3), 0)];
+    for (n, lane) in lanes.into_iter().enumerate() {
+        words.extend(vop3(0x360, 14 + n as u32, v(6 + n as u32), k(lane)));
+    }
+    words.extend([vop1(0x01, 9, 14), vop1(0x01, 10, 15), vop1(0x01, 11, 16)]);
+    words.extend(stores([9, 10, 11, 0]));
+    native(&words)
+}
+
+fn phase12_lane_batch_lower(native: &NativeProgram, enabled: bool, expected: usize) -> HostShader {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+    lower::TEST_BATCH_LANE_READS.set(Some(enabled));
+    lower::TEST_BATCHED_READS.set(0);
+    let shader = lowered(native, &p, &HashSet::new()).expect("lower");
+    let batched = lower::TEST_BATCHED_READS.get();
+    lower::TEST_BATCH_LANE_READS.set(None);
+    assert_eq!(batched, expected);
+    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("DXIL validator required");
+    let mut shader = shader;
+    validator.validate(&mut shader.dxil).expect("validate");
+    eprintln!("PHASE12_LANE_BATCH_LOWER enabled={enabled} batched={batched}");
+    shader
+}
+
+fn phase12_lane_batch_large(lanes: [u32; 27], threads: u32) -> NativeProgram {
+    let mut words = Vec::new();
+    for n in 0..27u32 {
+        words.push(vop2(0x25, 6 + n, k(n + 1), 0));
+    }
+    for (n, lane) in lanes.into_iter().enumerate() {
+        words.extend(vop3(0x360, 20 + n as u32, v(6 + n as u32), k(lane)));
+    }
+    words.push(vop2(0x1A, 3, k(7), 0));
+    for n in 0..27u32 {
+        words.push(vop1(0x01, 4, 20 + n));
+        words.extend([0xE070_1000 | 4 * n, 0x8002_0403]);
+    }
+    words.extend([0xE070_1000 | 108, 0x8002_0003]);
+    let mut program = native_of(&words, true, threads);
+    program.vgprs = 64;
+    program
+}
+
+#[test]
+fn phase12_lane_batch_large_admission() {
+    let full = phase12_lane_batch_large([40; 27], 64);
+    let baseline = phase12_lane_batch_lower(&full, false, 0);
+    let candidate = phase12_lane_batch_lower(&full, true, 27);
+    assert_ne!(baseline.dxil, candidate.dxil);
+    let partial = phase12_lane_batch_large([16; 27], 48);
+    let _ = phase12_lane_batch_lower(&partial, true, 0);
+}
+
+#[test]
+#[ignore = "requires a real SM6.6 device supporting Wave32"]
+fn phase12_lane_batch_hardware_exact() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("physical D3D12 device required");
+    assert!(host.runs_wave32(), "Wave32 required");
+    let native = phase12_lane_batch_large([40; 27], 64);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+    lower::TEST_BATCH_LANE_READS.set(Some(false));
+    let (wave, mut native64) = lowered_sized(&native, &p, &HashSet::new(), 64, false).expect("native Wave64");
+    lower::TEST_BATCH_LANE_READS.set(None);
+    assert_eq!(wave, Some(64));
+    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("DXIL validator required");
+    validator.validate(&mut native64.dxil).expect("native Wave64 validation");
+    let shaders = [phase12_lane_batch_lower(&native, false, 0), phase12_lane_batch_lower(&native, true, 27), native64];
+    let pipelines = shaders.each_ref().map(|shader| host.compute_pipeline(shader).expect("pipeline"));
+    let expected: Vec<u32> = (0..64).flat_map(|t| (0..32).map(move |n| match n {
+        0..=26 => 41 + n,
+        27 => t,
+        _ => 0,
+    })).collect();
+    let blocks = std::env::var("VICTORY_LANE_BLOCKS").unwrap_or("8".into()).parse::<usize>().unwrap();
+    assert!(blocks == 4 || blocks == 8);
+    let run = |arm: usize| {
+            let (root, pso) = &pipelines[arm];
+            let ud = vec![0u32; shaders[arm].user_data_dwords().max(1) as usize];
+            let start = std::time::Instant::now();
+            let out = host.dispatch(root, pso, &Dispatch {
+                roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(2048)],
+                samplers: &[], groups: [1, 1, 1],
+            }).expect("dispatch");
+            let elapsed = start.elapsed().as_nanos();
+            assert_eq!(out[0], expected);
+            elapsed
+    };
+    for arm in [0,1,2] { run(arm); }
+    for reference in [0,2] {
+        for block in 0..blocks {
+            let order = if block % 2 == 0 { [reference,1,1,reference] } else { [1,reference,reference,1] };
+            let times = order.map(run);
+            eprintln!("PHASE12_LANE_BATCH_HARDWARE reference={reference} block={block} order={order:?} host_dispatch_ns={times:?} oracle=exact");
+        }
+    }
+}
+
+#[test]
+fn phase12_lane_batch_admission() {
+    let native = phase12_lane_batch_fixture([40; 3]);
+    let baseline = phase12_lane_batch_lower(&native, false, 0);
+    let candidate = phase12_lane_batch_lower(&native, true, 3);
+    assert_ne!(baseline.dxil, candidate.dxil);
+    let mixed = phase12_lane_batch_fixture([0, 40, 1]);
+    let _ = phase12_lane_batch_lower(&mixed, true, 0);
+}
+
+#[test]
+#[ignore = "known unsupported WARP Wave32; use physical hardware test instead"]
+fn phase12_lane_batch_exact() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let native = phase12_lane_batch_fixture([40; 3]);
+    let baseline = phase12_lane_batch_lower(&native, false, 0);
+    let candidate = phase12_lane_batch_lower(&native, true, 3);
+    let host = Host::new(true).expect("WARP required");
+    eprintln!("PHASE12_LANE_BATCH_WAVE32 supported={}", host.runs_wave32());
+    assert!(host.runs_wave32(), "WARP cannot execute the required wave32 pipeline");
+    let expected: Vec<u32> = (0..64).flat_map(|t| [41, 42, 43, t]).collect();
+    for enabled in [false, true, true, false] {
+        let shader = if enabled { &candidate } else { &baseline };
+        let (root, pso) = host.compute_pipeline(shader).expect("pipeline");
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let out = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(256)],
+            samplers: &[], groups: [1, 1, 1],
+        }).expect("dispatch");
+        same_as_console(&out[0], &expected);
+        eprintln!("PHASE12_LANE_BATCH_EXACT enabled={enabled}");
+    }
+}
