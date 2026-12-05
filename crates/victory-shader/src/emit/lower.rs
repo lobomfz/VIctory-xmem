@@ -36,6 +36,17 @@ fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     at.is_multiple_of(4) && words * 4 <= alignment - at
 }
 
+fn stays_on_guest_page(bits: u32, residue: u32, offset: i32) -> bool {
+    let span = 1u32 << bits.min(16);
+    let within = residue & (span - 1);
+    (0..i64::from(span)).contains(&(i64::from(within) + i64::from(offset)))
+}
+
+struct GuestAddress {
+    effective: (V, V),
+    directory: (V, V),
+}
+
 /// Enable guarded DPP pixel quad reads with `1`, or those reads plus pixel
 /// `ds_swizzle` quad reads with `2`. Off by default.
 pub fn quad_guard_on() -> bool {
@@ -765,8 +776,12 @@ enum MaskData {
     /// Pixel and vertex programs: ballots over the host's wave, whatever its
     /// size. Only uses that mean the same on any wave are allowed: counts,
     /// the first lane, the count below a lane, equality (the HLSL wave
-    /// operations the console compiler expands). Lane numbers stay host
-    /// lanes throughout (`v_mbcnt`, `v_readlane` at a computed lane).
+    /// operations the console compiler expands). A wave32 program's masks are
+    /// one dword, its ballots two all the same ([`Lower::wide_ballot`]): the
+    /// host may run it in waves of 64 (RADV does so with both stages, and
+    /// neither can declare its wave size). Lanes taken out of a mask are host
+    /// lanes (`s_ff1`, then `v_readlane`); the lane's own number (`v_mbcnt` of
+    /// all lanes) stays in the console's wave.
     Host,
     /// Mesh programs: their lanes and waves (LDS per console wave) are the
     /// console's but no host wave size can be declared.
@@ -4710,6 +4725,21 @@ impl<'a> Lower<'a> {
         (sum, hi)
     }
 
+    fn guest_address(&mut self, lo: V, hi: V, offset: i32) -> GuestAddress {
+        if offset != 0 && super::reuse_guest_pages() {
+            let (bits, residue) = self.s.m.low_bits_of(lo, 8);
+            if stays_on_guest_page(bits, residue, offset) {
+                // We stay in an aligned band of at most 64 KiB, so the
+                // offset cannot carry or borrow into the high word.
+                let offset = self.s.m.i32(offset as u32);
+                let sum = self.s.m.bin(self.cur, Bin::Add, lo, offset);
+                return GuestAddress { effective: (sum, hi), directory: (lo, hi) };
+            }
+        }
+        let effective = self.address_plus(lo, hi, offset);
+        GuestAddress { effective, directory: effective }
+    }
+
     /// Title memory at the 40-bit address `lo`, `hi` (`shader.rs`
     /// `SLOT_MEMORY`): the handle of the raw view of the host copy holding
     /// it and the byte in that view. A page without a copy reads zeros
@@ -4719,13 +4749,13 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        self.memory_view(lo, hi, guard, store, true, 1)
+        let address = self.guest_address(lo, hi, 0);
+        self.memory_view(address, guard, store, true, 1)
     }
 
     fn memory_view(
         &mut self,
-        lo: V,
-        hi: V,
+        address: GuestAddress,
         guard: Option<V>,
         store: bool,
         nonuniform: bool,
@@ -4738,9 +4768,13 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (lo, hi) = address.effective;
+        // Use the same immutable directory entry even when two accesses
+        // have different in-page offsets or different guards.
+        let (page_lo, page_hi) = address.directory;
         let (k16, k8) = (k(self, 16), k(self, 0xFF));
-        let low = self.s.m.bin(c, Bin::LShr, lo, k16);
-        let high = self.s.m.bin(c, Bin::And, hi, k8);
+        let low = self.s.m.bin(c, Bin::LShr, page_lo, k16);
+        let high = self.s.m.bin(c, Bin::And, page_hi, k8);
         let high = self.s.m.bin(c, Bin::Shl, high, k16);
         let page = self.s.m.bin(c, Bin::Or, low, high);
         // Inside the directory whatever the address (lanes that do not run
@@ -5004,8 +5038,8 @@ impl<'a> Lower<'a> {
         }
         let guard = self.memory_guard(b, i).expect("a proven cluster guard");
         self.root_copy = None;
-        let (lo, hi) = self.address_plus(lo, hi, offset);
-        let (handle, start) = self.memory_view(lo, hi, guard, false, true, count);
+        let address = self.guest_address(lo, hi, offset);
+        let (handle, start) = self.memory_view(address, guard, false, true, count);
         let c = self.cur;
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let loads = &loads[..count];
@@ -5091,7 +5125,7 @@ impl<'a> Lower<'a> {
             None | Some(Operand::Scalar { .. }) => (word(self, 0)?, word(self, 1)?),
             Some(_) => return Err("a global address with a scalar base"),
         };
-        let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
+        let address = self.guest_address(lo, hi, i32::from(*offset));
         let guard = self.memory_guard(b, i)?;
         let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
         let iu = self.s.m.undef(i32t);
@@ -5109,7 +5143,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
+            let (h, byte) = self.memory_view(address, guard, false, true, 1);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -5131,7 +5165,7 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true);
+            let (h, byte) = self.memory_view(address, guard, true, true, 1);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
             args.resize(3 + 4, iu);
@@ -5164,7 +5198,7 @@ impl<'a> Lower<'a> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
-        let (h, byte) = self.memory(lo, hi, guard, true);
+        let (h, byte) = self.memory_view(address, guard, true, true, 1);
         let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
         // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
@@ -5305,8 +5339,8 @@ impl<'a> Lower<'a> {
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
-            let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory_view(lo, hi, None, false, nonuniform, 1);
+            let address = self.guest_address(lo, hi, offset + 4 * i32::from(first));
+            let (h, byte) = self.memory_view(address, None, false, nonuniform, 1);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -5798,6 +5832,78 @@ impl<'a> Lower<'a> {
             xy
         };
         Ok(if high { y } else { x })
+    }
+
+    /// The mask `op` reads, if the program is wave32 and takes it as a ballot
+    /// of the host's wave ([`MaskData::Host`]): lanes 32 and up, of a host
+    /// wave of 64, are in a dword the console's mask does not have
+    /// ([`Self::upper_lanes`]).
+    fn wide_ballot(&self, inst: &Inst, op: &Operand) -> Option<Value> {
+        let &Operand::Scalar { code, .. } = op else {
+            return None;
+        };
+        if self.mask_data != MaskData::Host || self.x.native.wave64 || !self.mask_ok {
+            return None;
+        }
+        // As `get` decides it: a mask some path holds as a number is read as one.
+        let v = inst.read(Reg::S(code))?;
+        let number = matches!(self.vals.get(&v), Some(Val::I32(_) | Val::Bit(_)));
+        (self.x.st.masks.contains_key(&v) && !number).then_some(v)
+    }
+
+    /// Lanes 32 and up of a ballot ([`Self::wide_ballot`]); none where the
+    /// host's waves have 32.
+    fn upper_lanes(&mut self, mask: Value) -> Result<V, Why> {
+        self.mask_dword(mask)?;
+        Ok(self.ballots[&mask].1)
+    }
+
+    /// What lanes 32 and up of a ballot are compared with: those of `op`, if
+    /// it is a ballot too. Of numbers, 0 is "no lane" and all ones "every
+    /// lane" of a wave, the host's as well: in a host wave of 64 its upper
+    /// half is compared with them too. Any other number is a mask of the
+    /// console's 32 lanes, which the two console waves in such a host wave
+    /// cannot both be asked for with the one answer a scalar is: it is
+    /// compared with the lower half alone, as before lanes were counted in
+    /// the console's wave (the upper half is given its own lanes, those of
+    /// `against`, the ballot on the other side). In a host wave of 32 there
+    /// is no upper half, and its dword is 0 whatever the number.
+    fn upper_compared(
+        &mut self,
+        inst: &Inst,
+        op: &Operand,
+        against: Option<&Operand>,
+    ) -> Result<V, Why> {
+        if let Some(mask) = self.wide_ballot(inst, op) {
+            return self.upper_lanes(mask);
+        }
+        let x = self.operand(inst, op)?;
+        let z = self.s.m.i32(0);
+        if x == z {
+            return Ok(z);
+        }
+        let ones = self.s.m.i32(u32::MAX);
+        let mut whole = x;
+        if x != ones {
+            // Not known here: 0 and all ones as above, the rest left out.
+            let other = against
+                .and_then(|op| self.wide_ballot(inst, op))
+                .ok_or(LANE_MASK)?;
+            let upper = self.upper_lanes(other)?;
+            let c = self.cur;
+            let none = self.s.m.cmp(c, pred::EQ, x, z);
+            let every = self.s.m.cmp(c, pred::EQ, x, ones);
+            let rest = self.s.m.select(c, every, x, upper);
+            whole = self.s.m.select(c, none, x, rest);
+        }
+        let (c, i32t) = (self.cur, self.s.t.i32);
+        let lanes = self
+            .s
+            .op(c, "waveGetLaneCount", Attr::ReadNone, i32t, 112, &[]);
+        self.s.flags |= flags::WAVE_OPS;
+        let k32 = self.s.m.i32(32);
+        let two = self.s.m.cmp(c, pred::IUGT, lanes, k32);
+        Ok(self.s.m.select(c, two, whole, z))
     }
 
     // ---- operands ----
@@ -9259,7 +9365,16 @@ impl<'a> Lower<'a> {
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
         };
-        let name = inst.name();
+        // A ballot of the host's wave takes the 64-bit form of what reads it.
+        let wide_form = match inst.name() {
+            "s_bcnt1_i32_b32" => Some("s_bcnt1_i32_b64"),
+            "s_ff1_i32_b32" => Some("s_ff1_i32_b64"),
+            "s_cmp_eq_u32" => Some("s_cmp_eq_u64"),
+            "s_cmp_lg_u32" => Some("s_cmp_lg_u64"),
+            _ => None,
+        }
+        .filter(|_| src.iter().any(|op| self.wide_ballot(inst, op).is_some()));
+        let name = wide_form.unwrap_or(inst.name());
         let scc = inst.write(Reg::Scc);
         let dst_code = match dst {
             Some(Operand::Scalar { code, .. }) => Some(*code),
@@ -9305,6 +9420,9 @@ impl<'a> Lower<'a> {
         // Dword `h` of 64-bit source `k` (inline constants sign-extend).
         let half = |l: &mut Self, k: usize, h: u8| -> Result<V, Why> {
             match src.get(k) {
+                Some(op) if h == 1 && wide_form.is_some() => {
+                    l.upper_compared(inst, op, src.get(k ^ 1))
+                }
                 Some(&Operand::Scalar { code, .. }) if code != NULL => {
                     let v = inst.read(Reg::S(code + h)).ok_or("an unread operand")?;
                     l.i32_of(v)
@@ -15830,51 +15948,80 @@ impl<'a> Lower<'a> {
             }
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
                 // Bits of the mask's low (high) half below this lane, plus src1:
-                // with an all-ones mask, the lane index.
+                // with an all-ones mask, the lane index. A wave32 program's
+                // lanes are all in the low half, whatever its stage: the high
+                // one adds nothing.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let wave64 = self.x.native.wave64;
+                if name == "v_mbcnt_hi_u32_b32" && !wave64 {
+                    return Ok(b);
+                }
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
-                if self.mask_data == MaskData::Host {
+                let host = self.mask_data == MaskData::Host;
+                let mut ballot = None;
+                if host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
-                    let host = match v.src.first() {
+                    let known = match v.src.first() {
                         Some(&Operand::Const(193)) => true,
-                        Some(&Operand::Scalar { code, .. }) => {
+                        Some(op @ &Operand::Scalar { code, .. }) => {
+                            ballot = self.wide_ballot(inst, op);
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
                             })
                         }
                         _ => false,
                     };
-                    if !host {
+                    if !known {
                         return Err("v_mbcnt of a mask that is no ballot (console lane layout)");
                     }
                     self.s.flags |= flags::WAVE_OPS;
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if host && !wave64 && ballot.is_none() {
+                    // The lane's own number is 0 to 31 in a wave32 program, and a
+                    // host wave of 64 is two of its waves. A pixel program
+                    // dithers with it (which cell of the light grid to read):
+                    // the upper half of the wave got 32 in every lane, and
+                    // glass showed bands of the same cell.
+                    lane = m31(self, lane);
+                }
+                // The set bits of `word` below bit `below`, all from 32 on.
+                let count = |l: &mut Self, word: V, below: V| {
+                    let (one, k32, ones) = (k(l, 1), k(l, 32), k(l, u32::MAX));
+                    let sh = m31(l, below);
+                    let m = l.s.m.bin(c, Bin::Shl, one, sh);
+                    let m = l.s.m.bin(c, Bin::Sub, m, one);
+                    let full = l.s.m.cmp(c, pred::IUGE, below, k32);
+                    let m = l.s.m.select(c, full, ones, m);
+                    let x = l.s.m.bin(c, Bin::And, word, m);
+                    l.s.op(c, "unaryBits.i32", Attr::ReadNone, l.s.t.i32, 31, &[x])
+                };
+                // This lane's place past the low half, 0 in that half.
+                let past_low = |l: &mut Self| {
+                    let (k32, z) = (k(l, 32), k(l, 0));
+                    let t = l.s.m.bin(c, Bin::Sub, lane, k32);
+                    let low = l.s.m.cmp(c, pred::IULT, lane, k32);
+                    l.s.m.select(c, low, z, t)
+                };
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
-                    let (k32, z) = (k(self, 32), k(self, 0));
-                    let t = self.s.m.bin(c, Bin::Sub, lane, k32);
-                    let low = self.s.m.cmp(c, pred::IULT, lane, k32);
-                    self.s.m.select(c, low, z, t)
+                    past_low(self)
                 };
-                // (1 << below) - 1, all ones from 32 on.
-                let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
-                let sh = m31(self, below);
-                let m = self.s.m.bin(c, Bin::Shl, one, sh);
-                let m = self.s.m.bin(c, Bin::Sub, m, one);
-                let full = self.s.m.cmp(c, pred::IUGE, below, k32);
-                let m = self.s.m.select(c, full, ones, m);
-                let x = self.s.m.bin(c, Bin::And, a, m);
-                let n = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x]);
+                let mut n = count(self, a, below);
+                if let Some(mask) = ballot {
+                    // Counted over the host's wave, as the ballot is.
+                    let upper = self.upper_lanes(mask)?;
+                    let below = past_low(self);
+                    let m = count(self, upper, below);
+                    n = self.s.m.bin(c, Bin::Add, n, m);
+                }
                 self.s.m.bin(c, Bin::Add, n, b)
             }
             _ => return Err(name),
@@ -19294,6 +19441,96 @@ mod tests {
         assert!(!one_guest_page(4, 0, 4, 4));
         assert!(!one_guest_page(16, 65532, 0, 2));
         assert!(!one_guest_page(16, 1, 0, 2));
+    }
+
+    #[test]
+    fn guest_page_offset_proof_preserves_the_full_page_number() {
+        let (mut accepted, mut rejected) = (0, 0);
+        for bits in 0..=32 {
+            let mask = ((1u64 << bits) - 1) as u32;
+            for base in [0u64, 0xffff, 0xffff_fffc, 0x12_ffff_ffff, u64::MAX] {
+                for align in [0, 4, 12, 0xffff] {
+                    let address = (base & !u64::from(mask)) | u64::from(align & mask);
+                    for offset in [i32::MIN, -65536, -4, 0, 4, 28, 64, 65536, i32::MAX] {
+                        let proven = super::stays_on_guest_page(bits, address as u32, offset);
+                        // independent reference: both ends of the aligned band
+                        // must keep the same page for every compatible base.
+                        let span = 1i64 << bits.min(16);
+                        let position = (address % span as u64) as i64;
+                        let expected = (position + i64::from(offset)).div_euclid(span) == 0;
+                        assert_eq!(proven, expected, "bits={bits}, address={address:#x}, offset={offset}");
+                        if proven {
+                            accepted += 1;
+                            assert_eq!(address >> 16, address.wrapping_add_signed(i64::from(offset)) >> 16);
+                        } else {
+                            rejected += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(accepted > 0 && rejected > 0);
+        assert!(super::stays_on_guest_page(6, 32, -4));
+        assert!(!super::stays_on_guest_page(6, 0, -4));
+        assert!(!super::stays_on_guest_page(16, 65532, 4));
+    }
+
+    #[test]
+    fn guest_page_lookup_survives_interleaved_loads_and_stores() {
+        use crate::emit::{TEST_CLUSTER_GUEST_LOADS, TEST_DIRECTORY_LOADS, TEST_REUSE_GUEST_PAGES};
+        use crate::resource::{Address, MEMORY, Resources};
+        let run = |offsets: &[u32], enabled| {
+            // A thread's 64-byte record, with non-consecutive loads separated by stores.
+            let mut words = vec![0x3404_0086u32, 0x7E06_0284]; // v2 = v0 << 6, v3 = 4
+            for &offset in offsets {
+                words.extend([
+                    0xDC30_8000 | offset, 0x047D_0002, // load v4
+                    0xDC70_8000 | offset, 0x007D_0402, // store v4
+                ]);
+            }
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [32, 1, 1] }),
+                code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+            };
+            let p = ir::build(&native.code, false, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let mut res = Resources::default();
+            for (b, block) in p.blocks.iter().enumerate() {
+                for (i, inst) in block.insts.iter().enumerate() {
+                    if matches!(inst.name(), "global_load_dword" | "global_store_dword") {
+                        res.scalar.push(((b, i), Address { param: MEMORY, offset: 0, dynamic: None, dynamic2: None }));
+                    }
+                }
+            }
+            assert_eq!(res.scalar.len(), 2 * offsets.len());
+            let cluster = TEST_CLUSTER_GUEST_LOADS.replace(Some(false));
+            let reuse = TEST_REUSE_GUEST_PAGES.replace(Some(enabled));
+            TEST_DIRECTORY_LOADS.set(Some(0));
+            let shader = lower(&Parts {
+                native: &native, p: &p, st: &st, res: &res, io: &io,
+                inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
+            });
+            let loads = TEST_DIRECTORY_LOADS.replace(None).unwrap();
+            TEST_CLUSTER_GUEST_LOADS.set(cluster);
+            TEST_REUSE_GUEST_PAGES.set(reuse);
+            (loads, shader.unwrap().dxil)
+        };
+        for n in [2, 4, 8] {
+            let offsets: Vec<_> = (0..n).map(|i| i * 8).collect();
+            let baseline = run(&offsets, false);
+            let candidate = run(&offsets, true);
+            assert_eq!((baseline.0, candidate.0), (n as usize, 1));
+            println!("{n} record fields: {} -> {} directory loads, {} -> {} DXIL bytes",
+                baseline.0, candidate.0, baseline.1.len(), candidate.1.len());
+        }
+        assert_eq!(run(&[0, 64], false), run(&[0, 64], true));
     }
 
     #[test]

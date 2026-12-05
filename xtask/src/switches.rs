@@ -149,3 +149,23 @@ fn shell_expansions_read_whole_names_only() {
         ["VICTORY_C", "VICTORY_D", "VICTORY_E"]
     );
 }
+
+#[test]
+fn launcher_reads_whole_switches_without_counting_comment_only_lines() {
+    let documented = names(
+        "VICTORY_GPU_GUARD VICTORY_GPU_GUARD_PERCENT VICTORY_RAM_GUARD_STALL \
+         VICTORY_STEAMDECK VICTORY_UNUSED VICTORY_GPU VICTORY_ASSIGNED",
+    );
+    let launcher = r#"
+        # ${VICTORY_UNUSED:-0}
+        VICTORY_ASSIGNED=1
+        if [ "${VICTORY_GPU_GUARD:-0}" = 1 ] || [ "${VICTORY_STEAMDECK}" = 1 ]; then
+          guard=${VICTORY_GPU_GUARD_PERCENT:-85}
+          stall=${VICTORY_RAM_GUARD_STALL:-${RAM_GUARD_STALL:-40}}
+        fi
+    "#;
+    assert_eq!(
+        unread(&documented, &[], &[launcher.to_owned()]),
+        ["VICTORY_ASSIGNED", "VICTORY_GPU", "VICTORY_UNUSED"]
+    );
+}
