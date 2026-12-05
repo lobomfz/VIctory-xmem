@@ -272,27 +272,45 @@ pub fn title_memory_section_gone(section: usize) {
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
-        v.generation.entry(section).or_insert_with(next_version);
-        v.extend(at, at + len, section, offset);
-        v.views.insert(at, (len, section, offset));
-        for k in 0..len.div_ceil(K64) {
-            let page = v
-                .pages
-                .entry((section, offset + (k * K64) as u64))
-                .or_default();
-            page.remapped();
-            if *page.version.get_mut() != 0 {
-                OBSERVED.set(at / K64 + k);
-            }
-            let shown = &mut page.shown;
-            shown.push(at + k * K64);
-            let twice = shown.len() == 2;
-            v.pages_twice += usize::from(twice);
+        record_view(&mut v, at, len, section, offset);
+    }
+    crate::watch::views_mapped(section, offset, len);
+}
+
+fn record_view(v: &mut Views, at: usize, len: usize, section: usize, offset: u64) {
+    v.generation.entry(section).or_insert_with(next_version);
+    v.extend(at, at + len, section, offset);
+    v.views.insert(at, (len, section, offset));
+    for k in 0..len.div_ceil(K64) {
+        let page = v
+            .pages
+            .entry((section, offset + (k * K64) as u64))
+            .or_default();
+        page.remapped();
+        if *page.version.get_mut() != 0 {
+            OBSERVED.set(at / K64 + k);
+        }
+        let shown = &mut page.shown;
+        shown.push(at + k * K64);
+        let twice = shown.len() == 2;
+        v.pages_twice += usize::from(twice);
+    }
+}
+
+/// Record a contiguous binding run while retaining individual page view
+/// identities, so a later partial unmap never removes adjacent pages.
+/// The caller has completed the mapping under the remapping guard.
+pub fn title_memory_page_run(at: usize, pages: usize, section: usize, offset: u64) {
+    if pages == 0 {
+        return;
+    }
+    let len = pages.checked_mul(K64).expect("binding run size");
+    {
+        let mut v = views_mut();
+        for k in 0..pages {
+            record_view(&mut v, at + k * K64, K64, section, offset + (k * K64) as u64);
         }
     }
-    // This view is writable from now on: a guard over the same bytes at
-    // another view must look at them again, and the pages are noted written
-    // there (`crate::watch`).
     crate::watch::views_mapped(section, offset, len);
 }
 
@@ -789,6 +807,28 @@ pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn page_run_keeps_individual_unmap_and_alias_identity() {
+        const P: usize = 64 << 10;
+        let at = 0x7ff2_1000_0000usize;
+        let alias = at + 16 * P;
+        let section = 0x7ff2_1000usize;
+        super::title_memory_page_run(at, 4, section, 0);
+        super::title_memory_page_run(alias, 4, section, 0);
+        for k in 0..4 {
+            let mut shown = super::page_shown_at(section, (k * P) as u64);
+            shown.sort_unstable();
+            assert_eq!(shown, vec![at + k * P, alias + k * P]);
+        }
+        super::views_gone(at + P, P);
+        assert_eq!(super::shown_runs(at, 4 * P), vec![(at, P), (at + 2 * P, 2 * P)]);
+        assert_eq!(super::page_shown_at(section, P as u64), vec![alias + P]);
+        super::views_gone(at, 4 * P);
+        super::views_gone(alias, 4 * P);
+        assert_eq!(super::shown_bytes(at, 4 * P), None);
+        assert!(super::page_shown_at(section, P as u64).is_empty());
+    }
+
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over

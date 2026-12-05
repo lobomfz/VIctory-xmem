@@ -56,14 +56,23 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
         physical.views.insert(op.at, s.clone());
     }
     victory_gpu::title_memory_remapped(base, len);
-    for op in ops {
-        let s = op.slice.as_ref().unwrap();
-        victory_gpu::title_memory_view(
-            op.at,
-            PAGE,
-            s.section.handle as usize,
-            (s.index * PAGE) as u64,
+    static BATCH_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if ops.len() > 1 && *BATCH_VIEWS.get_or_init(|| {
+        std::env::var("VICTORY_BATCH_MAPPING_VIEWS").as_deref() == Ok("1")
+    }) {
+        victory_gpu::title_memory_page_run(
+            base, ops.len(), first.section.handle as usize, (first.index * PAGE) as u64,
         );
+    } else {
+        for op in ops {
+            let s = op.slice.as_ref().unwrap();
+            victory_gpu::title_memory_view(
+                op.at,
+                PAGE,
+                s.section.handle as usize,
+                (s.index * PAGE) as u64,
+            );
+        }
     }
     static CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     let pages = CALLS[0].fetch_add(ops.len() as u64, Ordering::Relaxed) + ops.len() as u64;
