@@ -6719,10 +6719,15 @@ void main(uint3 id : SV_DispatchThreadID) {
             list.list.CopyBufferRegion(&readback, i as u64 * BYTES, &outputs[i], 0, BYTES);
         }
     }
+    let retained = list.retained_object_count();
+    let started = std::time::Instant::now();
     for _ in 0..128 {
         assert_eq!(state.heap_buffers(&list), Some(addresses[0]));
         assert_eq!(list.stride_table_count(), 2);
     }
+    let elapsed = started.elapsed();
+    assert_eq!(list.retained_object_count(), retained);
+    println!("STRIDE_REBIND_RECORD calls=128 ns={} retained={retained}", elapsed.as_nanos());
     drop(state);
     drop(heaps);
     assert_eq!(list.stride_table_count(), 2);
@@ -6742,5 +6747,6 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     list.reset();
     assert_eq!(list.stride_table_count(), 0);
+    assert_eq!(list.retained_object_count(), 0);
     println!("STRIDE_GPU_EXACT heaps=2 dispatches=3 words=96 owners_released=true reset=true");
 }
