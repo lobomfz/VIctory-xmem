@@ -1,5 +1,5 @@
-//! Required real-UM integration fixture. Run under the patched RADV/vkd3d
-//! environment used by the title, not a WARP substitute for its mapped memory.
+// Required real-UM integration fixture. Run under the patched RADV/vkd3d
+// environment used by the title, not a WARP substitute for its mapped memory.
 use windows::Win32::Graphics::Direct3D12::*;
 use victory_shader::dxbc::{self, FourCC};
 
