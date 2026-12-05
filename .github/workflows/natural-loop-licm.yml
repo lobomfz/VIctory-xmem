@@ -44,3 +44,21 @@ jobs:
           name: licm-all-targets-controls
           path: '*-all-targets.txt'
           if-no-files-found: warn
+
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact WARP dispatch with paired timestamps
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib natural_loop_native_execution -- --ignored --nocapture --test-threads=1 2>&1 | tee licm-native.txt
+          test "$(grep -c 'LICM_NATIVE block=' licm-native.txt)" -eq 8
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: licm-native
+          path: licm-native.txt
+          if-no-files-found: warn
