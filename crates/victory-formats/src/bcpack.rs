@@ -14,6 +14,9 @@
 
 use std::fmt;
 
+#[cfg(target_arch = "x86_64")]
+mod bc7_fast;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
@@ -94,6 +97,8 @@ fn bc7_dictionary() -> bool {
 
 /// The format's constant tables.
 pub struct Tables {
+    #[cfg(target_arch = "x86_64")]
+    packed_bc7: std::sync::OnceLock<(Vec<bc7_fast::Control>, Vec<bc7_fast::History>)>,
     freq: [[u32; BUCKETS]; MODELS],
     /// Each bucket's first slot; 65536 past the model's last, and one more
     /// 65536 at the end so a bucket always has a next start.
@@ -265,6 +270,8 @@ impl Tables {
             })
             .collect();
         Ok(Tables {
+            #[cfg(target_arch = "x86_64")]
+            packed_bc7: std::sync::OnceLock::new(),
             bc7_pack: ctrl7.iter().map(|&c| Bc7Pack::new(c)).collect(),
             bc6_pack: (0..BC6_CODE.len()).map(Bc6Pack::new).collect(),
             freq,
@@ -291,17 +298,38 @@ impl Tables {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    decode_with(bc, src, dst, tables, accelerated())
+    let fast = accelerated();
+    #[cfg(target_arch = "x86_64")]
+    let packed = fast && bc == 7 && fast_bc7_enabled();
+    #[cfg(not(target_arch = "x86_64"))]
+    let packed = false;
+    decode_with_packing(bc, src, dst, tables, fast, packed)
 }
 
-/// [`decode`] with its paths chosen: AVX2 where `fast`, else the scalar
-/// reference throughout.
+/// Baseline path selector used by the upstream exact and timing tests.
+#[cfg(test)]
 fn decode_with(
     bc: u8,
     src: &[u8],
     dst: &mut [u8],
     tables: &Tables,
     fast: bool,
+) -> Result<(), Error> {
+    decode_with_packing(bc, src, dst, tables, fast, false)
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+static PACKED_BC7_ACTIVATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Choose the existing lane scheduler, then only replace eligible BC7 block packing.
+fn decode_with_packing(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    fast: bool,
+    _packed: bool,
 ) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
@@ -325,6 +353,15 @@ fn decode_with(
     lanes(tables, widths, per, blocks, src, &mut records, fast)?;
     #[cfg(target_arch = "x86_64")]
     if fast {
+        if bc == 7 && _packed && std::arch::is_x86_feature_detected!("bmi2") {
+            #[cfg(test)]
+            PACKED_BC7_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return packed_bc7(
+                records.chunks_exact(stride),
+                dst.chunks_exact_mut(block),
+                tables,
+            );
+        }
         // SAFETY: `fast` is only passed after `accelerated` asked the CPU.
         return unsafe { x86::blocks(bc, &records, stride, dst, block, tables) };
     }
@@ -3051,8 +3088,171 @@ fn bc6<'a>(
     Ok(())
 }
 
+// Keep upstream SIMD reconstruction as the default. BMI2 is opt-in.
+#[cfg(target_arch = "x86_64")]
+fn fast_bc7_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("bmi2")
+            && std::env::var_os("VICTORY_BCPACK_FAST_BC7").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn packed_bc7<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    t: &Tables,
+) -> Result<(), Error> {
+    // Keep the safe entry point sound even if a future caller omits dispatch.
+    if !std::arch::is_x86_feature_detected!("bmi2") {
+        return bc7(records, out, t);
+    }
+    let (controls, dictionary) = t.packed_bc7.get_or_init(|| {
+        (
+            t.ctrl7
+                .iter()
+                .copied()
+                .map(bc7_fast::Control::new)
+                .collect(),
+            t.bc7
+                .iter()
+                .map(bc7_fast::History::from_dictionary)
+                .collect(),
+        )
+    });
+    let mut history = [bc7_fast::History::default(); HISTORY];
+    for (i, (record, block)) in records.zip(out).enumerate() {
+        let record = record
+            .try_into()
+            .map_err(|_| Error("invalid BC7 record length"))?;
+        // SAFETY: this path is entered only on BMI2-capable x86_64.
+        unsafe {
+            bc7_fast::decode_block(i, record, block, controls, dictionary, &mut history)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "explicit paired current-upstream BC7 audit"]
+    fn prc_bc7_current_simd_paired() {
+        use std::{hint::black_box, time::Instant};
+        assert!(
+            accelerated() && std::arch::is_x86_feature_detected!("bmi2"),
+            "AVX2/SSE4.1/SSSE3/BMI2 required"
+        );
+        let blocks = std::env::var("PRC_BC7_BLOCKS")
+            .unwrap_or("8".into())
+            .parse::<usize>()
+            .unwrap();
+        assert!(matches!(blocks, 4 | 8));
+        let widths = &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        let packed = |t: &Tables, records: &[u8], dst: &mut [u8]| {
+            packed_bc7(records.chunks_exact(32), dst.chunks_exact_mut(16), t)
+        };
+        let simd = |t: &Tables, records: &[u8], dst: &mut [u8]| {
+            // SAFETY: all required features asserted above.
+            unsafe { x86::blocks(7, records, 32, dst, 16, t) }
+        };
+        let scalar = |t: &Tables, records: &[u8], dst: &mut [u8]| {
+            bc7(records.chunks_exact(32), dst.chunks_exact_mut(16), t)
+        };
+        let bytes = include_bytes!("bcpack-tables.bin");
+        for dictionary in [false, true] {
+            let t = Tables::parse_with(bytes, dictionary).unwrap();
+            let codes: Vec<_> = t
+                .ctrl7
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &v)| (v != 0).then_some(i))
+                .collect();
+            assert_eq!(codes.len(), 285);
+            for rounds in [4, 32, 256] {
+                let n = rounds * codes.len();
+                let mut records = random_records(widths, 2, n, false);
+                for (i, record) in records.iter_mut().enumerate() {
+                    let code = codes[i % codes.len()];
+                    record[30] = (code & 31) as u8;
+                    record[31] = (code >> 5) as u8;
+                }
+                let records = records.concat();
+                let mut want = vec![0u8; n * 16];
+                scalar(&t, &records, &mut want).unwrap();
+                let mut got = vec![0u8; n * 16];
+                for arm in [0, 1] {
+                    if arm == 0 {
+                        simd(&t, &records, &mut got).unwrap();
+                    } else {
+                        packed(&t, &records, &mut got).unwrap();
+                    }
+                    assert_eq!(got, want, "dictionary={dictionary}, arm={arm}, n={n}");
+                }
+                for block in 0..blocks {
+                    let order = if block % 2 == 0 {
+                        [0, 1, 1, 0]
+                    } else {
+                        [1, 0, 0, 1]
+                    };
+                    let mut ns = [0u128; 4];
+                    for (i, arm) in order.into_iter().enumerate() {
+                        let start = Instant::now();
+                        if arm == 0 {
+                            simd(&t, black_box(&records), black_box(&mut got)).unwrap();
+                        } else {
+                            packed(&t, black_box(&records), black_box(&mut got)).unwrap();
+                        }
+                        ns[i] = start.elapsed().as_nanos();
+                        assert_eq!(got, want, "dictionary={dictionary}, arm={arm}, n={n}");
+                    }
+                    println!(
+                        "PRC_BC7_PAIRED scope=pack dictionary={dictionary} count={n} block={block} order={order:?} ns={ns:?} oracle=exact"
+                    );
+                }
+            }
+        }
+        let t = Tables::parse(&tables()).unwrap();
+        for n in [300, 4096, 16384] {
+            let records = random_records(widths, 2, n, true);
+            let input = stream(&t, widths, 2, &records);
+            let mut want = vec![0u8; n * 16];
+            decode_with(7, &input, &mut want, &t, false).unwrap();
+            let mut got = vec![0u8; n * 16];
+            let candidate = |dst: &mut [u8]| {
+                decode_with_packing(7, black_box(&input), dst, &t, true, true).unwrap();
+            };
+            decode_with(7, &input, &mut got, &t, true).unwrap();
+            assert_eq!(got, want);
+            candidate(&mut got);
+            assert_eq!(got, want);
+            for block in 0..blocks {
+                let order = if block % 2 == 0 {
+                    [0, 1, 1, 0]
+                } else {
+                    [1, 0, 0, 1]
+                };
+                let mut ns = [0u128; 4];
+                for (i, arm) in order.into_iter().enumerate() {
+                    let start = Instant::now();
+                    if arm == 0 {
+                        decode_with(7, black_box(&input), black_box(&mut got), &t, true).unwrap();
+                    } else {
+                        candidate(black_box(&mut got));
+                    }
+                    ns[i] = start.elapsed().as_nanos();
+                    assert_eq!(got, want, "decode arm={arm}, n={n}");
+                }
+                println!(
+                    "PRC_BC7_PAIRED scope=decode dictionary=synthetic count={n} block={block} order={order:?} ns={ns:?} oracle=exact"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_shipped_tables_parse() {
         assert!(super::Tables::builtin().is_ok());
@@ -3203,6 +3403,233 @@ mod tests {
         let mut next = src.iter().copied();
         lanes_scalar(&t, &BC4_LANES, 1, records.len(), |_| next.next(), &mut got).unwrap();
         assert_eq!(got, records.concat());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn packed_test_records(t: &Tables, rounds: usize) -> Vec<[u8; 32]> {
+        let codes: Vec<_> = t
+            .ctrl7
+            .iter()
+            .enumerate()
+            .filter_map(|(code, ctrl)| (*ctrl != 0).then_some(code))
+            .collect();
+        assert!(!codes.is_empty());
+        let mut state = 0x9e37_79b9u32;
+        let mut records = Vec::new();
+        for round in 0..rounds {
+            for &code in &codes {
+                let mut record = [0u8; 32];
+                for b in &mut record {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    *b = state as u8;
+                }
+                // The first four fields are paired 4-bit reference symbols.
+                for b in &mut record[..4] {
+                    *b &= 15;
+                }
+                if round == 0 {
+                    record[..4].fill(0);
+                }
+                record[30] = (code & 31) as u8;
+                record[31] = (code >> 5) as u8;
+                records.push(record);
+            }
+        }
+        records
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn packed_bc7_matches_all_shipped_controls_and_histories() {
+        if !std::arch::is_x86_feature_detected!("bmi2") {
+            return;
+        }
+        let bytes = include_bytes!("bcpack-tables.bin");
+        for dictionary in [false, true] {
+            let t = Tables::parse_with(bytes, dictionary).unwrap();
+            let records = packed_test_records(&t, 32);
+            assert!(records.len() >= 4096);
+            let mut a = vec![0u8; records.len() * 16];
+            let mut b = a.clone();
+            bc7(
+                records.iter().map(|r| r.as_slice()),
+                a.chunks_exact_mut(16),
+                &t,
+            )
+            .unwrap();
+            packed_bc7(
+                records.iter().map(|r| r.as_slice()),
+                b.chunks_exact_mut(16),
+                &t,
+            )
+            .unwrap();
+            for (i, (a, b)) in a.chunks_exact(16).zip(b.chunks_exact(16)).enumerate() {
+                assert_eq!(
+                    a,
+                    b,
+                    "dictionary={dictionary}, record={i}, control={:?}",
+                    &records[i][30..]
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn packed_bc7_matches_actual_dictionary_references() {
+        if !std::arch::is_x86_feature_detected!("bmi2") {
+            return;
+        }
+        let bytes = include_bytes!("bcpack-tables.bin");
+        for dictionary in [false, true] {
+            let t = Tables::parse_with(bytes, dictionary).unwrap();
+            let records = packed_test_records(&t, 1);
+            // A fresh history for every control; at record zero both nonzero
+            // references necessarily reach the dictionary, not the history.
+            for record in records {
+                for (lo, hi) in [(1, 0), (15, 15)] {
+                    let mut record = record;
+                    record[..4].copy_from_slice(&[0, 0, lo, hi]);
+                    let (ep, ix) = references(&record, true);
+                    assert!(ep > 0 && ix > 0);
+                    assert!(ep <= t.bc7.len() && ix <= t.bc7.len());
+                    let mut a = [0; 16];
+                    let mut b = a;
+                    bc7(
+                        std::iter::once(record.as_slice()),
+                        std::iter::once(a.as_mut_slice()),
+                        &t,
+                    )
+                    .unwrap();
+                    packed_bc7(
+                        std::iter::once(record.as_slice()),
+                        std::iter::once(b.as_mut_slice()),
+                        &t,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        a,
+                        b,
+                        "dictionary={dictionary}, refs={ep}/{ix}, control={:?}",
+                        &record[30..]
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn packed_bc7_rejects_unused_codes() {
+        if !std::arch::is_x86_feature_detected!("bmi2") {
+            return;
+        }
+        let t = Tables::builtin().unwrap();
+        for (code, _) in t.ctrl7.iter().enumerate().filter(|(_, c)| **c == 0) {
+            let mut record = [0u8; 32];
+            record[30] = (code & 31) as u8;
+            record[31] = (code >> 5) as u8;
+            let mut a = [0u8; 16];
+            let mut b = a;
+            assert_eq!(
+                bc7(
+                    [record.as_slice()].into_iter(),
+                    [a.as_mut_slice()].into_iter(),
+                    &t
+                ),
+                packed_bc7(
+                    [record.as_slice()].into_iter(),
+                    [b.as_mut_slice()].into_iter(),
+                    &t
+                )
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "explicit synthetic CPU timing audit"]
+    fn packed_bc7_reconstruction_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        assert!(std::arch::is_x86_feature_detected!("bmi2"), "BMI2 required");
+        let t = Tables::builtin().unwrap();
+        let records = packed_test_records(&t, 256);
+        let mut a = vec![0u8; records.len() * 16];
+        let mut b = a.clone();
+        let mut run = |fast: bool| {
+            let start = Instant::now();
+            if fast {
+                packed_bc7(
+                    records.iter().map(|r| r.as_slice()),
+                    b.chunks_exact_mut(16),
+                    &t,
+                )
+                .unwrap();
+                black_box(&b);
+            } else {
+                bc7(
+                    records.iter().map(|r| r.as_slice()),
+                    a.chunks_exact_mut(16),
+                    &t,
+                )
+                .unwrap();
+                black_box(&a);
+            }
+            start.elapsed().as_nanos()
+        };
+        run(false);
+        run(true);
+        for block in 0..8 {
+            let mut times = Vec::new();
+            for fast in if block % 2 == 0 {
+                [false, true, true, false]
+            } else {
+                [true, false, false, true]
+            } {
+                times.push((fast, run(fast)));
+            }
+            println!(
+                "BC7_TIMES block={block} records={} {times:?}",
+                records.len()
+            );
+        }
+        assert_eq!(a, b);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "explicit process-level BC7 production switch test"]
+    fn prc_bc7_public_decode_activation() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let expected = std::env::var("PRC_BC7_EXPECT_PACKED").expect("explicit expected path");
+        assert!(matches!(expected.as_str(), "0" | "1"));
+        if expected == "1" {
+            assert!(accelerated() && std::arch::is_x86_feature_detected!("bmi2"));
+        }
+        let widths = &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        let t = Tables::parse(&tables()).unwrap();
+        let n = 300;
+        let records = random_records(widths, 2, n, true);
+        let input = stream(&t, widths, 2, &records);
+        let mut want = vec![0u8; n * 16];
+        decode_with(7, &input, &mut want, &t, false).unwrap();
+        let mut got = vec![0u8; n * 16];
+        let before = PACKED_BC7_ACTIVATIONS.load(Relaxed);
+        decode(7, &input, &mut got, &t).unwrap();
+        let activated = PACKED_BC7_ACTIVATIONS.load(Relaxed) - before;
+        assert_eq!(activated, expected.parse::<usize>().unwrap());
+        assert_eq!(got, want);
+        let truncated = &input[..input.len() / 2];
+        got.fill(0);
+        want.fill(0);
+        assert_eq!(
+            decode(7, truncated, &mut got, &t),
+            decode_with(7, truncated, &mut want, &t, false)
+        );
+        assert_eq!(got, want);
+        println!("PRC_BC7_ACTIVATION packed={activated} oracle=exact");
     }
 
     #[test]
