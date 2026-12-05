@@ -2163,3 +2163,54 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+#[test]
+#[ignore = "strict translated execution on selected D3D12 adapter"]
+fn empty_edge_exact() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(true).expect("WARP");
+    let host_wave = host.translation_caps().expect("wave caps").0;
+    for wave64 in [false, true] {
+        let lanes = if wave64 {64} else {32};
+        // Uniform branch joins scalar values, followed by a divergent EXEC write.
+        let words = [
+            0x7E02_0281, // v1 = 1
+            0xBF06_8001, 0xBF85_0002, 0xBE90_0382, 0xBF82_0001, 0xBE90_0383,
+            0x7D88_0000,
+            if wave64 {0xBE8C_246A} else {0xBE8D_3C6A},
+            0x7E02_0210, // v1 = s16
+            if wave64 {0xBEFE_040C} else {0xBEFE_030D},
+            0x340C_0082, 0xE070_1000, 0x8002_0106,
+        ];
+        let native = native_of(&words, wave64, lanes);
+        let p = ir::build(&native.code, wave64, native.vgprs).expect("IR");
+        let shaders = [false,true].map(|enabled| {
+            let old = super::TEST_JOIN_EDGES.replace(Some(enabled));
+            let shader = lowered_sized(&native,&p,&HashSet::new(),host_wave,false);
+            super::TEST_JOIN_EDGES.set(old);
+            let (_,mut shader) = shader.expect("lower");
+            validator::Validator::load(validator::Validator::default_path().as_deref()).expect("DXIL validator").validate(&mut shader.dxil).expect("DXIL");
+            shader
+        });
+        let pipelines = shaders.each_ref().map(|shader|host.compute_pipeline(shader).expect("PSO"));
+        for cutoff in [0u32,1,17,31,32,63,64] {
+            for branch in [0u32,1] {
+                for arm in [0usize,1] {
+                    let shader=&shaders[arm];
+                    let mut ud=vec![0;shader.user_data_dwords().max(1) as usize];
+                    for u in &shader.user_data {
+                        if u.root==RootType::Constants { ud[u.index as usize]=[cutoff,branch,0,0][u.dword as usize]; }
+                    }
+                    let (root,pso)=&pipelines[arm];
+                    let out=host.dispatch(root,pso,&Dispatch {
+                        roots:vec![(0,Root::Constants(ud))], views:&[View::RawUav(lanes)],samplers:&[],groups:[1,1,1],
+                    }).expect("dispatch");
+                    for lane in 0..lanes {
+                        assert_eq!(out[0][lane as usize], if lane<cutoff {if branch==0 {3} else {2}} else {1});
+                    }
+                    println!("EMPTY_EDGE_EXACT wave64={wave64} cutoff={cutoff} branch={branch} arm={arm}");
+                }
+            }
+        }
+    }
+}

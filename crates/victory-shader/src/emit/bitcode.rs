@@ -659,6 +659,118 @@ impl Module {
         self.blocks[block].term = Some(t);
     }
 
+    /// The blocks block `b` branches to.
+    fn successors(&self, b: usize) -> Succs {
+        successors(self.blocks[b].term)
+    }
+
+    /// `VICTORY_JOIN_EDGES` (opt-in): a block with no phi
+    /// and no instruction that only jumps on (the lowering gives every forward edge into a
+    /// join a block of its own, for what it computes on that edge, and most stay empty) is
+    /// left out: the block before it goes straight on and the target's phis name that block.
+    /// A loop whose exits all lead to one join then has one exit block, as DXC's code has, not
+    /// one empty block per exit, which the AMD compiler joined behind per-lane flags. Not
+    /// where the block before already reaches the target (its two sides would be one block
+    /// with two values), nor for the entry. Exact: no instruction moves. A block left out
+    /// keeps no way in, so [`Self::write`] (blocks reached from the entry) leaves it out.
+    /// Adapted from cool_fox 1e316adbe, CNF/Larp #247.
+    pub fn skip_empty_edges(&mut self) {
+        let n = self.blocks.len();
+        let mut reached = {
+            let mut seen = vec![false; n];
+            let mut stack = Vec::new();
+            if n > 0 {
+                seen[0] = true;
+                stack.push(0usize);
+            }
+            while let Some(b) = stack.pop() {
+                for &s in self.successors(b).iter() {
+                    if !seen[s] {
+                        seen[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            seen
+        };
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in (0..n).filter(|&b| reached[b]) {
+            for &s in self.successors(b).iter() {
+                preds[s].push(b);
+            }
+        }
+        // Revisit only candidates affected by a contraction. A former
+        // critical edge can become removable when its other target contracts.
+        let mut work = std::collections::VecDeque::new();
+        let mut queued = vec![false; n];
+        for b in 1..n {
+            if reached[b] && self.blocks[b].phis.is_empty() && self.blocks[b].body.is_empty()
+                && matches!(self.blocks[b].term, Some(Term::Br(_)))
+            {
+                work.push_back(b);
+                queued[b] = true;
+            }
+        }
+        while let Some(t) = work.pop_front() {
+            queued[t] = false;
+            if !reached[t] || !self.blocks[t].phis.is_empty() || !self.blocks[t].body.is_empty() {
+                continue;
+            }
+            let Some(Term::Br(target)) = self.blocks[t].term else {
+                continue;
+            };
+            let sources = preds[t].clone();
+            if sources.is_empty() || target == t { continue; }
+            // Shared empty joins may be bypassed without expanding phis.
+            // Restrict to a small fan-in of unconditional predecessors so
+            // this does not duplicate conditional edges or change phi arity.
+            if sources.len() > 1 && (sources.len() > 4
+                || !self.blocks[target].phis.is_empty()
+                || sources.iter().any(|&p| p == target
+                    || !matches!(self.blocks[p].term, Some(Term::Br(x)) if x == t)))
+            { continue; }
+            if sources.iter().any(|&p| p == t || self.successors(p).contains(&target)) {
+                continue;
+            }
+            let to = |x: usize| if x == t { target } else { x };
+            for &p in &sources {
+                self.blocks[p].term = match self.blocks[p].term {
+                    Some(Term::Br(x)) => Some(Term::Br(to(x))),
+                    Some(Term::CondBr(c, x, y)) => Some(Term::CondBr(c, to(x), to(y))),
+                    other => other,
+                };
+            }
+            if let [p] = sources[..] {
+                for &id in &self.blocks[target].phis {
+                    if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                        for (_, from) in incoming.iter_mut() {
+                            if *from == t { *from = p; }
+                        }
+                    }
+                }
+            }
+            reached[t] = false;
+            preds[t].clear();
+            if let Some(k) = preds[target].iter().position(|&q| q == t) {
+                preds[target].remove(k);
+                preds[target].extend(sources.iter().copied());
+            }
+            self.blocks[t].term = Some(Term::Ret);
+            for p in sources {
+                for b in std::iter::once(p).chain(self.successors(p).iter().copied()) {
+                    if b != 0 && reached[b] && !queued[b]
+                        && self.blocks[b].phis.is_empty() && self.blocks[b].body.is_empty()
+                        && matches!(self.blocks[b].term, Some(Term::Br(_)))
+                    {
+                        queued[b] = true;
+                        work.push_back(b);
+                    }
+                }
+            }
+        }
+    }
+
+
     /// Gives every loop header one back edge: where several blocks branch
     /// back to a header (an edge to a block not after them in reverse
     /// postorder), they branch to a new latch instead, which branches to
@@ -1537,6 +1649,119 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_edge_revisits_critical_edges_and_ignores_dead_predecessors() {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let first = m.new_block();
+        let second = m.new_block();
+        let join = m.new_block();
+        let dead = m.new_block();
+        let c = m.bool(true);
+        m.terminate(entry, Term::CondBr(c, first, second));
+        m.terminate(first, Term::Br(second));
+        m.terminate(second, Term::Br(join));
+        m.terminate(dead, Term::Br(first));
+        m.terminate(join, Term::Ret);
+        // first initially cannot contract because entry already reaches second.
+        m.skip_empty_edges();
+        assert!(matches!(m.blocks[entry].term, Some(Term::CondBr(_, a, b)) if a == first && b == second));
+        // second has two reachable predecessors and must also stay.
+        assert!(matches!(m.blocks[second].term, Some(Term::Br(t)) if t == join));
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let end = m.new_block();
+        let tail = m.new_block();
+        let head = m.new_block();
+        let dead = m.new_block();
+        m.terminate(entry, Term::Br(head));
+        m.terminate(head, Term::Br(tail));
+        m.terminate(tail, Term::Br(end));
+        m.terminate(dead, Term::Br(tail));
+        m.terminate(end, Term::Ret);
+        m.skip_empty_edges();
+        assert!(matches!(m.blocks[entry].term, Some(Term::Br(t)) if t == end));
+    }
+
+    #[test]
+    fn empty_edge_shared_join_without_phi_only() {
+        for has_phi in [false, true] {
+            let mut m = Module::default();
+            let entry = m.new_block();
+            let left = m.new_block();
+            let right = m.new_block();
+            let shared = m.new_block();
+            let target = m.new_block();
+            let ty = m.int(32);
+            let one = m.i32(1);
+            let two = m.i32(2);
+            let cond = m.bool(true);
+            m.terminate(entry, Term::CondBr(cond, left, right));
+            let x = m.bin(left, Bin::Add, one, two);
+            let _y = m.bin(right, Bin::Sub, two, one);
+            m.terminate(left, Term::Br(shared));
+            m.terminate(right, Term::Br(shared));
+            m.terminate(shared, Term::Br(target));
+            if has_phi {
+                let p = m.phi(target, ty);
+                // A constant dominates the shared join.
+                m.set_phi(p, vec![(one, shared)]);
+            }
+            m.terminate(target, Term::Ret);
+            m.skip_empty_edges();
+            let expected = if has_phi { shared } else { target };
+            assert!(matches!(m.blocks[left].term, Some(Term::Br(t)) if t == expected));
+            assert!(matches!(m.blocks[right].term, Some(Term::Br(t)) if t == expected));
+            assert!(matches!(x, V::Inst(_)));
+        }
+    }
+
+    #[test]
+    fn empty_edge_blocks_are_left_out() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        let f = m.function("dx.op.synthetic", fty, Some(Attr::ReadNone), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let (b0, e1, b2, e2, j, e3, k) = (
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+        );
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let c = m.cmp(b0, pred::EQ, zero, one);
+        m.terminate(b0, Term::CondBr(c, e1, b2));
+        m.terminate(e1, Term::Br(j));
+        let x = m.call(b2, f, vec![zero, one]);
+        m.terminate(b2, Term::Br(e2));
+        m.terminate(e2, Term::Br(j));
+        let p = m.phi(j, i32t);
+        m.set_phi(p, vec![(zero, e1), (x, e2)]);
+        // j also reaches k directly: its edge block on the other side stays
+        m.terminate(j, Term::CondBr(c, e3, k));
+        m.terminate(e3, Term::Br(k));
+        let q = m.phi(k, i32t);
+        m.set_phi(q, vec![(p, e3), (one, j)]);
+        let _ = m.call(k, f, vec![q, p]);
+        m.terminate(k, Term::Ret);
+        m.skip_empty_edges();
+        assert!(matches!(m.blocks[b0].term, Some(Term::CondBr(_, t, f)) if t == j && f == b2));
+        assert!(matches!(m.blocks[b2].term, Some(Term::Br(t)) if t == j));
+        let V::Inst(pi) = p else { unreachable!() };
+        let Op::Phi(inc) = &m.insts[pi as usize].op else { panic!() };
+        assert_eq!(inc.iter().map(|&(_, b)| b).collect::<Vec<_>>(), [b0, b2]);
+        assert!(matches!(m.blocks[j].term, Some(Term::CondBr(_, t, f)) if t == e3 && f == k));
+        assert!(matches!(m.blocks[e3].term, Some(Term::Br(t)) if t == k));
+        let _ = m.write();
+    }
+
 
     #[test]
     fn only_a_proven_user_buffer_can_supply_uniform_guest_addresses() {

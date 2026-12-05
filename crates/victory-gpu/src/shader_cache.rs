@@ -139,6 +139,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::reuse_guest_pages() {
             bytes.extend_from_slice(b"reuse guest page lookup within aligned bands");
         }
+        if victory_shader::emit::join_edges() {
+            bytes.extend_from_slice(b"empty edge elimination v1\0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
