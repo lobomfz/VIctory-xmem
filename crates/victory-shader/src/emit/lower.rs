@@ -443,6 +443,17 @@ fn ordered_section(p: &Program) -> HashSet<Site> {
 
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
+/// A normal power-of-two half scales a normal input exactly when the
+/// resulting exponent remains normal. No rounding-mode assumption needed.
+fn exact_half_scale_bounds(bits: u16) -> Option<(u32, u32)> {
+    let exponent = i32::from((bits >> 10) & 31);
+    if bits & 0x03ff != 0 || !(1..=30).contains(&exponent) {
+        return None;
+    }
+    let shift = exponent - 15;
+    Some(((1 - shift).max(1) as u32, (30 - shift).min(30) as u32))
+}
+
 fn inline_f16(c: u8) -> u32 {
     [
         0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118,
@@ -15470,9 +15481,22 @@ impl<'a> Lower<'a> {
         for high in [false, true] {
             let c = self.cur;
             let mut xs = Vec::with_capacity(2);
-            let mut wide = Vec::with_capacity(2);
+            let mut source_bits = Vec::with_capacity(2);
+            let mut scale = None;
             for k in 0..2 {
                 let sel = ((if high { v.opsel_hi } else { v.opsel }) >> k & 1) != 0;
+                if op == "mul_f16" {
+                    let literal = match v.src.get(k) {
+                        Some(&Operand::Const(code @ 240..=248)) => Some(inline_f16(code)),
+                        Some(&Operand::Literal(bits)) => Some(bits),
+                        _ => None,
+                    };
+                    if let Some((lo, hi)) = literal.and_then(|bits| {
+                        exact_half_scale_bounds((bits >> (if sel { 16 } else { 0 })) as u16)
+                    }) {
+                        scale = Some((1 - k, lo, hi));
+                    }
+                }
                 let cached = match v.src.get(k) {
                     Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg))
                         .and_then(|value| self.native_halves.get(&value))
@@ -15493,25 +15517,49 @@ impl<'a> Lower<'a> {
                     }
                 };
                 xs.push(h);
-                wide.push(self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[bits]));
+                source_bits.push(bits);
             }
             let h = self.s.m.bin(c, bin, xs[0], xs[1]);
             let narrow = self.s.m.cast(c, Cast::Bitcast, h, i16t);
             let native = self.s.m.cast(c, Cast::ZExt, narrow, i32t);
-            let full = self.s.m.bin(c, bin, wide[0], wide[1]);
-            let widened = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[native]);
-            let exact = self.s.m.cmp(c, pred::OEQ, full, widened);
-            let exp_mask = self.s.m.i32(0x7c00);
-            let zero = self.s.m.i32(0);
-            let exp = self.s.m.bin(c, Bin::And, native, exp_mask);
-            let nonzero = self.s.m.cmp(c, pred::NE, exp, zero);
-            let finite = self.s.m.cmp(c, pred::NE, exp, exp_mask);
-            let normal = self.s.m.bin(c, Bin::And, nonzero, finite);
-            let safe = self.s.m.bin(c, Bin::And, normal, exact);
+            // The scale proof avoids widening and recomputing the normal result.
+            // Every exceptional/out-of-range input follows the original conversion.
+            let (safe, full) = if let Some((other, low, high)) = scale {
+                let shift = self.s.m.i32(10);
+                let exponent = self.s.m.bin(c, Bin::LShr, source_bits[other], shift);
+                let mask = self.s.m.i32(31);
+                let exponent = self.s.m.bin(c, Bin::And, exponent, mask);
+                let lo = self.s.m.i32(low);
+                let hi = self.s.m.i32(high);
+                let above = self.s.m.cmp(c, pred::IUGE, exponent, lo);
+                let below = self.s.m.cmp(c, pred::IULE, exponent, hi);
+                (self.s.m.bin(c, Bin::And, above, below), None)
+            } else {
+                let a = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[source_bits[0]]);
+                let b = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[source_bits[1]]);
+                let full = self.s.m.bin(c, bin, a, b);
+                let widened = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[native]);
+                let exact = self.s.m.cmp(c, pred::OEQ, full, widened);
+                let exp_mask = self.s.m.i32(0x7c00);
+                let zero = self.s.m.i32(0);
+                let exp = self.s.m.bin(c, Bin::And, native, exp_mask);
+                let nonzero = self.s.m.cmp(c, pred::NE, exp, zero);
+                let finite = self.s.m.cmp(c, pred::NE, exp, exp_mask);
+                let normal = self.s.m.bin(c, Bin::And, nonzero, finite);
+                (self.s.m.bin(c, Bin::And, normal, exact), Some(full))
+            };
             let yes = self.s.m.bool(true);
             let fallback = self.s.m.bin(c, Bin::Xor, safe, yes);
             let at = self.begin_guarded(Some(fallback));
             let c = self.cur;
+            let full = match full {
+                Some(full) => full,
+                None => {
+                    let a = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[source_bits[0]]);
+                    let b = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[source_bits[1]]);
+                    self.s.m.bin(c, bin, a, b)
+                }
+            };
             let legacy = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[full]);
             let mask = self.s.m.i32(0xffff);
             let legacy = self.s.m.bin(c, Bin::And, legacy, mask);
@@ -21928,5 +21976,23 @@ mod tests {
             0x7E04028B, 0xD5010001, 0x00120480, 0x34060082, 0xE0701000, 0x80020103, 0xBF810000,
         ];
         lower_cs(CNDMASK_SCALAR_CONST, [64, 1, 1], false).unwrap();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn exact_half_scale_normal_exponent_proof() {
+    for exponent in 1u16..=30 {
+        for sign in [0, 0x8000] {
+            let (lo, hi) = exact_half_scale_bounds(sign | (exponent << 10)).unwrap();
+            for input in 0u32..=31 {
+                let result = input as i32 + i32::from(exponent) - 15;
+                assert_eq!((lo..=hi).contains(&input),
+                    (1..=30).contains(&input) && (1..=30).contains(&result));
+            }
+        }
+    }
+    for bits in [0, 1, 0x8000, 0x7c00, 0xfc00, 0x7e00, 0x3c01] {
+        assert!(exact_half_scale_bounds(bits).is_none());
     }
 }

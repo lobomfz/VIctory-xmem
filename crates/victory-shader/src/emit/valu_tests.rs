@@ -348,6 +348,7 @@ fn native_packed_fp16_multiply_exceptional_and_join() {
     let mul = [0xcc104000, 0x1a020501];
     let add = [0xcc0f4000, 0x1a020501];
     let mixed = [mul[0], mul[1], add[0], 0x1a020500];
+    let scale = [mul[0], (mul[1] & !0x1ff) | 244];
     let join = [
         add[0], add[1],
         0xbf06_0302, // s_cmp_eq_u32 s2, s3
@@ -377,7 +378,7 @@ fn native_packed_fp16_multiply_exceptional_and_join() {
         [0x3c00_3c00, 0x4000_4000, 1, 1],
     ];
     for (name, body) in [("mul", mul.as_slice()), ("add", add.as_slice()),
-        ("mixed", mixed.as_slice()), ("join", join.as_slice())] {
+        ("mixed", mixed.as_slice()), ("join", join.as_slice()), ("scale", scale.as_slice())] {
         let base = build(body, false, true);
         let native = build(body, true, true);
         let refused = build(body, true, false);
