@@ -69,8 +69,10 @@ def paired_evidence(report, row, base, candidate):
 		return 'workload identities or counts differ',None
 	if base.get('is_gpu')!=row.get('is_gpu'):
 		return 'workload GPU scope differs',None
-	n=report.get('rounds')
-	if type(n) is not int or not 1<=n<=1024 or report.get('interleaved') is not True or report.get('schedule')!=['A','B','B','A']*n:
+	runs=report.get('rounds')
+	# Rust reports runs per arm, not complete four-run blocks.
+	n=runs//2 if type(runs) is int and runs%2==0 else 0
+	if not 1<=n<=1024 or report.get('interleaved') is not True or report.get('schedule')!=['A','B','B','A']*n:
 		return 'missing complete ABBA schedule',None
 	medians=[]
 	for arm in (base,candidate):
@@ -391,7 +393,7 @@ def run_pr_inner(a,root,out,deadline,state,env=None):
 	valid=standard_code==0 and standard_verdict=='comparable'
 	state.update(status='complete' if valid else 'standard_failed',standard_exit_code=standard_code,standard=standard,standard_verdict=standard_verdict)
 	atomic_json(out/'ai-summary.json',state)
-	if valid and standard.get('interleaved') is True and (standard.get('rounds') or 0) >= 4:
+	if valid and standard.get('interleaved') is True and (standard.get('rounds') or 0) >= 8:
 		(out/'pr-comment.md').write_text(public_comment(standard),encoding='utf-8')
 	print(out/'ai-summary.json')
 	return standard_code or (0 if valid else 1)
@@ -408,7 +410,7 @@ def presentation_rows(r):
 def public_comment(r):
 	def clean(v): return verdict.markdown_cell(v if v is not None else '—')
 	decision=r.get('verdict') or verdict.pr_verdict(r)
-	lines=['## Synthetic benchmark results','',f'**{clean(decision["headline"])}**','',f'Base `{clean(r["base_sha"])}` → candidate `{clean(r["head_sha"])}`.',f'Host: {clean(r["host"].get("os"))} / {clean(r["host"].get("arch"))}; {clean(r["host"].get("cpu_model"))}; GPU: {clean(r["host"].get("gpu_device"))}.','',f'Completed comparison blocks: {r["rounds"]}; coverage: {clean(r["coverage"].get("status"))}.',f'Counts: {clean(decision["counts"])}.',f'Baseline switches: {clean(r.get("base_env",[]))}; candidate switches: {clean(r.get("candidate_env",[]))}.',f'Driver: {clean(r["host"].get("driver_info"))}; fixed ABBA schedule (possible position bias).','', '| Workload | Scope | Base (ms) | Candidate (ms) | Change | 95% CI | Equivalence | Verdict |','|---|---|---:|---:|---:|---|---|---|']
+	lines=['## Synthetic benchmark results','',f'**{clean(decision["headline"])}**','',f'Base `{clean(r["base_sha"])}` → candidate `{clean(r["head_sha"])}`.',f'Host: {clean(r["host"].get("os"))} / {clean(r["host"].get("arch"))}; {clean(r["host"].get("cpu_model"))}; GPU: {clean(r["host"].get("gpu_device"))}.','',f'Completed comparison blocks: {len(r["schedule"])//4}; coverage: {clean(r["coverage"].get("status"))}.',f'Counts: {clean(decision["counts"])}.',f'Baseline switches: {clean(r.get("base_env",[]))}; candidate switches: {clean(r.get("candidate_env",[]))}.',f'Driver: {clean(r["host"].get("driver_info"))}; fixed ABBA schedule (possible position bias).','', '| Workload | Scope | Base (ms) | Candidate (ms) | Change | 95% CI | Equivalence | Verdict |','|---|---|---:|---:|---:|---|---|---|']
 	lines.extend('| '+' | '.join(map(clean,row))+' |' for row in presentation_rows(r))
 	if note:=portable_note(r):lines+=['',clean(note)]
 	lines+=['','Negative duration changes are faster. No detected difference is not proof of equivalence. Synthetic benchmark only; no gameplay FPS inference. Review flags, coverage and oracle limits before posting.','']
@@ -417,7 +419,7 @@ def public_comment(r):
 
 def write_review_report(r,folder):
 	d=r['verdict']
-	meta=[f'Base {r["base_sha"]} → candidate {r["head_sha"]}',f'{r["host"].get("os")} / {r["host"].get("arch")} • {r["host"].get("cpu_model")} • {r["host"].get("gpu_device")}',f'Coverage: {r["coverage"].get("status")} • paired blocks: {r["rounds"]}',str(d['counts']),f'Baseline switches: {r.get("base_env",[])}; candidate switches: {r.get("candidate_env",[])}',f'Driver: {r["host"].get("driver_info")} • fixed ABBA schedule']
+	meta=[f'Base {r["base_sha"]} → candidate {r["head_sha"]}',f'{r["host"].get("os")} / {r["host"].get("arch")} • {r["host"].get("cpu_model")} • {r["host"].get("gpu_device")}',f'Coverage: {r["coverage"].get("status")} • paired blocks: {len(r["schedule"])//4}',str(d['counts']),f'Baseline switches: {r.get("base_env",[])}; candidate switches: {r.get("candidate_env",[])}',f'Driver: {r["host"].get("driver_info")} • fixed ABBA schedule']
 	if note:=portable_note(r):meta.append(note)
 	Path(folder,'review.html').write_text(verdict.render_html('PR benchmark review',d['headline'],meta,['Workload','Scope','Base (ms)','Candidate (ms)','Change','95% CI','Equivalence','Verdict'],presentation_rows(r),['Negative duration changes are faster. Structurally valid but semantically unverified results are not confirmed wins.','Synthetic workloads only; no gameplay FPS inference. See the original report.html and results.json for full evidence.']),encoding='utf-8')
 

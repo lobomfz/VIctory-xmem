@@ -25,7 +25,7 @@ def raw(rows,coverage='Verified',rounds=4,base_extra=None,cand_extra=None):
 	def make_bench(r,side,extra):
 		value=1 if side=='baseline' else 1+r['change_pct']/100
 		return {'name':r['name'],'extra':extra or {},'status':'passed','correctness_ok':True,'correctness_digest':'mock-digest','workload_version':1,'seed':'322','is_gpu':r['is_gpu'],'warmup_iters':1,'measured_iters':2*rounds,'run_medians_ms':[value]*(2*rounds),'samples_ms':[value]*(2*rounds)}
-	return {'compatible':True,'rounds':rounds,'interleaved':True,'schedule':['A','B','B','A']*rounds,'coverage':{'status':coverage},'pr_info':{'number':469,'base_sha':'a'*40,'head_sha':'b'*40},'deltas':rows,'baseline':{'profile':'standard','environment':env,'benchmarks':[make_bench(r,'baseline',base_extra) for r in rows]},'candidate':{'profile':'standard','environment':{**env,'git_commit':'b'*40},'benchmarks':[make_bench(r,'candidate',cand_extra) for r in rows]}}
+	return {'compatible':True,'rounds':2*rounds,'interleaved':True,'schedule':['A','B','B','A']*rounds,'coverage':{'status':coverage},'pr_info':{'number':469,'base_sha':'a'*40,'head_sha':'b'*40},'deltas':rows,'baseline':{'profile':'standard','environment':env,'benchmarks':[make_bench(r,'baseline',base_extra) for r in rows]},'candidate':{'profile':'standard','environment':{**env,'git_commit':'b'*40},'benchmarks':[make_bench(r,'candidate',cand_extra) for r in rows]}}
 
 
 class V4Tests(unittest.TestCase):
@@ -44,6 +44,17 @@ class V4Tests(unittest.TestCase):
 	def test_unverified_semantics_never_confirmed_win(self):
 		r=auto_pr.compact(raw([row(eq='struct_valid_unverified')]));self.assertEqual(r['verdict']['status'],'inconclusive')
 		r=auto_pr.compact(raw([row(eq='diverged')]));self.assertEqual(r['verdict']['status'],'failed')
+
+	def test_runs_per_arm_matches_rust_schedule(self):
+		r=raw([row()])
+		self.assertEqual(r['rounds'],8)
+		self.assertIsNone(auto_pr.compact(r)['rows'][0]['review_gate'])
+		for wrong in (4,7,9,16):
+			r['rounds']=wrong
+			self.assertIn('schedule',auto_pr.compact(r)['rows'][0]['review_gate'])
+		r=raw([row()],rounds=1)
+		self.assertEqual(r['rounds'],2)
+		self.assertIn('fewer than four',auto_pr.compact(r)['rows'][0]['review_gate'])
 
 	def test_quick_no_confirmed_win(self):
 		self.assertEqual(auto_pr.compact(raw([row()],rounds=1))['verdict']['status'],'inconclusive')
