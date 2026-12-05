@@ -130,9 +130,6 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-        if victory_shader::emit::native_fp16() {
-            bytes.extend_from_slice(b"experimental packed native fp16 v1");
-        }
         if victory_shader::emit::uniform_guest_loads() {
             bytes.extend_from_slice(b"uniform guest scalar load handles");
         }
@@ -143,6 +140,9 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    if victory_shader::emit::native_fp16() {
+        hash.update(b"experimental packed native fp16 v2 capable");
+    }
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
