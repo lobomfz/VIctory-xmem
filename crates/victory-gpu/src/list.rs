@@ -271,15 +271,32 @@ fn detach_host(list: &mut List) -> Option<crate::host::HostList> {
     }
 }
 
+#[cfg(all(windows, test))]
+thread_local! {
+    static TEST_BATCH_RECYCLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_RECYCLE_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(windows)]
+fn batch_recycle_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BATCH_RECYCLE.get() { return on; }
+    static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BATCH.get_or_init(|| std::env::var_os("VICTORY_BATCH_LIST_RECYCLE").is_some_and(|v| v == "1"))
+}
+#[cfg(windows)]
+fn recycle_lock() -> std::sync::MutexGuard<'static, (Vec<Idle>, u64)> {
+    #[cfg(test)]
+    TEST_RECYCLE_LOCKS.set(TEST_RECYCLE_LOCKS.get() + 1);
+    IDLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
 /// kept for [`fresh_list`].
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if lists.len() >= 4
-        && *BATCH.get_or_init(|| std::env::var_os("VICTORY_BATCH_LIST_RECYCLE").is_some_and(|v| v == "1"))
+    if lists.len() >= 16 && ran.len() >= 16 && batch_recycle_enabled()
     {
         recycle_batch(lists, ran);
         return;
@@ -297,7 +314,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         drop(_state);
         drop(_uploads);
         if !ran.contains(&i)
-            || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0
+            || recycle_lock().0.len() >= IDLE_MOST.0
         {
             continue;
         }
@@ -308,7 +325,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // Idle lists are kept with the command memory they hold
         // (`crate::host::keep_host_buffers`), but past the card's budget.
         let age_trim = !crate::host::keep_host_buffers() || crate::host::card_over_budget_lately();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = recycle_lock();
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
@@ -351,15 +368,19 @@ fn recycle_room(count: usize, held: u64, bytes: u64, limit: (usize, u64)) -> boo
 // fence-completion, reset and idle-age rules. No asynchronous COM reaper.
 #[cfg(windows)]
 fn recycle_batch(lists: Vec<Detached>, ran: &[usize]) {
-    let mask = recycle_mask(lists.len(), ran);
-    let initial = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+    // Most retirements are small enough for a register-sized mask.
+    let small = if lists.len() <= 64 {
+        Some(ran.iter().filter(|&&i| i < lists.len()).fold(0u64, |mask, &i| mask | (1u64 << i)))
+    } else { None };
+    let large = small.is_none().then(|| recycle_mask(lists.len(), ran));
+    let initial = recycle_lock().0.len();
     let mut pending = Vec::with_capacity(lists.len().min(IDLE_MOST.0.saturating_sub(initial)));
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // Release exactly as in the original path, including unsubmitted
         // lists. Never reset a list not confirmed as executed.
         drop(_state);
         drop(_uploads);
-        if !mask[i] || pending.len() >= IDLE_MOST.0.saturating_sub(initial) {
+        if !small.map_or_else(|| large.as_ref().unwrap()[i], |mask| mask & (1u64 << i) != 0) || pending.len() >= IDLE_MOST.0.saturating_sub(initial) {
             continue;
         }
         // Host work and resource destruction stay outside the pool lock.
@@ -372,7 +393,7 @@ fn recycle_batch(lists: Vec<Detached>, ran: &[usize]) {
     let mut rejected = Vec::new();
     let mut gone = Vec::new();
     {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = recycle_lock();
         let now = crate::host::now_ms();
         let mut inserted = false;
         for (host, bytes) in pending {
@@ -2740,6 +2761,67 @@ mod tests {
         }
         assert_eq!(idle_pool().0,0);
         println!("RECYCLE_EXACT completed={} reused={}",ran.len(),reused.len());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "isolated real D3D12 command-list timing"]
+    fn recycle_batch_paired_production_cost() {
+        let host = crate::host::host().expect("selected D3D12 host");
+        let run = |n: usize, enabled: bool| {
+            assert_eq!(idle_pool().0,0);
+            TEST_BATCH_RECYCLE.set(Some(enabled));
+            let started=std::time::Instant::now();
+            let mut lists=Vec::new();
+            let mut targets=Vec::new();
+            for i in 0..n {
+                let list=host.new_list().expect("list");
+                let (src,offset,data)=list.scratch_at(4).expect("scratch");
+                let (dst,out)=host.shared_buffer(4).expect("destination");
+                unsafe {
+                    data.cast::<u32>().write(i as u32+1);
+                    out.cast::<u32>().write(0);
+                    list.list.CopyBufferRegion(&dst,0,&src,offset,4);
+                }
+                drop(src);
+                list.close();
+                targets.push((dst,out));
+                lists.push(Detached {host:list,_uploads:Vec::new(),_state:crate::draw::State::default()});
+            }
+            let record=started.elapsed().as_nanos();
+            let ran:Vec<_>=(0..n).collect();
+            let runs:Vec<_>=lists.iter().map(Detached::host).collect();
+            let started=std::time::Instant::now();
+            host.execute(&runs);
+            let submit=started.elapsed().as_nanos();
+            drop(runs);
+            TEST_RECYCLE_LOCKS.set(0);
+            let started=std::time::Instant::now();
+            recycle(lists,&ran);
+            let recycle_ns=started.elapsed().as_nanos();
+            let locks=TEST_RECYCLE_LOCKS.get();
+            assert_eq!(locks, if enabled && n>=16 {2} else {2*n});
+            assert_eq!(idle_pool().0,n as u64);
+            for (i,(_,p)) in targets.iter().enumerate() {
+                assert_eq!(unsafe {p.cast::<u32>().read_volatile()},i as u32+1);
+            }
+            let started=std::time::Instant::now();
+            let reused:Vec<_>=(0..n).map(|_|fresh_list().expect("reused")).collect();
+            let reuse=started.elapsed().as_nanos();
+            assert_eq!(idle_pool().0,0);
+            drop(reused);
+            (record,submit,recycle_ns,reuse,locks)
+        };
+        for n in [1,4,16,32] {
+            for enabled in [false,true] {let _=run(n,enabled);}
+            for block in 0..8 {
+                for enabled in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let (record,submit,recycle,reuse,locks)=run(n,enabled);
+                    println!("RECYCLE_PAIRED n={n} block={block} enabled={enabled} record_ns={record} submit_ns={submit} recycle_ns={recycle} reuse_ns={reuse} locks={locks}");
+                }
+            }
+        }
+        TEST_BATCH_RECYCLE.set(None);
     }
 
     use crate::object::slot;
