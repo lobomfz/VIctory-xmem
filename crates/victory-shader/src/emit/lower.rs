@@ -15959,10 +15959,14 @@ impl<'a> Lower<'a> {
                 // For a literal full half-mask, the count is a clamped
                 // console lane, not a population count. Mesh thread IDs
                 // retain guest lane numbering even with a different host wave.
-                if self.s.mesh.is_some() && wave64 && super::mesh_lane_count64()
+                let eligible_mesh_count64 = self.s.mesh.is_some() && wave64
                     && self.src0.is_none()
-                    && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))))
-                {
+                    && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))));
+                #[cfg(feature = "diagnostics")]
+                if self.s.mesh.is_some() && wave64 {
+                    super::note_mesh_lane_count64(eligible_mesh_count64);
+                }
+                if eligible_mesh_count64 && super::mesh_lane_count64() {
                     let lane=self.console_lane();
                     let k32=k(self,32);
                     let low=self.s.m.cmp(c,pred::IULT,lane,k32);
