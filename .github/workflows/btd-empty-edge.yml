@@ -35,7 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p victory-shader --lib empty_edge_incremental_paired_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee incremental.txt
-          test "$(grep -c '^EMPTY_EDGE_INCREMENTAL shape=' incremental.txt)" -eq 256
+          test "$(grep -c 'EMPTY_EDGE_INCREMENTAL shape=' incremental.txt)" -eq 256
           python - <<'PY'
           import re, statistics, os
           rows={}
