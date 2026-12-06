@@ -2790,8 +2790,8 @@ mod tests {
         if depth_case == 0 {
             words.push(0x7E0C_02F0);
         } else if depth_case == 3 {
-            // z = x bit - 0.5: partly visible triangle crosses the near plane.
-            words.extend([0x060C_04FF,(-0.5f32).to_bits()]);
+            // z = x bit - 0.25: near plane crosses the center of the target.
+            words.extend([0x060C_04FF,(-0.25f32).to_bits()]);
         } else {
             let z = match depth_case {
                 1 => -0.5f32, 2 => 1.5, 4 => 0.0, 5 => 1.0,
