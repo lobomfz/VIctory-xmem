@@ -24,15 +24,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Exact nested WARP dispatch and compiler input export
+      - name: Exact pressure-heavy WARP dispatch and compiler input export
         shell: bash
         run: |
           set -euo pipefail
-          export VICTORY_LICM_EXPORT_DIR="$PWD/licm-dxil"
-          cargo test --locked -p victory-shader --lib natural_loop_nested_native_execution -- --ignored --nocapture --test-threads=1 2>&1 | tee licm-native.txt
-          test "$(grep -c 'LICM_NESTED block=' licm-native.txt)" -eq 8
-          test -s licm-dxil/nested-licm-on.dxil
-          test -s licm-dxil/nested-licm-off.dxil
+          export VICTORY_LICM_EXPORT_DIR="$(cygpath -w "$PWD/licm-dxil")"
+          cargo test --locked -p victory-shader --lib natural_loop_pressure_native_execution -- --ignored --nocapture --test-threads=1 2>&1 | tee licm-native.txt
+          test "$(grep -c 'LICM_PRESSURE block=' licm-native.txt)" -eq 8
+          test -s licm-dxil/pressure-licm-1.dxil
+          test -s licm-dxil/pressure-licm-0.dxil
       - uses: actions/upload-artifact@v4
         if: always()
         with:
