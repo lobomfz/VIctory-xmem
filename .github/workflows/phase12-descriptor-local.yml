@@ -44,8 +44,19 @@ jobs:
           cargo test --locked -p victory-shader --lib scalar_buffer_loads_read_the_same_dwords_one_call_or_four -- --nocapture --test-threads=1 2>&1 | tee parity.txt
           grep -Eq 'test result: ok\. 1 passed' parity.txt
           if grep -Ei 'no software adapter|dispatch is skipped' parity.txt; then exit 1; fi
+      - name: Descriptor pressure multi-block export
+        shell: bash
+        run: |
+          set -euo pipefail
+          export VICTORY_DESCRIPTOR_EXPORT="$(cygpath -w "$PWD/descriptor-export")"
+          cargo test --locked -p victory-shader --lib descriptor_pressure_multiblock_exact -- --nocapture --test-threads=1 2>&1 | tee pressure.txt
+          test "$(grep -c 'DESCRIPTOR_PRESSURE_EXACT .*oracle=exact' pressure.txt)" = 6
+          test -s descriptor-export/descriptor-pressure.dxil
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: descriptor-opt-${{ matrix.opt }}
-          path: parity.txt
+          path: |
+            parity.txt
+            pressure.txt
+            descriptor-export/
