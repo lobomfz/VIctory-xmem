@@ -1908,6 +1908,9 @@ fn linear_stream_bytes(
     Some(bytes)
 }
 
+#[cfg(test)]
+static LINEAR_REFRESH_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Staging {
     fn stream_linear_watched(&self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1923,6 +1926,8 @@ impl Staging {
         crate::host::copy_mapped(self.data, self.memory, bytes, false);
         self.dirty_levels.store(u32::MAX, std::sync::atomic::Ordering::Release);
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(test)]
+        LINEAR_REFRESH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
             static STREAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3616,4 +3621,116 @@ fn linear_texture_stream_exact() {
             }
         }
     }
+}
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "isolated native watched staging refresh and real texture readback"]
+fn linear_stream_production_refresh_exact() {
+    use std::sync::atomic::Ordering::{Relaxed, Acquire};
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, MEM_DECOMMIT, PAGE_READWRITE};
+    let host = host().expect("selected D3D12 host");
+    let enabled = std::env::var("VICTORY_LINEAR_TEXTURE_STREAM").as_deref() == Ok("1");
+    let (width,height) = (256u32,256u32);
+    let layout = Layout::new(&Desc {dimension:Dimension::Tex2d,width,height,depth:1,mips:1,element_bytes:4,block:1,samples:1,swizzle:Swizzle::LINEAR}).unwrap();
+    let size = layout.size as usize;
+    let memory = unsafe { VirtualAlloc(std::ptr::null(),size,MEM_COMMIT | MEM_RESERVE | 0x0020_0000,PAGE_READWRITE) }.cast::<u8>();
+    assert!(!memory.is_null());
+    let mut expected = vec![0x31u8;size];
+    unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(),memory,size); }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width:u64::from(width), Height:height,
+        DepthOrArraySize:1, MipLevels:1, Format:DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc:windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count:1, Quality:0 },
+        Layout:D3D12_TEXTURE_LAYOUT_UNKNOWN, ..Default::default()
+    };
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut rows = 0;
+    let mut total = 0;
+    unsafe { host.device.GetCopyableFootprints(&desc,0,1,0,Some(&mut footprint),Some(&mut rows),None,Some(&mut total)); }
+    assert_eq!(linear_stream_bytes(&layout,&footprint,rows,size,total),Some(size));
+    let make = || {
+        let (buffer,data)=host.texture_staging(total).unwrap();
+        STAGED[0].fetch_add(1,Relaxed);
+        STAGED[1].fetch_add(total,Relaxed);
+        Staging {
+            buffer,base:0,_piece:None,data,from_recheck:Default::default(),
+            footprints:vec![footprint],rows:vec![rows],layout:layout.clone(),
+            mips:1,first:0,level0:0,read:size,serial:1,holds:Arc::new(Mutex::new(None)),
+            once:Default::default(),bytes:total,shape:[0;4],memory,last:Mutex::default(),
+            dirty:true.into(),dirty_levels:u32::MAX.into(),uploaded:Default::default(),
+            used:Default::default(),expected:Default::default(),
+        }
+    };
+    // Two independent replicas of the same watched address must both observe
+    // writes even after the first refresh consumes the kernel's write-watch.
+    let stages=[make(),make()];
+    let heap=D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,CreationNodeMask:1,VisibleNodeMask:1,..Default::default()};
+    let targets:Vec<_>=(0..2).map(|_| {
+        let mut texture:Option<ID3D12Resource>=None;
+        unsafe {host.device.CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,None,&mut texture).unwrap();}
+        (texture.unwrap(),host.shared_buffer(total).unwrap())
+    }).collect();
+    let placed=|b:&ID3D12Resource|D3D12_TEXTURE_COPY_LOCATION{
+        pResource:unsafe{std::mem::transmute_copy(b)},Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:footprint},
+    };
+    let start=LINEAR_REFRESH_HITS.load(Relaxed);
+    for pass in 0..6 {
+        let changed=pass==0 || pass==2 || pass==4;
+        if pass==2 || pass==4 {
+            let at=if pass==2 {17} else {size-1};
+            expected[at]^=0x77;
+            unsafe {memory.add(at).write(expected[at]);}
+        }
+        let mut lists=Vec::new();
+        for index in 0..2 {
+            let stage=&stages[index];
+            let bytes=stage.refresh_timed();
+            assert_eq!(bytes,if changed {size} else {0},"pass {pass} replica {index}");
+            assert_eq!(stage.dirty.load(Acquire),changed);
+            assert_eq!(claim_upload(&stage.uploaded,&stage.dirty).is_some(),changed);
+            if !changed {continue;}
+            let (texture,(readback,_))=&targets[index];
+            let sub=D3D12_TEXTURE_COPY_LOCATION{
+                pResource:unsafe{std::mem::transmute_copy(texture)},Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0},
+            };
+            let list=host.new_list().unwrap();
+            unsafe {
+                list.list.CopyTextureRegion(&sub,0,0,0,&placed(&stage.buffer),None);
+                list.list.ResourceBarrier(&[crate::host::transition(texture,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyTextureRegion(&placed(readback),0,0,0,&sub,None);
+                list.list.ResourceBarrier(&[crate::host::transition(texture,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            list.close();
+            lists.push(list);
+        }
+        if changed {
+            host.execute(&lists.iter().map(|l| &**l).collect::<Vec<_>>());
+            for (_,(_,out)) in &targets {
+                assert_eq!(unsafe{std::slice::from_raw_parts(out.cast::<u8>(),size)},expected);
+            }
+        }
+        println!("LINEAR_PRODUCTION pass={pass} enabled={enabled} changed={changed} oracle=exact");
+    }
+    assert_eq!(LINEAR_REFRESH_HITS.load(Relaxed)-start,if enabled {6} else {0});
+    // Exercise the same fault-tolerant source copy with an unmapped tail.
+    // The kernel watch path can refuse this range, so test the copy itself
+    // separately rather than assert it remains eligible for write-watch.
+    assert_ne!(unsafe{VirtualFree(memory.add(size/2).cast(),size/2,MEM_DECOMMIT)},0);
+    expected[size/2..].fill(0);
+    let mut reference=vec![0xA5;size];
+    crate::host::copy_mapped(reference.as_mut_ptr(),memory,size,false);
+    assert_eq!(reference,expected);
+    if enabled {
+        assert!(stages[0].stream_linear_watched());
+        assert_eq!(unsafe{std::slice::from_raw_parts(stages[0].data,size)},reference);
+    }
+    drop(stages);
+    assert_ne!(unsafe{VirtualFree(memory.cast(),0,MEM_RELEASE)},0);
+    println!("LINEAR_PRODUCTION_FAULT enabled={enabled} oracle=exact");
 }
