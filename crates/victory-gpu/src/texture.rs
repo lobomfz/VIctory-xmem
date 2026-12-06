@@ -1879,7 +1879,59 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     }
 }
 
+/// A single tightly packed linear subresource can be copied straight into
+/// the final upload footprint, without a temporary title-memory snapshot.
+/// Restrict this to the write-watch path; guarded/aliased pages still use
+/// the existing independent hash audit.
+fn linear_stream_bytes(
+    layout: &victory_formats::texture::Layout,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    read: usize,
+    capacity: u64,
+) -> Option<usize> {
+    use victory_formats::texture::{Dimension, Swizzle};
+    let d = &layout.desc;
+    if d.swizzle != Swizzle::LINEAR || d.dimension != Dimension::Tex2d
+        || d.samples != 1 || d.depth != 1 || d.mips != 1 || layout.slices != 1
+        || footprint.Footprint.Depth != 1 || footprint.Offset != 0
+    { return None; }
+    let m = layout.mips.first()?;
+    let row = m.width.checked_mul(d.element_bytes)?;
+    let bytes = (row as usize).checked_mul(rows as usize)?;
+    if m.offset != 0 || m.tail.is_some() || m.depth != 1
+        || m.pitch != m.width || m.rows != m.height || rows != m.height
+        || footprint.Footprint.RowPitch != row
+        || bytes == 0 || bytes != read || bytes as u64 != layout.size
+        || bytes as u64 > capacity
+    { return None; }
+    Some(bytes)
+}
+
 impl Staging {
+    fn stream_linear_watched(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("VICTORY_LINEAR_TEXTURE_STREAM").as_deref() == Ok("1"))
+            || self.first != 0 || self.level0 != 0
+            || self.footprints.len() != 1 || self.rows.len() != 1
+        { return false; }
+        let Some(bytes) = linear_stream_bytes(&self.layout, &self.footprints[0], self.rows[0], self.read, self.bytes) else {
+            return false;
+        };
+        // Same fault-tolerant source copy as the original watched path.
+        // The entire tightly packed staging footprint is initialized.
+        crate::host::copy_mapped(self.data, self.memory, bytes, false);
+        self.dirty_levels.store(u32::MAX, std::sync::atomic::Ordering::Release);
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(feature = "diagnostics")]
+        {
+            static STREAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = STREAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() { tracing::info!(n, bytes, "linear texture streamed directly to upload footprint"); }
+        }
+        true
+    }
+
     fn refresh_levels(&self, last: &mut Last, written: &[(usize, u64)], previous: u64) -> Levels {
         use std::sync::atomic::Ordering::Relaxed;
         if self.layout.slices != 1
@@ -2075,10 +2127,12 @@ impl Staging {
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
-            with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
-            });
+            if !self.stream_linear_watched() {
+                with_read(size, |read| {
+                    crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                    self.detile(read);
+                });
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
             return size;
@@ -3483,6 +3537,59 @@ mod allocation_costs {
             };
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
+        }
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "isolated D3D12 watched linear texture upload benchmark"]
+fn linear_texture_stream_exact() {
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    use std::time::Instant;
+    let host = host().expect("selected D3D12 host");
+    for (width, height) in [(64u32, 64u32), (256, 256), (1024, 1024)] {
+        let layout = Layout::new(&Desc { dimension:Dimension::Tex2d, width, height, depth:1,
+            mips:1, element_bytes:4, block:1, samples:1, swizzle:Swizzle::LINEAR }).unwrap();
+        let size = layout.size as usize;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset:0,
+            Footprint:D3D12_SUBRESOURCE_FOOTPRINT { Format:DXGI_FORMAT_R8G8B8A8_UNORM,
+                Width:width, Height:height, Depth:1, RowPitch:width*4 } };
+        assert_eq!(linear_stream_bytes(&layout,&footprint,height,size,size as u64),Some(size));
+        assert_eq!(linear_stream_bytes(&layout,&footprint,height,size,size as u64-1),None);
+        let mut bad = footprint;
+        bad.Footprint.RowPitch += 256;
+        assert_eq!(linear_stream_bytes(&layout,&bad,height,size,size as u64),None);
+        let mut padded = footprint;
+        padded.Offset = 512;
+        assert_eq!(linear_stream_bytes(&layout,&padded,height,size,size as u64),None);
+        let source:Vec<u8> = (0..size).map(|i| (i.wrapping_mul(73) ^ (i>>8)) as u8).collect();
+        let (staging, data) = host.texture_staging(size as u64).unwrap();
+        let (readback, out) = host.shared_buffer(size as u64).unwrap();
+        let mut scratch = vec![0u8;size];
+        for block in 0..8 {
+            let order = if block%2==0 {[0,1,1,0]} else {[1,0,0,1]};
+            for (arm, mode) in order.into_iter().enumerate() {
+                unsafe { data.write_bytes(0xA5,size); }
+                let began = Instant::now();
+                if mode==0 {
+                    crate::host::copy_mapped(scratch.as_mut_ptr(),source.as_ptr(),size,false);
+                    layout.detile(&scratch,0,0,unsafe{std::slice::from_raw_parts_mut(data,size)},width as usize*4,size).unwrap();
+                } else {
+                    crate::host::copy_mapped(data,source.as_ptr(),size,false);
+                }
+                let prep_ns = began.elapsed().as_nanos();
+                let list = host.new_list().unwrap();
+                unsafe { list.list.CopyBufferRegion(&readback,0,&staging,0,size as u64); }
+                list.close();
+                host.execute(&[&list]);
+                drop(list);
+                let total_ns = began.elapsed().as_nanos();
+                assert_eq!(unsafe{std::slice::from_raw_parts(out.cast::<u8>(),size)},source);
+                println!("LINEAR_STREAM_EXACT width={width} height={height} block={block} arm={arm} mode={mode} prep_ns={prep_ns} total_ns={total_ns} bytes={size}");
+            }
         }
     }
 }
