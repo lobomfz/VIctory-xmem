@@ -864,7 +864,14 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
-                state: blake3::hash(state.as_bytes()).to_hex().to_string(),
+                state: {
+                    #[cfg(feature = "diagnostics")]
+                    if crate::host::rtstamps::mesh_on() {
+                        blake3::hash(state.as_bytes()).to_hex().to_string()
+                    } else { String::new() }
+                    #[cfg(not(feature = "diagnostics"))]
+                    String::new()
+                },
             });
         }
 

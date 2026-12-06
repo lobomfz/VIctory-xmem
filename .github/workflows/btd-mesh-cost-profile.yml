@@ -15,3 +15,28 @@ jobs:
         env:
           VICTORY_D3D12_WARP: '1'
           VICTORY_MESH_COSTS: '1'
+      - name: Disabled timestamp cost (no ring or allocation)
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_MESH_COSTS: '0'
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib --features diagnostics mesh_timestamp_disabled_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee disabled.txt
+          test "$(grep -c 'MESH_DISABLED_COST .*oracle=exact' disabled.txt)" -eq 32
+      - name: Paired timestamp recording and retirement cost
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_MESH_COSTS: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib --features diagnostics mesh_timestamp_paired_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee enabled.txt
+          test "$(grep -c 'MESH_PROFILE_COST .*oracle=exact' enabled.txt)" -eq 32
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mesh-profiler-overhead
+          path: |
+            disabled.txt
+            enabled.txt

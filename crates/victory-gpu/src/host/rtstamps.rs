@@ -101,6 +101,9 @@ fn ring() -> Option<&'static Ring> {
 
 impl Host {
     fn make_rt_ring(&self, pairs: usize) -> windows::core::Result<Ring> {
+        // Reject unsupported timestamps before allocating or mapping the ring.
+        let frequency = unsafe { self.queue.GetTimestampFrequency()? };
+        if frequency == 0 { return Err(windows::core::Error::empty()); }
         // SAFETY: plain object creation; the mapping holds `pairs` pairs.
         unsafe {
             let mut heap: Option<ID3D12QueryHeap> = None;
@@ -123,7 +126,7 @@ impl Host {
                 heap,
                 back,
                 data: data as usize,
-                ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
+                ticks_per_ms: frequency as f64 / 1000.0,
             })
         }
     }
@@ -430,7 +433,9 @@ pub(crate) fn mesh_before(
     if !mesh_on() {
         return None;
     }
-    let ring = MESH_RING.get_or_init(|| super::host()?.make_rt_ring(MESH_PAIRS).ok()).as_ref()?;
+    let ring = MESH_RING.get_or_init(|| super::host()?.make_rt_ring(MESH_PAIRS)
+        .inspect_err(|e| tracing::warn!(error = %e, "mesh timestamps unavailable"))
+        .ok()).as_ref()?;
     let pair = mesh_costs().lock().unwrap_or_else(|e| e.into_inner()).reserve()?;
     // The pair is not reused until its old recording has been released.
     unsafe {
@@ -469,26 +474,27 @@ pub(crate) fn mesh_line() {
     if top.is_empty() && costs.full == 0 && costs.repeated == 0 && costs.abandoned == 0 && costs.invalid == 0 && costs.key_overflow == 0 {
         return;
     }
-    let total: u64 = top.iter().map(|(_, (_, ticks, _, _))| *ticks).sum();
-    top.sort_unstable_by_key(|(_, (_, ticks, _, _))| std::cmp::Reverse(*ticks));
-    tracing::info!(
-        retired_gpu_ms = total as f64 / ring.ticks_per_ms,
-        pipelines = top.len(), pool_full = costs.full, repeated = costs.repeated,
-        abandoned = costs.abandoned, invalid = costs.invalid, key_overflow = costs.key_overflow,
-        "mesh cost profile: retired single-execution recordings; aggregate GPU intervals, not frame time"
-    );
-    for (rank, (key, (calls, ticks, indirect, requested))) in top.into_iter().take(50).enumerate() {
-        tracing::info!(
-            rank = rank + 1, pipeline = %key, calls, indirect, requested,
-            gpu_ms = ticks as f64 / ring.ticks_per_ms,
-            "mesh cost profile"
-        );
-    }
+    let (full, repeated, abandoned, invalid, key_overflow) = (costs.full, costs.repeated, costs.abandoned, costs.invalid, costs.key_overflow);
     costs.full = 0;
     costs.repeated = 0;
     costs.abandoned = 0;
     costs.invalid = 0;
     costs.key_overflow = 0;
+    drop(costs);
+    let total = top.iter().fold(0u64, |sum, (_, (_, ticks, _, _))| sum.saturating_add(*ticks));
+    top.sort_unstable_by_key(|(_, (_, ticks, _, _))| std::cmp::Reverse(*ticks));
+    tracing::info!(
+        retired_gpu_ms = total as f64 / ring.ticks_per_ms,
+        pipelines = top.len(), pool_full = full, repeated, abandoned, invalid, key_overflow,
+        "mesh cost profile: retired single-execution recordings; aggregate GPU intervals, not frame time"
+    );
+    for (rank, (key, (calls, ticks, indirect, requested))) in top.into_iter().take(50).enumerate() {
+        tracing::info!(
+            rank = rank + 1, pipeline = %key, calls, indirect, requested_groups_or_max_commands = requested,
+            gpu_ms = ticks as f64 / ring.ticks_per_ms,
+            "mesh cost profile"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -540,6 +546,75 @@ mod mesh_cost_tests {
             assert!(!costs.totals.contains_key("repeat oracle"));
         }
         println!("MESH_RETIREMENT_EXACT single=1 abandoned=1 repeated=1 reused=1");
+    }
+
+    #[test]
+    #[ignore = "paired WARP timestamp recording and retirement cost"]
+    fn mesh_timestamp_paired_cost() {
+        use std::{hint::black_box,time::Instant};
+        assert!(mesh_on());
+        let host=super::super::host().expect("WARP");
+        const CALLS: usize=128;
+        let run=|enabled:bool| {
+            let list=host.new_list().expect("command list");
+            let start=Instant::now();
+            for i in 0..CALLS {
+                let stamp=if black_box(enabled) { mesh_before(&list,"paired","oracle",i%2==0,3) } else {None};
+                assert_eq!(stamp.is_some(),enabled);
+                mesh_after(&list,stamp);
+            }
+            list.close();
+            let record_ns=start.elapsed().as_nanos();
+            host.execute(&[&list]);
+            let execute_ns=start.elapsed().as_nanos();
+            list.reset();
+            let retire_ns=start.elapsed().as_nanos();
+            let mut costs=mesh_costs().lock().unwrap();
+            let entry=costs.totals.remove("paired oracle");
+            if enabled {
+                let (calls,_,indirect,requested)=entry.expect("retired report");
+                assert_eq!((calls,indirect,requested),(CALLS as u64,CALLS as u64/2,CALLS as u64*3));
+            } else { assert!(entry.is_none()); }
+            assert_eq!(costs.invalid,0);
+            assert_eq!(costs.full,0);
+            assert_eq!(costs.abandoned,0);
+            assert_eq!(costs.repeated,0);
+            assert_eq!(costs.free.len(),costs.next);
+            (record_ns,execute_ns,retire_ns)
+        };
+        run(false);run(true);
+        for block in 0..8 {
+            let order=if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+            for (position,enabled) in order.into_iter().enumerate() {
+                let (record_ns,execute_ns,retire_ns)=run(enabled);
+                println!("MESH_PROFILE_COST block={block} position={position} enabled={enabled} calls={CALLS} record_ns={record_ns} execute_ns={execute_ns} retire_ns={retire_ns} oracle=exact");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "process-local disabled profiler"]
+    fn mesh_timestamp_disabled_cost() {
+        use std::{hint::black_box,time::Instant};
+        assert!(!mesh_on());
+        let host=super::super::host().expect("WARP");
+        let list=host.new_list().expect("command list");
+        for block in 0..8 {
+            let order=if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+            for (position,check) in order.into_iter().enumerate() {
+                let start=Instant::now();
+                for _ in 0..1_000_000 {
+                    if black_box(check) {
+                        let stamp=if mesh_on() {mesh_before(&list,"disabled","oracle",false,1)} else {None};
+                        mesh_after(&list,black_box(stamp));
+                    } else {black_box(());}
+                }
+                println!("MESH_DISABLED_COST block={block} position={position} check={check} rounds=1000000 ns={} oracle=exact",start.elapsed().as_nanos());
+            }
+        }
+        assert!(MESH_RING.get().is_none());
+        assert!(MESH_COSTS.get().is_none());
+        list.close();
     }
 
     #[test]
