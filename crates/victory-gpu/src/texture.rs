@@ -3710,7 +3710,7 @@ fn linear_stream_production_refresh_exact() {
             lists.push(list);
         }
         if changed {
-            host.execute(&lists.iter().map(|l| &**l).collect::<Vec<_>>());
+            host.execute(&lists.iter().collect::<Vec<_>>());
             for (_,(_,out)) in &targets {
                 assert_eq!(unsafe{std::slice::from_raw_parts(out.cast::<u8>(),size)},expected);
             }
