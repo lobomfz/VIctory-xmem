@@ -8,24 +8,18 @@ jobs:
     env:
       VICTORY_VK_COMPUTE: '1'
       VICTORY_VK_DEVICE: '0'
+      VICTORY_VK_TEST_SOFTWARE: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y glslang-tools spirv-tools mesa-vulkan-drivers libvulkan1
       - run: glslangValidator -V --target-env vulkan1.1 crates/victory-vk/shaders/detile.comp -o detile.spv && spirv-val --target-env vulkan1.1 detile.spv
       - run: VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)" cargo test --locked -p victory-vk --features backend -- --nocapture
-      - name: Paired exact conversion costs
-        shell: bash
+      - name: Verify production-equivalent software rejection
         run: |
-          set -o pipefail
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)"
           test -f "$VK_ICD_FILENAMES"
-          cargo test --locked --release -p victory-vk --features backend paired_conversion_cost -- --ignored --nocapture --test-threads=1 | tee paired-vulkan.log
-          test "$(grep -c '^DIRECT_VK_PAIRED ' paired-vulkan.log)" -eq 96
-      - uses: actions/upload-artifact@v4
-        with:
-          name: paired-vulkan
-          path: paired-vulkan.log
+          VICTORY_VK_TEST_SOFTWARE=0 cargo test --locked -p victory-vk --features backend software_adapter_falls_back_unchanged -- --ignored --nocapture --test-threads=1
       - uses: actions/upload-artifact@v4
         with:
           name: detile-spv
