@@ -1647,6 +1647,176 @@ impl Module {
 mod tests {
     use super::*;
 
+    // Previous shipped worklist, retained only for an incremental comparison.
+    impl Module {
+        fn skip_empty_edges_previous(&mut self) {
+            let n = self.blocks.len();
+            let mut reached = {
+                let mut seen = vec![false; n];
+                let mut stack = Vec::new();
+                if n > 0 {
+                    seen[0] = true;
+                    stack.push(0usize);
+                }
+                while let Some(b) = stack.pop() {
+                    for &s in self.successors(b).iter() {
+                        if !seen[s] {
+                            seen[s] = true;
+                            stack.push(s);
+                        }
+                    }
+                }
+                seen
+            };
+            let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for b in (0..n).filter(|&b| reached[b]) {
+                for &s in self.successors(b).iter() {
+                    preds[s].push(b);
+                }
+            }
+            // Revisit only candidates affected by a contraction. A former
+            // critical edge can become removable when its other target contracts.
+            let mut work = std::collections::VecDeque::new();
+            let mut queued = vec![false; n];
+            for b in 1..n {
+                if reached[b] && self.blocks[b].phis.is_empty() && self.blocks[b].body.is_empty()
+                    && matches!(self.blocks[b].term, Some(Term::Br(_)))
+                {
+                    work.push_back(b);
+                    queued[b] = true;
+                }
+            }
+            while let Some(t) = work.pop_front() {
+                queued[t] = false;
+                if !reached[t] || !self.blocks[t].phis.is_empty() || !self.blocks[t].body.is_empty() {
+                    continue;
+                }
+                let Some(Term::Br(target)) = self.blocks[t].term else {
+                    continue;
+                };
+                let sources = preds[t].clone();
+                if sources.is_empty() || target == t { continue; }
+                // Shared empty joins may be bypassed without expanding phis.
+                // Restrict to a small fan-in of unconditional predecessors so
+                // this does not duplicate conditional edges or change phi arity.
+                if sources.len() > 1 && (sources.len() > 4
+                    || !self.blocks[target].phis.is_empty()
+                    || sources.iter().any(|&p| p == target
+                        || !matches!(self.blocks[p].term, Some(Term::Br(x)) if x == t)))
+                { continue; }
+                if sources.iter().any(|&p| p == t || self.successors(p).contains(&target)) {
+                    continue;
+                }
+                let to = |x: usize| if x == t { target } else { x };
+                for &p in &sources {
+                    self.blocks[p].term = match self.blocks[p].term {
+                        Some(Term::Br(x)) => Some(Term::Br(to(x))),
+                        Some(Term::CondBr(c, x, y)) => Some(Term::CondBr(c, to(x), to(y))),
+                        other => other,
+                    };
+                }
+                if let [p] = sources[..] {
+                    for &id in &self.blocks[target].phis {
+                        if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                            for (_, from) in incoming.iter_mut() {
+                                if *from == t { *from = p; }
+                            }
+                        }
+                    }
+                }
+                reached[t] = false;
+                preds[t].clear();
+                if let Some(k) = preds[target].iter().position(|&q| q == t) {
+                    preds[target].remove(k);
+                    preds[target].extend(sources.iter().copied());
+                }
+                self.blocks[t].term = Some(Term::Ret);
+                for p in sources {
+                    for b in std::iter::once(p).chain(self.successors(p).iter().copied()) {
+                        if b != 0 && reached[b] && !queued[b]
+                            && self.blocks[b].phis.is_empty() && self.blocks[b].body.is_empty()
+                            && matches!(self.blocks[b].term, Some(Term::Br(_)))
+                        {
+                            queued[b] = true;
+                            work.push_back(b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn edge_cost_graph(n: usize, shape: &str) -> Module {
+        let mut m = Module::default();
+        let entry=m.new_block();
+        let end=m.new_block();
+        let one=m.i32(1);
+        let cond=m.bool(true);
+        let mut prior=entry;
+        for i in 0..n {
+            if shape=="diamonds" {
+                let left=m.new_block();
+                let right=m.new_block();
+                let join=m.new_block();
+                m.terminate(prior, Term::CondBr(cond,left,right));
+                m.terminate(left,Term::Br(join));
+                let x=m.bin(right,Bin::Add,one,one);
+                m.terminate(right,Term::Br(join));
+                let ty=m.int(32);
+                let phi=m.phi(join,ty);
+                m.set_phi(phi,vec![(one,left),(x,right)]);
+                prior=join;
+            } else {
+                let next=m.new_block();
+                if shape=="no-empty" || (shape=="sparse" && i%16!=0) {
+                    let _=m.bin(next,Bin::Add,one,one);
+                }
+                m.terminate(prior,Term::Br(next));
+                prior=next;
+            }
+        }
+        m.terminate(prior,Term::Br(end));
+        m.terminate(end,Term::Ret);
+        m
+    }
+
+    #[test]
+    fn empty_edge_incremental_exact() {
+        for shape in ["no-empty","chain","sparse","diamonds"] {
+            for n in [0,1,16,128,1024] {
+                let mut a=edge_cost_graph(n,shape);
+                let mut b=edge_cost_graph(n,shape);
+                a.skip_empty_edges_previous();
+                b.skip_empty_edges();
+                assert_eq!(format!("{:?}",a.blocks),format!("{:?}",b.blocks),"{shape} {n}");
+                assert_eq!(format!("{:?}",a.insts),format!("{:?}",b.insts),"{shape} {n}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired incremental CPU pass cost; independent of GPU"]
+    fn empty_edge_incremental_paired_cost() {
+        use std::{hint::black_box,time::Instant};
+        for shape in ["no-empty","chain","sparse","diamonds"] {
+            for n in [128,1024] {
+                for block in 0..8 {
+                    let order=if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+                    for (arm,enabled) in order.into_iter().enumerate() {
+                        let mut graphs=(0..16).map(|_| edge_cost_graph(n,shape)).collect::<Vec<_>>();
+                        let start=Instant::now();
+                        for m in &mut graphs {
+                            if enabled {m.skip_empty_edges();} else {m.skip_empty_edges_previous();}
+                            black_box(&m.blocks);
+                        }
+                        let ns=start.elapsed().as_nanos();
+                        println!("EMPTY_EDGE_INCREMENTAL shape={shape} n={n} block={block} arm={arm} enabled={enabled} ns={ns}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn empty_edge_revisits_critical_edges_and_ignores_dead_predecessors() {
         let mut m = Module::default();
