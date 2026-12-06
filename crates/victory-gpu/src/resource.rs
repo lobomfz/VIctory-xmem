@@ -3018,6 +3018,27 @@ impl HostTexture {
         self.flags
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_committed_copy(
+        desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+        state: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
+    ) -> std::sync::Arc<Self> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = crate::host::host().expect("selected D3D12 device");
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT, CreationNodeMask: 1, VisibleNodeMask: 1,
+            ..Default::default()
+        };
+        let mut texture: Option<ID3D12Resource> = None;
+        unsafe {
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut texture).unwrap();
+        }
+        let mut copy = Self::new(texture.unwrap(), state.0 as u32);
+        copy.independently_committed = true;
+        std::sync::Arc::new(copy)
+    }
+
+
     fn new(
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
