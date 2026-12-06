@@ -2742,6 +2742,142 @@ mod tests {
         emit(&c, &native, &p, &st, &io, &res)
     }
 
+    /// A real translated mesh with attribute work interleaved before
+    /// position/primitive export. The position-first pass must move it.
+    fn position_first_fixture(prim: u32, work: usize, wave64: bool) -> HostShader {
+        let mut words = vec![
+            0xD765_0001u32, 0x0001_00C1, // lane
+            0x3604_0281, 0x3606_0282,     // x/y lane bits
+            0x7E04_0D02, 0x7E06_0D03,     // float
+            0x7E14_0302,                 // v10 = float x bit
+        ];
+        words.extend(std::iter::repeat_n(0x0614_14F2, work)); // v10 += 1
+        words.extend([
+            0x1008_04FF, 4.0f32.to_bits(),
+            0x0608_08F3,
+            0x100A_06FF, 2.0f32.to_bits(),
+            0x060A_0AF3,
+            0x7E0C_02F0, 0x7E0E_02F2,
+            0x7E12_02FF, prim,
+            0xF800_0941, 0x0000_0009, // primitive
+            0xF800_08CF, 0x0706_0504, // position
+            0xF800_0A0F, 0x0707060A, // param0
+            0xBF81_0000,
+        ]);
+        let native = NativeProgram {
+            stage: HwStage::Ms, wave64, vgprs: 11,
+            layout: vec![], used: vec![],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: vec![crate::native::VsOutput {
+                    usage: crate::native::Usage::Generic, row: 0, param: 0,
+                    fp16: false, pack2: false,
+                }],
+                clip_cntl: 0, threads: if wave64 {64} else {32},
+                max_vertices: 32, max_primitives: 32, topology: 2, lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let attribute = SigElement {
+            name: "TEXCOORD".into(), index: 0, kind: 0, comp: 9, interp: 2,
+            row: Some(0), col: 0, cols: 4, usage: 15, half: false,
+        };
+        let position = SigElement {
+            name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 0,
+            row: Some(1), col: 0, cols: 4, usage: 15, half: false,
+        };
+        let osg1 = container::signature(&[attribute, position], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        emit(&c, &native, &p, &st, &io, &res).unwrap()
+    }
+
+    #[test]
+    fn position_first_slice_activation_and_small_refusal() {
+        for wave64 in [false, true] {
+            for work in [2, 20] {
+                let shaders = [false,true].map(|enabled| {
+                    let old = super::TEST_MESH_POSITION_FIRST.replace(Some(enabled));
+                    let ms = position_first_fixture(TRIANGLE, work, wave64);
+                    super::TEST_MESH_POSITION_FIRST.set(old);
+                    ms
+                });
+                assert_eq!(shaders[0].dxil != shaders[1].dxil, work == 20,
+                    "wave64={wave64} work={work}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "strict translated position-first mesh render parity"]
+    fn position_first_render_exact() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+            D3D12_MESH_SHADER_TIER_NOT_SUPPORTED, D3D12_SHADER_VISIBILITY_MESH,
+        };
+        use super::bitcode::{Attr, Term};
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host = Host::new(true).expect("WARP");
+        let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        assert!(unsafe {host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut caps).cast(), size_of_val(&caps) as u32
+        )}.is_ok() && caps.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED);
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref()).unwrap();
+        // Independently consume the real varying, not a constant pixel stub.
+        let mut s = Shader::new(true);
+        s.inputs.push(SigElement {name:"TEXCOORD".into(),index:0,kind:0,comp:9,
+            interp:2,row:Some(0),col:0,cols:4,usage:15,half:false});
+        s.outputs.push(SigElement {name:"SV_Target".into(),index:0,kind:16,comp:9,
+            interp:0,row:Some(0),col:0,cols:4,usage:15,half:false});
+        for col in 0..4 {
+            let args = [s.m.i32(0),s.m.i32(0),s.m.i8(col),s.m.undef(s.t.i32)];
+            let v = s.op(s.entry,"loadInput.f32",Attr::ReadNone,s.t.f32,4,&args);
+            let args = [s.m.i32(0),s.m.i32(0),s.m.i8(col),v];
+            s.op(s.entry,"storeOutput.f32",Attr::NoUnwind,s.t.void,5,&args);
+        }
+        s.m.terminate(s.entry,Term::Ret);
+        let mut ps=s.finish();
+        validator.validate(&mut ps).unwrap();
+        let out=std::env::var_os("VICTORY_POSITION_EXPORT").map(std::path::PathBuf::from);
+        if let Some(dir)=&out {std::fs::create_dir_all(dir).unwrap();std::fs::write(dir.join("pixel.dxil"),&ps).unwrap();}
+        for wave64 in [false,true] {
+            for (case,prim) in [("shared",TRIANGLE),("edge",TRIANGLE|EDGE_FLAGS),("culled",TRIANGLE|CULL),("invalid",TRIANGLE|0x100)] {
+                let mut images=Vec::new();
+                let mut dxil=Vec::new();
+                for on in [false,true] {
+                    let old=super::TEST_MESH_POSITION_FIRST.replace(Some(on));
+                    let mut ms=position_first_fixture(prim,20,wave64);
+                    super::TEST_MESH_POSITION_FIRST.set(old);
+                    validator.validate(&mut ms.dxil).unwrap();
+                    if let Some(dir)=&out {std::fs::write(dir.join(format!("{case}-w{}-{}.dxil",if wave64{64}else{32},u8::from(on))),&ms.dxil).unwrap();}
+                    let root=host.root_signature_for(&[(&ms,D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                    let pso=host.mesh_pipeline_with(&root,&ms.dxil,&ps).unwrap();
+                    let image=host.draw(&root,&pso,&Draw {roots:vec![(0,Root::Constants(vec![0]))],
+                        textures:&[],samplers:&[],vertices:&[],stride:0,size:(16,16),mesh_groups:1}).unwrap();
+                    if case=="culled" || case=="invalid" {
+                        assert!(image.iter().all(|pixel| *pixel == [0.0;4]));
+                    } else {
+                        for y in 0..16 { for x in 0..16 {
+                            let expected=[20.0+(x as f32+0.5)/32.0,0.5,1.0,1.0];
+                            assert_eq!(image[y*16+x],expected,"pixel ({x},{y}) case={case} on={on}");
+                        }}
+                    }
+                    images.push(image);
+                    dxil.push(ms.dxil);
+                }
+                assert_ne!(dxil[0],dxil[1]);
+                assert_eq!(images[0],images[1]);
+                println!("POSITION_FIRST_RENDER_EXACT wave64={wave64} case={case}");
+            }
+        }
+    }
+
     /// A primitive export's corners are 9-bit indices: the edge flag above
     /// each (bits 9, 19, 29) is no part of it. Masking ten bits made a
     /// flagged corner index 512 or more, past any mesh program's vertices
