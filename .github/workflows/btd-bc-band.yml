@@ -1,0 +1,46 @@
+name: BTD BC tile band streaming
+on:
+  push:
+    branches: ['btd/phase13-bc-band-stream-20261206']
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p victory-formats bc_band_stream_exact -- --nocapture | tee bc.log
+          test "$(grep -c 'BC_BAND_EXACT swizzle=' bc.log)" = 384
+          echo 'swizzle,bpe,width,height,block,arm,mode,ns,read_bytes,scratch_bytes' > bc.csv
+          grep 'BC_BAND_EXACT swizzle=' bc.log | sed -E 's/.*swizzle=([0-9]+) bpe=([0-9]+) width=([0-9]+) height=([0-9]+) block=([0-9]+) arm=([0-9]+) mode=([0-9]+) ns=([0-9]+) read_bytes=([0-9]+) scratch_bytes=([0-9]+).*/\1,\2,\3,\4,\5,\6,\7,\8,\9,\10/' >> bc.csv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bc-cpu
+          path: |
+            bc.log
+            bc.csv
+  warp:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p victory-gpu --features diagnostics --lib bc_band_upload_exact -- --ignored --nocapture --test-threads=1 | tee bc.log
+          test "$(grep -c 'BC_UPLOAD_EXACT swizzle=' bc.log)" = 128
+          echo 'swizzle,bpe,block,arm,mode,prep_ns,total_ns,read_bytes' > bc.csv
+          grep 'BC_UPLOAD_EXACT swizzle=' bc.log | sed -E 's/.*swizzle=([0-9]+) bpe=([0-9]+) block=([0-9]+) arm=([0-9]+) mode=([0-9]+) prep_ns=([0-9]+) total_ns=([0-9]+) read_bytes=([0-9]+).*/\1,\2,\3,\4,\5,\6,\7,\8/' >> bc.csv
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bc-warp
+          path: |
+            bc.log
+            bc.csv
