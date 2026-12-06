@@ -864,7 +864,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
-                state: String::new(),
+                state: blake3::hash(state.as_bytes()).to_hex().to_string(),
             });
         }
 
