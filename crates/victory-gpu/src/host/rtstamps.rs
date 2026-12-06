@@ -92,7 +92,7 @@ pub(crate) fn on() -> bool {
 fn ring() -> Option<&'static Ring> {
     RING.get_or_init(|| {
         let host = super::host()?;
-        host.make_rt_ring()
+        host.make_rt_ring(PAIRS)
             .inspect_err(|e| tracing::warn!(error = %e, "no stamps around dispatches"))
             .ok()
     })
@@ -100,25 +100,25 @@ fn ring() -> Option<&'static Ring> {
 }
 
 impl Host {
-    fn make_rt_ring(&self) -> windows::core::Result<Ring> {
-        // SAFETY: plain object creation; the mapping holds `PAIRS` pairs.
+    fn make_rt_ring(&self, pairs: usize) -> windows::core::Result<Ring> {
+        // SAFETY: plain object creation; the mapping holds `pairs` pairs.
         unsafe {
             let mut heap: Option<ID3D12QueryHeap> = None;
             self.device.CreateQueryHeap(
                 &D3D12_QUERY_HEAP_DESC {
                     Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                    Count: 2 * PAIRS as u32,
+                    Count: 2 * pairs as u32,
                     NodeMask: 0,
                 },
                 &mut heap,
             )?;
             let heap = heap.ok_or_else(windows::core::Error::empty)?;
             let back = self
-                .read_back_buffer(16 * PAIRS as u64)
+                .read_back_buffer(16 * pairs as u64)
                 .ok_or_else(windows::core::Error::empty)?;
             let mut data = std::ptr::null_mut();
             back.Map(0, None, Some(&mut data))?;
-            std::ptr::write_bytes(data.cast::<u8>(), 0, 16 * PAIRS);
+            std::ptr::write_bytes(data.cast::<u8>(), 0, 16 * pairs);
             Ok(Ring {
                 heap,
                 back,
@@ -430,7 +430,7 @@ pub(crate) fn mesh_before(
     if !mesh_on() {
         return None;
     }
-    let ring = MESH_RING.get_or_init(|| super::host()?.make_rt_ring().ok()).as_ref()?;
+    let ring = MESH_RING.get_or_init(|| super::host()?.make_rt_ring(MESH_PAIRS).ok()).as_ref()?;
     let pair = mesh_costs().lock().unwrap_or_else(|e| e.into_inner()).reserve()?;
     // The pair is not reused until its old recording has been released.
     unsafe {
@@ -466,7 +466,7 @@ pub(crate) fn mesh_line() {
     let Some(ring) = MESH_RING.get().and_then(Option::as_ref) else { return };
     let mut costs = mesh_costs().lock().unwrap_or_else(|e| e.into_inner());
     let mut top: Vec<_> = costs.totals.drain().collect();
-    if top.is_empty() && costs.full == 0 && costs.repeated == 0 && costs.abandoned == 0 && costs.invalid == 0 {
+    if top.is_empty() && costs.full == 0 && costs.repeated == 0 && costs.abandoned == 0 && costs.invalid == 0 && costs.key_overflow == 0 {
         return;
     }
     let total: u64 = top.iter().map(|(_, (_, ticks, _, _))| *ticks).sum();
@@ -494,6 +494,54 @@ pub(crate) fn mesh_line() {
 #[cfg(test)]
 mod mesh_cost_tests {
     use super::*;
+    #[test]
+    #[ignore = "requires WARP and VICTORY_MESH_COSTS=1"]
+    fn mesh_recording_retirement_exact() {
+        assert!(mesh_on());
+        let host = super::super::host().expect("WARP device");
+        let record = |name: &str| {
+            let list = host.new_list().expect("command list");
+            let stamp = mesh_before(&list, name, "oracle", false, 1).expect("stamp");
+            let pair = stamp.pair;
+            mesh_after(&list, Some(stamp));
+            list.close();
+            (list, pair)
+        };
+        let (single, pair) = record("single");
+        let (abandoned, other) = record("abandoned");
+        assert_ne!(pair, other);
+        host.execute(&[&single]);
+        {
+            let costs = mesh_costs().lock().unwrap();
+            assert!(!costs.free.contains(&pair));
+            assert!(!costs.free.contains(&other));
+            assert!(costs.totals.is_empty());
+        }
+        abandoned.reset();
+        single.reset();
+        {
+            let costs = mesh_costs().lock().unwrap();
+            assert_eq!(costs.abandoned, 1);
+            assert_eq!(costs.invalid, 0);
+            assert_eq!(costs.totals.get("single oracle").unwrap().0, 1);
+            assert!(costs.free.contains(&pair));
+            assert!(costs.free.contains(&other));
+        }
+        let (repeat, reused) = record("repeat");
+        assert_eq!(reused, pair);
+        host.execute(&[&repeat]);
+        host.execute(&[&repeat]);
+        assert!(!mesh_costs().lock().unwrap().free.contains(&reused));
+        repeat.reset();
+        {
+            let costs = mesh_costs().lock().unwrap();
+            assert_eq!(costs.repeated, 1);
+            assert!(costs.free.contains(&reused));
+            assert!(!costs.totals.contains_key("repeat oracle"));
+        }
+        println!("MESH_RETIREMENT_EXACT single=1 abandoned=1 repeated=1 reused=1");
+    }
+
     #[test]
     fn bounded_slot_pool_reuses_only_released_pairs() {
         let mut costs = MeshCosts::default();

@@ -5226,9 +5226,11 @@ impl State {
                         self.tiled(list, p, false, false, None);
                     }
                     #[cfg(feature = "diagnostics")]
-                    let mesh_stamp = self.draw_pipeline().and_then(|p| {
-                        crate::host::rtstamps::mesh_before(list, &p.state, &p.name, false, x.min(65_535))
-                    });
+                    let mesh_stamp = if crate::host::rtstamps::mesh_on() {
+                        self.draw_pipeline().and_then(|p| {
+                            crate::host::rtstamps::mesh_before(list, &p.state, &p.name, false, x.min(65_535))
+                        })
+                    } else { None };
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     #[cfg(feature = "diagnostics")]
                     crate::host::rtstamps::mesh_after(list, mesh_stamp);
@@ -5953,7 +5955,7 @@ impl State {
             Some((kind, stride, max, arguments, count)),
         );
         #[cfg(feature = "diagnostics")]
-        let mesh_stamp = if kind == MESH {
+        let mesh_stamp = if kind == MESH && crate::host::rtstamps::mesh_on() {
             crate::host::rtstamps::mesh_before(list, &p.state, &p.name, true, max)
         } else {
             None

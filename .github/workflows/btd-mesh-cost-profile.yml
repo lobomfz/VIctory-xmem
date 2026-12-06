@@ -10,17 +10,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - run: cargo test --locked -p victory-gpu --lib --features diagnostics bounded_slot_pool_reuses_only_released_pairs -- --nocapture
-  linux:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
-  linux-pinned-main:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 8c4e6633098326b94873f86140974306824b0cce
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked -p victory-gpu --lib --features diagnostics mesh_recording_retirement_exact -- --ignored --nocapture --test-threads=1
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_MESH_COSTS: '1'
