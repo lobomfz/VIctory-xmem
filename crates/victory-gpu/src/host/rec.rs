@@ -34,6 +34,8 @@ pub(crate) struct Rec {
     any: AtomicBool,
     // valid only until the next access to the underlying recording
     compute_wait_covered: AtomicBool,
+    #[cfg(test)]
+    coverage_counts: [std::sync::atomic::AtomicU64; 2],
     held: Mutex<Held>,
 }
 
@@ -44,6 +46,8 @@ impl Rec {
             precise: std::sync::OnceLock::new(),
             any: AtomicBool::new(false),
             compute_wait_covered: AtomicBool::new(false),
+            #[cfg(test)]
+            coverage_counts: Default::default(),
             held: Mutex::new(Held(Vec::new())),
         }
     }
@@ -91,13 +95,22 @@ impl Rec {
     ) -> bool {
         let eligible = enabled && stages == crate::waits::COMPUTE;
         if eligible && self.compute_wait_covered.load(Relaxed) {
+            #[cfg(test)]
+            self.coverage_counts[1].fetch_add(1, Relaxed);
             COMPUTE_WAITS_ELIDED.fetch_add(1, Relaxed);
             return false;
         }
         self.invalidate_compute_wait();
         unsafe { crate::waits::record(precise, &crate::waits::after(stages)) };
+        #[cfg(test)]
+        self.coverage_counts[0].fetch_add(1, Relaxed);
         self.compute_wait_covered.store(eligible, Relaxed);
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn coverage_counts(&self) -> (u64,u64) {
+        (self.coverage_counts[0].load(Relaxed),self.coverage_counts[1].load(Relaxed))
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.

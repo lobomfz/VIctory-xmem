@@ -1000,6 +1000,25 @@ void main() {
         }
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn coverage_worker(device: &ID3D12Device) -> (ID3D12RootSignature, ID3D12PipelineState) {
+        let worker=compile_cs(device, r#"
+#define RS "RootConstants(num32BitConstants=1,b0), UAV(u0)"
+cbuffer C : register(b0) { uint phase; }
+RWByteAddressBuffer o : register(u0);
+[RootSignature(RS)]
+[numthreads(64,1,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint i=id.x, a=i*4, b=(256+i)*4;
+    if (phase==0) o.Store(a,i*17+3);
+    else if (phase==1) o.Store(b,o.Load((255-i)*4)*3+5);
+    else if (phase==2) o.Store(a,o.Load(b)^0x12345678);
+    else o.Store(b,o.Load(a)+7);
+}
+"#).unwrap();
+        (worker.root,worker.pso)
+    }
+
     fn compile_cs(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: source and entry names outlive `D3DCompile`.

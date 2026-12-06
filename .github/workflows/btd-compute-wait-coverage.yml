@@ -18,3 +18,13 @@ jobs:
           test "$(grep -c 'COMPUTE_WAIT_EXACT enabled=' exact.log)" = 2
           grep -q 'COMPUTE_WAIT_EXACT enabled=false issued=6 words=512' exact.log
           grep -q 'COMPUTE_WAIT_EXACT enabled=true issued=3 words=512' exact.log
+      - shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -euo pipefail
+          for enabled in 0 1; do
+            VICTORY_COMPUTE_WAIT_COVERAGE=$enabled cargo test --locked -p victory-gpu --features diagnostics --lib guest_compute_wait_coverage_exact -- --ignored --nocapture --test-threads=1 | tee guest-$enabled.log
+          done
+          grep -q 'GUEST_COMPUTE_WAIT_EXACT enabled=false issued=6 words=512 boundaries=3' guest-0.log
+          grep -q 'GUEST_COMPUTE_WAIT_EXACT enabled=true issued=3 words=512 boundaries=3' guest-1.log

@@ -2600,6 +2600,76 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    #[ignore = "requires enhanced barriers and WARP"]
+    fn guest_compute_wait_coverage_exact() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let _turn = crate::indirect::tests::warp_turn();
+        let host = crate::host::host().expect("WARP host");
+        let enabled = crate::switch::on("VICTORY_COMPUTE_WAIT_COVERAGE");
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        let rec = &host_list(list).expect("host recording").list;
+        assert!(rec.group_precise().is_some(), "enhanced barriers required");
+        let (root, pso) = crate::indirect::tests::coverage_worker(&host.device);
+        let (buffer, ptr) = host.shared_buffer(2048).expect("shared UAV");
+        #[repr(C)]
+        struct Group { kind: u32, count: u32, barriers: *const u8 }
+        let scope = [0x80u32, 0x1000, 0x10, 0x10];
+        let group = Group { kind: 0, count: 1, barriers: scope.as_ptr().cast() };
+        let wait = || barrier_groups(list, 1, (&raw const group).cast());
+        unsafe {
+            std::ptr::write_bytes(ptr, 0xA5, 2048);
+            rec.SetComputeRootSignature(&root);
+            rec.SetPipelineState(&pso);
+            rec.SetComputeRootUnorderedAccessView(1, buffer.GetGPUVirtualAddress());
+            for phase in 0..4 {
+                rec.SetComputeRoot32BitConstant(0, phase, 0);
+                rec.Dispatch(4, 1, 1);
+                if phase < 3 { wait(); wait(); }
+            }
+        }
+        let expected = if enabled { (3,3) } else { (6,0) };
+        assert_eq!(rec.coverage_counts(), expected);
+        assert_eq!(close(list), S_OK);
+        host.execute(&[host_list(list).unwrap()]);
+        for i in 0..256 {
+            let v = (((255-i) as u32*17+3)*3+5)^0x12345678;
+            unsafe {
+                assert_eq!(ptr.cast::<u32>().add(i).read(),v);
+                assert_eq!(ptr.cast::<u32>().add(256+i).read(),v+7);
+            }
+        }
+        assert_eq!(reset(list, allocator, null), S_OK);
+        let rec = &host_list(list).unwrap().list;
+        let before = rec.coverage_counts();
+        wait();
+        // a raw enhanced-list access, even without a command, is a conservative boundary
+        assert!(rec.precise().is_some());
+        wait();
+        unsafe {
+            rec.barriers(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }) },
+            }]);
+        }
+        wait();
+        wait();
+        let after = rec.coverage_counts();
+        assert_eq!((after.0-before.0,after.1-before.1), if enabled {(3,1)} else {(4,0)});
+        assert_eq!(close(list), S_OK);
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list),0);
+        assert_eq!(release(allocator),0);
+        println!("GUEST_COMPUTE_WAIT_EXACT enabled={enabled} issued={} words=512 boundaries=3",expected.0);
+    }
+
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
         let null = std::ptr::null();
