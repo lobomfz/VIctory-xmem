@@ -2708,13 +2708,13 @@ mod tests {
     fn recycle_batch_executes_and_reuses_only_completed_lists() {
         use windows::core::Interface;
         let host = crate::host::host().expect("selected D3D12 host");
-        let ran = [0usize, 1, 3, 4, 6, 7];
+        let ran: Vec<usize> = (0..20).filter(|i| i % 5 != 2).collect();
         let (initial, _) = idle_pool();
         assert_eq!(initial, 0, "run in an isolated test process");
         let mut lists = Vec::new();
         let mut targets = Vec::new();
         let mut identities = Vec::new();
-        for i in 0..8 {
+        for i in 0..20 {
             let list = host.new_list().expect("host list");
             let (src, offset, data) = list.scratch_at(4).expect("list-owned scratch");
             let (dst, out) = host.shared_buffer(4).expect("copy destination");
@@ -2733,7 +2733,9 @@ mod tests {
         host.execute(&runs); // synchronous fence completion
         drop(runs);
         unsafe { host.device.GetDeviceRemovedReason().expect("device alive"); }
+        TEST_RECYCLE_LOCKS.set(0);
         recycle(lists, &ran);
+        assert_eq!(TEST_RECYCLE_LOCKS.get(), if batch_recycle_enabled() {2} else {32});
         assert_eq!(idle_pool().0, ran.len() as u64);
         for (i, (_, p)) in targets.iter().enumerate() {
             let expected = if ran.contains(&i) {100+i as u32} else {0};

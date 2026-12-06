@@ -23,7 +23,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked -p victory-gpu --features diagnostics --lib recycle_batch_executes_and_reuses_only_completed_lists -- --ignored --nocapture --test-threads=1 | tee recycle.log
-          grep -q 'RECYCLE_EXACT completed=6 reused=6' recycle.log
+          grep -q 'RECYCLE_EXACT completed=16 reused=16' recycle.log
       - if: matrix.enabled == '1'
         shell: bash
         run: |
