@@ -1394,6 +1394,7 @@ mod tests {
         layout.detile(&tiled, 0, 0, &mut expected, pitch, pitch * rows as usize).unwrap();
         assert!(plan(&layout, tiled.len(), fp, rows).is_some());
         assert!(plan(&layout, tiled.len()-1, fp, rows).is_none());
+        let runs = std::cell::Cell::new(0u8);
         let run = |mode: u8| -> (u128,u128) {
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
             let mut tex: Option<ID3D12Resource> = None;
@@ -1403,6 +1404,13 @@ mod tests {
             let readback = host.read_back_buffer(total).unwrap();
             let list = host.new_list().unwrap();
             let mut input = tiled.clone();
+            let stamp=runs.get();
+            runs.set(stamp.wrapping_add(1));
+            if reuse_allocations() { for b in &mut input { *b ^= stamp; } }
+            let mut changed_expected=expected.clone();
+            if reuse_allocations() {
+                layout.detile(&input,0,0,&mut changed_expected,pitch,pitch*rows as usize).unwrap();
+            }
             let start = Instant::now();
             let prepared = match mode {
                 0 => None,
@@ -1471,7 +1479,7 @@ mod tests {
                 let result = std::slice::from_raw_parts(ptr.cast::<u8>(), total as usize);
                 for y in 0..rows as usize {
                     let off = y * pitch;
-                    assert_eq!(&result[off..off+4096], &expected[off..off+4096]);
+                    assert_eq!(&result[off..off+4096], &changed_expected[off..off+4096]);
                 }
                 readback.Unmap(0,None);
             }
