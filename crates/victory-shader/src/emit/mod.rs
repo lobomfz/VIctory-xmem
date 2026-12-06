@@ -565,15 +565,18 @@ pub fn translate_early_reject(container: &[u8]) -> Result<Option<HostShader>, Sh
     Ok(EARLY_REJECT_SCOPE.get().1.then_some(shader))
 }
 
-/// Initially admit only straight-line, resource-free colour shaders.
-/// Reject unknown instructions rather than guessing their helper/EXEC effects.
+/// Admit straight-line colour shaders and exact static read-only table loads.
+/// Implicit derivatives, unknown descriptors and helper/EXEC effects stay excluded.
 fn early_reject_eligible(
     native: &NativeProgram,
     p: &ir::Program,
+    res: &resource::Resources,
     outputs: &[container::SigElement],
 ) -> bool {
     use crate::gfx10::Fields;
     use crate::ir::{Exit, Reg};
+    use crate::native::{ResourceType, RootType};
+    use crate::resource::{Role, Source};
     let crate::native::StageIo::Ps { db_shader_control, patches, formats, .. } = &native.io else {
         return false;
     };
@@ -582,7 +585,7 @@ fn early_reject_eligible(
         || db_shader_control & !((1 << 12) | (1 << 11)) != 0
         || !patches.is_empty()
         || formats.as_ref().is_some_and(|f| f.z != 0)
-        || !native.used.is_empty()
+        || native.used.iter().any(|u| !matches!(u.kind, ResourceType::Srv | ResourceType::Cbv))
         || outputs.is_empty()
         || outputs.iter().any(|out| out.kind != 16)
         || quad_guard_on()
@@ -591,9 +594,25 @@ fn early_reject_eligible(
     {
         return false;
     }
+    // Resolve only exact, non-indexed table entries with a matching
+    // declared descriptor span. Never infer read-only from the opcode alone.
+    let static_srv = |site, words: u8| {
+        let Some((_, address)) = res.scalar.iter().find(|(s, _)| *s == site) else { return false; };
+        let Some(root) = native.layout.get(address.param) else { return false; };
+        if root.root != RootType::Table || address.dynamic.is_some()
+            || address.dynamic2.is_some() || address.offset % 4 != 0 { return false; }
+        native.used.iter().any(|u| u.root == RootType::Table
+            && u.slot == root.slot && u.user_data == root.user_data
+            && u.kind == ResourceType::Srv && u.dwords == words
+            && u.table_offset_dwords == address.offset / 4)
+    };
+    let static_view = |site, words| {
+        res.descriptors.iter().any(|d| d.site == site && d.role == Role::Resource
+            && matches!(&d.source, Source::Loaded { load, first: 0 } if static_srv(*load, words)))
+    };
     let mut exported = false;
     let mut completed = false;
-    for inst in &p.blocks[0].insts {
+    for (i, inst) in p.blocks[0].insts.iter().enumerate() {
         if completed && inst.name() != "s_endpgm"
             || inst.writes.iter().any(|(reg, _)| matches!(reg, Reg::S(126 | 127)))
         {
@@ -613,6 +632,20 @@ fn early_reject_eligible(
             Fields::Vintrp { .. } => matches!(inst.name(),
                 "v_interp_p1_f32" | "v_interp_p2_f32" | "v_interp_mov_f32"),
             Fields::Sop { .. } => matches!(inst.name(), "s_mov_b32" | "s_mov_b64"),
+            Fields::Smem { cache, .. } if !cache.glc && !cache.slc && !cache.dlc => match inst.name() {
+                "s_load_dwordx4" => static_srv((0, i), 4),
+                "s_load_dwordx8" => static_srv((0, i), 8),
+                _ => false,
+            },
+            Fields::Buffer { lds, tfe, cache, format, .. } =>
+                !*lds && !*tfe && format.is_none() && !cache.glc && !cache.slc && !cache.dlc
+                && matches!(inst.name(), "buffer_load_dword" | "buffer_load_dwordx2" | "buffer_load_dwordx3" | "buffer_load_dwordx4")
+                && static_view((0, i), 4),
+            Fields::Image { sampler, a16, d16, tfe, lwe, cache, dim, .. } =>
+                sampler.is_none() && !*a16 && !*d16 && !*tfe && !*lwe && *dim == 1
+                && !cache.glc && !cache.slc && !cache.dlc
+                && matches!(inst.name(), "image_load" | "image_load_mip")
+                && static_view((0, i), 8),
             Fields::Sopp { .. } => inst.name() == "s_endpgm",
             _ => false,
         };
@@ -642,18 +675,18 @@ fn early_reject_colour_family_rejects_unsafe_guest_state() {
         name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0,
         row: Some(0), col: 0, cols: 4, usage: 0, half: false,
     }];
-    assert!(early_reject_eligible(&native, &p, &outputs));
+    assert!(early_reject_eligible(&native, &p, &resource::Resources::default(), &outputs));
     for bits in [0, (1 << 12) | 1, (1 << 12) | (1 << 6), (1 << 12) | (1 << 8), (1 << 12) | (1 << 9)] {
         if let StageIo::Ps { db_shader_control, .. } = &mut native.io {
             *db_shader_control = bits;
         }
-        assert!(!early_reject_eligible(&native, &p, &outputs), "control {bits:#x}");
+        assert!(!early_reject_eligible(&native, &p, &resource::Resources::default(), &outputs), "control {bits:#x}");
     }
     if let StageIo::Ps { db_shader_control, .. } = &mut native.io {
         *db_shader_control = 1 << 12;
     }
     outputs[0].kind = 17;
-    assert!(!early_reject_eligible(&native, &p, &outputs));
+    assert!(!early_reject_eligible(&native, &p, &resource::Resources::default(), &outputs));
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -1090,7 +1123,7 @@ fn emit_program(
     ) && !outputs.iter().any(|out| matches!(out.kind, 14 | 17..=20))
         && blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS;
     let early_reject = !early_depth && EARLY_REJECT_SCOPE.get().0
-        && early_reject_eligible(native, p, &outputs);
+        && early_reject_eligible(native, p, res, &outputs);
     let early_depth = early_depth || early_reject;
     glass_dither::set(glass_dither::applies_to(c.bytes));
     glass_dirt::set(glass_dirt::applies_to(c.bytes));
@@ -2903,6 +2936,82 @@ mod tests {
             }
             assert_eq!(results[0],results[1]);
             println!("EARLY_REJECT_RENDER_EXACT z={z} stencil={stencil}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "independent explicit read-only texture early rejection oracle"]
+    fn early_reject_texture_exact() {
+        use super::host::{Draw,Host,Root};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP");
+        let mut validator=super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).unwrap();
+        let mut ms=triangle_mesh(TRIANGLE).unwrap();
+        validator.validate(&mut ms.dxil).unwrap();
+        let words=[0xBE82_0300,0xBE83_0380,0xF40C_0201,0xFA00_0000,
+            0x7E00_0280,0x7E02_0280,0xF000_1F08,0x0002_0200,
+            0xF800_180F,0x0504_0302,0xBF81_0000];
+        let mut native=emit_native(&words,0);
+        native.vgprs=8;
+        native.layout=vec![crate::RootParam {root:crate::RootType::Table,
+            table_offset_dwords:0,sgprs:1,base_register:0,user_data:0,slot:0}];
+        native.used=vec![crate::UsedResource {kind:crate::ResourceType::Srv,root:crate::RootType::Table,
+            table_offset_dwords:0,lower_bound:0,stride:8,dwords:8,user_data:0,slot:0}];
+        let crate::native::StageIo::Ps {db_shader_control,..}=&mut native.io else{unreachable!()};
+        *db_shader_control=1<<12;
+        let target=SigElement{name:"SV_Target".into(),index:0,kind:16,comp:9,interp:0,
+            row:Some(0),col:0,cols:4,usage:15,half:false};
+        let osg1=container::signature(&[target.clone()],false);
+        let bytes=crate::dxbc::build(&[(FourCC::OSG1,&osg1)]);
+        let c=Container::parse(&bytes).unwrap();
+        let p=ir::build(&native.patched_code(),native.wave64,native.vgprs).unwrap();
+        let st=structure::structure(&p).unwrap();
+        let res=resource::track(&p,&native.layout,native.stage,Some(&st)).unwrap();
+        let io=io::raise(&p,&native).unwrap();
+        assert!(super::early_reject_eligible(&native,&p,&res,&[target.clone()]));
+        let mut unsafe_native=native.clone();
+        unsafe_native.used[0].kind=crate::ResourceType::Uav;
+        assert!(!super::early_reject_eligible(&unsafe_native,&p,&res,&[target.clone()]));
+        assert!(!super::early_reject_eligible(&native,&p,&resource::Resources::default(),&[target]));
+        let shaders=[false,true].map(|on|{
+            let old=super::EARLY_REJECT_SCOPE.replace((on,false));
+            let mut ps=emit(&c,&native,&p,&st,&io,&res).unwrap();
+            let selected=super::EARLY_REJECT_SCOPE.replace(old).1;
+            assert_eq!(selected,on,"production flag activation");
+            validator.validate(&mut ps.dxil).unwrap();
+            ps
+        });
+        assert_ne!(shaders[0].dxil,shaders[1].dxil);
+        let mut comparable=shaders[1].clone();
+        comparable.dxil.clone_from(&shaders[0].dxil);
+        assert_eq!(comparable,shaders[0]);
+        for color in [[0.125,0.5,0.875,1.0],[0.75,0.25,0.5,0.625]] {
+            let texels=[color];
+            for (z,stencil) in [(0.25f32,0x25),(0.5,0xa7),(0.75,0xe1)] {
+                let mut results=Vec::new();
+                for ps in &shaders {
+                    let root=host.root_signature_for(&[(&ms,D3D12_SHADER_VISIBILITY_MESH),(ps,D3D12_SHADER_VISIBILITY_PIXEL)]).unwrap();
+                    let depth=D3D12_DEPTH_STENCIL_DESC {
+                        DepthEnable:true.into(),DepthWriteMask:D3D12_DEPTH_WRITE_MASK_ZERO,
+                        DepthFunc:D3D12_COMPARISON_FUNC_LESS,StencilEnable:false.into(),..Default::default()
+                    };
+                    let pso=host.mesh_pipeline_depth(&root,&ms.dxil,&ps.dxil,Some((depth,DXGI_FORMAT_D32_FLOAT_S8X24_UINT))).unwrap();
+                    let result=host.draw_readonly_depth(&root,&pso,&Draw {
+                        roots:vec![(0,Root::Constants(vec![0])),(1,Root::Constants(vec![0;ps.user_data_dwords().max(1) as usize]))],
+                        textures:&[(1,1,&texels)],samplers:&[],vertices:&[],stride:0,size:(16,16),mesh_groups:1,
+                    },(z,stencil)).unwrap();
+                    let expected=if z>0.5 {color}else{[0.0;4]};
+                    assert_eq!(result.0,vec![expected;256]);
+                    assert_eq!(result.1,vec![z.to_bits();256]);
+                    assert_eq!(result.2,vec![stencil;256]);
+                    results.push(result);
+                }
+                assert_eq!(results[0],results[1]);
+                println!("EARLY_REJECT_TEXTURE_EXACT z={z} stencil={stencil} color={color:?}");
+            }
         }
     }
 

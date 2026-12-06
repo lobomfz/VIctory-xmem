@@ -19,5 +19,5 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p victory-shader --lib early_reject_render_exact -- --ignored --nocapture --test-threads=1 | tee exact.log
-          test "$(grep -c 'EARLY_REJECT_RENDER_EXACT z=' exact.log)" = 3
+          cargo test --locked -p victory-shader --lib early_reject_texture_exact -- --ignored --nocapture --test-threads=1 | tee exact.log
+          test "$(grep -c 'EARLY_REJECT_TEXTURE_EXACT z=' exact.log)"  = 6
