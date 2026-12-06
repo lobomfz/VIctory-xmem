@@ -175,26 +175,46 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// CPU side held the same before or not.
 #[cfg(test)]
 static ANNOUNCED_CREDIT: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static ANNOUNCED_REFRESH: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static ANNOUNCED_TEST: AtomicU8 = AtomicU8::new(0);
+
+fn announced_feed_enabled() -> bool {
+    #[cfg(test)]
+    match ANNOUNCED_TEST.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static FEED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FEED.get_or_init(|| {
+        std::env::var("VICTORY_ANNOUNCED_SHADOW_COPY").as_deref() == Ok("1")
+    })
+}
 
 pub(crate) fn send_copied(dst: usize, len: usize, announcement: Option<u64>) {
-    static FEED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *FEED.get_or_init(|| {
-        std::env::var("VICTORY_ANNOUNCED_SHADOW_COPY").as_deref() == Ok("1")
-    });
+    let enabled = announced_feed_enabled();
     for shadow in carded_copies() {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), dst.saturating_add(len).min(end));
         if from >= to {
             continue;
         }
+        // Serialize capture and consumption on this replica only while the
+        // experiment is enabled. Lock order: announced -> copied -> ranged.
+        // Disabled callers do not acquire the new mutex.
+        let mut pending = enabled.then(|| shadow.announced.lock().unwrap_or_else(|e| e.into_inner()));
         // Only a kernel-watched, ordinary GPU-local replica can credit a
         // complete announced page. GPU-owned and uncertain ranges stay on
         // the original refresh path.
-        if enabled
+        if pending.is_some()
             && shadow.watched.load(Ordering::Relaxed) == 1
             && !shadow.changes_only.load(Ordering::Relaxed)
             && shadow.card.as_ref().is_some_and(|card| card.on_card)
             && announcement.is_some()
+            && (from / PAGE..=(to - 1) / PAGE).any(|page|
+                from <= (page * PAGE).max(start) && to >= ((page + 1) * PAGE).min(end))
             && let Some(stamp) = crate::watch::announced_recheck(from, to)
         {
             let mut copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -203,7 +223,7 @@ pub(crate) fn send_copied(dst: usize, len: usize, announcement: Option<u64>) {
             if crate::host::read(from as *const u8, data, to - from) {
                 shadow.card_changed(from - start, to - start);
                 let bytes = credit_announced_pages(&mut copied, start, end, from, to, stamp);
-                let mut pending = shadow.announced.lock().unwrap_or_else(|e| e.into_inner());
+                let pending = pending.as_mut().expect("enabled feed lock");
                 for page in from / PAGE..=(to - 1) / PAGE {
                     if from <= (page * PAGE).max(start) && to >= ((page + 1) * PAGE).min(end) {
                         pending.insert(page);
@@ -339,6 +359,127 @@ mod card_tests {
         println!("ANNOUNCED_SHADOW_EXACT enabled={enabled} bytes={credited} readback={}", 3 * len);
         drop(shadow);
         unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE); }
+    }
+
+    #[test]
+    #[ignore = "isolated D3D12 replica lifetime and unavailable watch test"]
+    fn announced_copy_overlapping_readback() {
+        use super::*;
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE,
+        };
+        let host = host().expect("selected D3D12 host");
+        let enabled = announced_feed_enabled();
+        for watched in [false, true] {
+            let len = 3 * PAGE;
+            let flags = MEM_COMMIT | MEM_RESERVE | if watched { 0x0020_0000 } else { 0 };
+            let ptr = unsafe { VirtualAlloc(std::ptr::null(), len, flags, PAGE_READWRITE) }.cast::<u8>();
+            assert!(!ptr.is_null());
+            unsafe { std::ptr::write_bytes(ptr, 0x17, len); }
+            let a = two_sided(ptr as u64, (2 * PAGE) as u64, false).expect("first replica");
+            let b = two_sided(unsafe { ptr.add(PAGE) } as u64, (2 * PAGE) as u64, false).expect("overlap replica");
+            for (shadow, off) in [(&a, 0), (&b, PAGE)] {
+                assert!(shadow.card.as_ref().unwrap().on_card);
+                shadow.update(ptr as usize + off, 2 * PAGE);
+                assert_eq!(shadow.watched.load(Ordering::Relaxed) == 1, watched);
+            }
+            if !watched {
+                assert!(crate::watch::announced_recheck(ptr as usize, ptr as usize + len).is_none());
+            }
+            let before = ANNOUNCED_CREDIT.load(Ordering::Relaxed);
+            let mut expected = vec![0x17u8; len];
+            let src = vec![0x65u8; 2 * PAGE];
+            expected[..2 * PAGE].copy_from_slice(&src);
+            let list = host.new_list().expect("list");
+            list.defer_copy(ptr, src.as_ptr(), src.len());
+            if watched && enabled {
+                let address = ptr as usize + PAGE + 17;
+                expected[PAGE + 17] = 0x9b;
+                list.defer_host(move || {
+                    std::thread::spawn(move || unsafe { (address as *mut u8).write(0x9b); }).join().unwrap();
+                });
+            }
+            list.defer_refresh(&a, ptr as usize, 2 * PAGE);
+            list.defer_refresh(&b, ptr as usize + PAGE, 2 * PAGE);
+            let (dst, out) = host.shared_buffer((4 * PAGE) as u64).expect("readback");
+            unsafe {
+                list.list.CopyBufferRegion(&dst, 0, &a.buffer, 0, (2 * PAGE) as u64);
+                list.list.CopyBufferRegion(&dst, (2 * PAGE) as u64, &b.buffer, 0, (2 * PAGE) as u64);
+            }
+            let weak_a = Arc::downgrade(&a);
+            let weak_b = Arc::downgrade(&b);
+            drop(a);
+            drop(b);
+            assert!(weak_a.upgrade().is_some() && weak_b.upgrade().is_some());
+            list.close();
+            host.execute(&[&list]);
+            let bytes = unsafe { std::slice::from_raw_parts(out.cast::<u8>(), 4 * PAGE) };
+            assert_eq!(&bytes[..2 * PAGE], &expected[..2 * PAGE]);
+            assert_eq!(&bytes[2 * PAGE..], &expected[PAGE..]);
+            let credited = ANNOUNCED_CREDIT.load(Ordering::Relaxed) - before;
+            assert_eq!(credited, if watched && enabled { (3 * PAGE) as u64 } else { 0 });
+            drop(list);
+            unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE); }
+            println!("ANNOUNCED_OVERLAP enabled={enabled} watched={watched} credits={credited} oracle=exact");
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated paired real D3D12 preparation/submission and refresh measurement"]
+    fn announced_copy_paired_cost() {
+        use super::*;
+        use std::time::Instant;
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE,
+        };
+        let host = host().expect("selected D3D12 host");
+        let run = |enabled: bool, count: usize| {
+            ANNOUNCED_TEST.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+            let len = 4 * PAGE;
+            let ptr = unsafe {
+                VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE | 0x0020_0000, PAGE_READWRITE)
+            }.cast::<u8>();
+            assert!(!ptr.is_null());
+            unsafe { std::ptr::write_bytes(ptr, 0x17, len); }
+            let shadow = two_sided(ptr as u64, len as u64, false).expect("replica");
+            assert!(shadow.card.as_ref().unwrap().on_card);
+            shadow.update(ptr as usize, len);
+            assert_eq!(shadow.watched.load(Ordering::Relaxed), 1);
+            let credit = ANNOUNCED_CREDIT.load(Ordering::Relaxed);
+            let refresh = ANNOUNCED_REFRESH.load(Ordering::Relaxed);
+            let src = vec![0x65u8; count];
+            let start = Instant::now();
+            let list = host.new_list().expect("list");
+            list.defer_copy(ptr, src.as_ptr(), count);
+            list.defer_refresh(&shadow, ptr as usize, len);
+            let (dst, out) = host.shared_buffer(len as u64).expect("readback");
+            unsafe { list.list.CopyBufferRegion(&dst, 0, &shadow.buffer, 0, len as u64); }
+            list.close();
+            let record = start.elapsed().as_nanos();
+            let start = Instant::now();
+            host.execute(&[&list]);
+            let submit = start.elapsed().as_nanos();
+            let result = unsafe { std::slice::from_raw_parts(out.cast::<u8>(), len) };
+            assert!(result[..count].iter().all(|&b| b == 0x65));
+            assert!(result[count..].iter().all(|&b| b == 0x17));
+            let credited = ANNOUNCED_CREDIT.load(Ordering::Relaxed) - credit;
+            let refreshed = ANNOUNCED_REFRESH.load(Ordering::Relaxed) - refresh;
+            assert_eq!(credited, if enabled { (count / PAGE * PAGE) as u64 } else { 0 });
+            drop(list);
+            drop(shadow);
+            unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE); }
+            (record, submit, credited, refreshed)
+        };
+        for (shape, count) in [("partial", PAGE / 2), ("page", PAGE), ("full", 4 * PAGE)] {
+            for enabled in [false, true] { let _ = run(enabled, count); }
+            for block in 0..8 {
+                for enabled in if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] } {
+                    let (record, submit, credit, refresh) = run(enabled, count);
+                    println!("ANNOUNCED_PAIRED shape={shape} block={block} enabled={enabled} record_ns={record} submit_ns={submit} credit={credit} refresh={refresh} oracle=exact");
+                }
+            }
+        }
+        ANNOUNCED_TEST.store(0, Ordering::Relaxed);
     }
 
     #[test]
@@ -1275,8 +1416,10 @@ impl Shadow {
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
-        if self.announced.lock().unwrap_or_else(|e| e.into_inner())
-            .range(from / PAGE..to.div_ceil(PAGE)).next().is_some()
+        let pending = announced_feed_enabled()
+            .then(|| self.announced.lock().unwrap_or_else(|e| e.into_inner()));
+        if pending.as_ref().is_some_and(|pages|
+            pages.range(from / PAGE..to.div_ceil(PAGE)).next().is_some())
         {
             return false;
         }
@@ -1310,14 +1453,22 @@ impl Shadow {
         // A credited snapshot is not a promise that the CPU stopped writing.
         // Query the real watch before consuming its credit, even inside the
         // standing submission. Never skip a refresh on an uncertain answer.
-        let pending: Vec<_> = self.announced.lock().unwrap_or_else(|e| e.into_inner())
-            .range(from / PAGE..to.div_ceil(PAGE)).copied().collect();
-        if !pending.is_empty() {
-            if crate::watch::announced_recheck(from, to).is_none() {
-                self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        // Keep the guard through the refresh: another capture must not
+        // publish a credit between this recheck and copy_stale's snapshot.
+        let mut announced = announced_feed_enabled()
+            .then(|| self.announced.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(pages) = announced.as_mut() {
+            let first = from / PAGE;
+            let last = to.div_ceil(PAGE);
+            if pages.range(first..last).next().is_some() {
+                if crate::watch::announced_recheck(from, to).is_none() {
+                    self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                }
+                // Remove only the consumed interval without allocating a Vec.
+                let mut after = pages.split_off(&first);
+                let mut later = after.split_off(&last);
+                pages.append(&mut later);
             }
-            let mut announced = self.announced.lock().unwrap_or_else(|e| e.into_inner());
-            for page in pending { announced.remove(&page); }
         }
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
@@ -1327,6 +1478,8 @@ impl Shadow {
                 self.watched
                     .store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
+                #[cfg(test)]
+                ANNOUNCED_REFRESH.fetch_add(copied as u64, Ordering::Relaxed);
                 self.refresh_check();
                 #[cfg(feature = "diagnostics")]
                 {
@@ -1345,6 +1498,8 @@ impl Shadow {
         self.copy(from, to);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+        #[cfg(test)]
+        ANNOUNCED_REFRESH.fetch_add((to - from) as u64, Ordering::Relaxed);
         to - from
     }
 
