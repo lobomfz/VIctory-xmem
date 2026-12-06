@@ -1,10 +1,11 @@
 name: BTD linear texture stream
 on:
   push:
-    branches: ['btd/phase13-linear-texture-stream-20261206']
+    branches: ['perf/phase13-linear-texture-stream-20261206']
 jobs:
   exact:
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       VICTORY_D3D12_WARP: '1'
     steps:
@@ -17,6 +18,15 @@ jobs:
           test "$(grep -c 'LINEAR_STREAM_EXACT width=' linear.log)" = 96
           echo "width,height,block,arm,mode,prep_ns,total_ns,bytes" > linear.csv
           grep 'LINEAR_STREAM_EXACT width=' linear.log | sed -E 's/.*width=([0-9]+) height=([0-9]+) block=([0-9]+) arm=([0-9]+) mode=([0-9]+) prep_ns=([0-9]+) total_ns=([0-9]+) bytes=([0-9]+).*/\1,\2,\3,\4,\5,\6,\7,\8/' >> linear.csv
+      - name: Actual watched refresh off/on
+        shell: bash
+        run: |
+          set -euo pipefail
+          for enabled in 0 1; do
+            VICTORY_LINEAR_TEXTURE_STREAM=$enabled cargo test --locked -p victory-gpu --features diagnostics --lib linear_stream_production_refresh_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "production-$enabled.log"
+            test "$(grep -c 'LINEAR_PRODUCTION pass=' "production-$enabled.log")" -eq 6
+            grep -q "LINEAR_PRODUCTION_FAULT enabled=" "production-$enabled.log"
+          done
       - run: cargo check --locked -p victory-gpu --all-targets
       - uses: actions/upload-artifact@v4
         if: always()
@@ -25,3 +35,4 @@ jobs:
           path: |
             linear.log
             linear.csv
+            production-*.log
