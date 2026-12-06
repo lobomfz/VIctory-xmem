@@ -9,6 +9,25 @@ const MAX_BYTES: usize = 16 << 20;
 const MAX_RUNS: usize = 64 * 1024;
 type Result<T> = std::result::Result<T, vk::Result>;
 
+fn software_test_allowed() -> bool {
+    #[cfg(test)]
+    { return std::env::var("VICTORY_VK_TEST_SOFTWARE").as_deref() == Ok("1"); }
+    #[cfg(not(test))]
+    { false }
+}
+
+fn eligible_adapter(props: &vk::PhysicalDeviceProperties, software_test: bool) -> bool {
+    let kind = props.device_type;
+    let physical_amd = props.vendor_id == 0x1002 &&
+        matches!(kind, vk::PhysicalDeviceType::DISCRETE_GPU | vk::PhysicalDeviceType::INTEGRATED_GPU);
+    (physical_amd || (software_test && kind == vk::PhysicalDeviceType::CPU)) &&
+        props.api_version >= vk::API_VERSION_1_1 &&
+        props.limits.max_storage_buffer_range >= MAX_BYTES as u32 &&
+        props.limits.max_compute_work_group_invocations >= 64 &&
+        props.limits.max_compute_work_group_size[0] >= 64 &&
+        props.limits.max_compute_work_group_count[0] >= MAX_RUNS.div_ceil(64) as u32
+}
+
 struct Context {
     _entry: Entry,
     instance: Instance,
@@ -51,7 +70,7 @@ impl Context {
                 let props = s.instance.get_physical_device_properties(p);
                 let family = s.instance.get_physical_device_queue_family_properties(p).iter().position(|q|
                     q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::COMPUTE))?;
-                if props.limits.max_storage_buffer_range < MAX_BYTES as u32 { return None; }
+                if !eligible_adapter(&props, software_test_allowed()) { return None; }
                 Some((p, family as u32))
             }).collect();
             let index = match std::env::var("VICTORY_VK_DEVICE") {
@@ -221,6 +240,39 @@ pub fn detile(layout:&Layout,tiled:&[u8],mip:u32,slice:u32,linear:&mut[u8],pitch
 mod tests{
     use super::*;
     use victory_formats::texture::Desc;
+    #[test]
+    fn adapter_policy_rejects_non_amd_and_software() {
+        let mut p = vk::PhysicalDeviceProperties::default();
+        p.api_version = vk::API_VERSION_1_1;
+        p.limits.max_storage_buffer_range = MAX_BYTES as u32;
+        p.limits.max_compute_work_group_invocations = 64;
+        p.limits.max_compute_work_group_size[0] = 64;
+        p.limits.max_compute_work_group_count[0] = MAX_RUNS.div_ceil(64) as u32;
+        p.device_type = vk::PhysicalDeviceType::CPU;
+        assert!(!eligible_adapter(&p, false));
+        assert!(eligible_adapter(&p, true));
+        p.device_type = vk::PhysicalDeviceType::DISCRETE_GPU;
+        p.vendor_id = 0x10de;
+        assert!(!eligible_adapter(&p, true));
+        p.vendor_id = 0x1002;
+        assert!(eligible_adapter(&p, false));
+        p.limits.max_compute_work_group_invocations = 32;
+        assert!(!eligible_adapter(&p, false));
+    }
+
+    #[test]
+    #[ignore = "isolated software-only ICD, override disabled"]
+    fn software_adapter_falls_back_unchanged() {
+        assert!(!software_test_allowed());
+        let layout = Layout::new(&Desc{dimension:Dimension::Tex2d,width:128,height:128,depth:1,mips:1,element_bytes:4,block:1,samples:1,swizzle:Swizzle(5)}).unwrap();
+        let tiled = vec![7; layout.size as usize];
+        let mut output = vec![0xA5; 65536];
+        for _ in 0..2 {
+            assert!(!detile(&layout,&tiled,0,0,&mut output,512));
+            assert!(output.iter().all(|&x| x == 0xA5));
+        }
+    }
+
     #[test]
     fn actual_vulkan_detile_exact(){
         assert_eq!(std::env::var("VICTORY_VK_COMPUTE").as_deref(),Ok("1"));
