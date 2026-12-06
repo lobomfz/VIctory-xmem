@@ -127,6 +127,7 @@ fn resolved_records_production_binder() {
                 for n in 0..count {crate::descriptor::create_srv(null,images[n as usize],null.cast(),table+32*u64::from(n));}
                 state.set_table(true,0,table);
                 let mut hits=0;
+                let mut bind_ns=0u128;
                 let start=Instant::now();
                 for i in 0..16u64 {
                     if scenario=="late" && i==8 {
@@ -134,14 +135,18 @@ fn resolved_records_production_binder() {
                         state.set_table(true,0,table);
                     }
                     state.set_table(true,1,table+32*(8+i));
+                    let bind_start=Instant::now();
                     assert!(state.bind(&list,p,true),"production binder");
+                    bind_ns+=bind_start.elapsed().as_nanos();
                     let resolved=state.test_resolved_words(p);
                     assert_eq!(resolved.len(),if enabled {count as usize} else {0});
                     if enabled {assert!(resolved.iter().all(|&x| x!=0),"static scope must activate");}
                     hits+=resolved.iter().filter(|&&x| x!=0).count();
                     unsafe { list.list.Dispatch(1,1,1); }
                 }
-                list.close();host.execute(&[&list]);
+                list.close();
+                let record_ns=start.elapsed().as_nanos();
+                host.execute(&[&list]);
                 let ns=start.elapsed().as_nanos();
                 for (i,(_,data)) in outputs.iter().enumerate() {
                     let bank=if scenario=="late"&&i>=8 {4}else{0};
@@ -151,7 +156,7 @@ fn resolved_records_production_binder() {
                 }
                 assert_eq!(host.log_messages(),None);
                 list.reset();
-                if sample==1 {println!("RESOLVED_BIND_EXACT count={count} scenario={scenario} enabled={} ns={ns} hits={hits}",enabled as u8);}
+                if sample==1 {println!("RESOLVED_BIND_EXACT count={count} scenario={scenario} enabled={} ns={ns} hits={hits} bind_ns={bind_ns} record_ns={record_ns}",enabled as u8);}
             }
         }
         slot::<Release>(pipeline,0x10)(pipeline);
