@@ -3662,13 +3662,20 @@ fn bc_band_upload_exact() {
 #[test]
 #[ignore = "isolated native watched staging refresh and real texture readback"]
 fn bc_band_production_refresh_exact() {
+    for width in [512,4096] {
+        bc_band_refresh_case(width);
+    }
+}
+
+#[cfg(test)]
+fn bc_band_refresh_case(width: u32) {
     use std::sync::atomic::Ordering::{Relaxed, Acquire};
     use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC1_UNORM;
     use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, MEM_DECOMMIT, PAGE_READWRITE};
     let host = host().expect("selected D3D12 host");
     let enabled = std::env::var("VICTORY_BC_BAND_STREAM").as_deref() == Ok("1");
-    let (width,height) = (4096u32,4096u32);
+    let height = width;
     let layout = Layout::new(&Desc {dimension:Dimension::Tex2d,width,height,depth:1,mips:1,element_bytes:8,block:4,samples:1,swizzle:Swizzle::SW_4KB_S}).unwrap();
     let size = layout.size as usize;
     let memory = unsafe { VirtualAlloc(std::ptr::null(),size,MEM_COMMIT | MEM_RESERVE | 0x0020_0000,PAGE_READWRITE) }.cast::<u8>();
@@ -3685,7 +3692,7 @@ fn bc_band_production_refresh_exact() {
     let mut rows = 0;
     let mut total = 0;
     unsafe { host.device.GetCopyableFootprints(&desc,0,1,0,Some(&mut footprint),Some(&mut rows),None,Some(&mut total)); }
-    assert!(size >= 8 << 20);
+    let eligible = size >= 8 << 20;
     assert_eq!(total as usize, size);
     let make = || {
         let (buffer,data)=host.texture_staging(total).unwrap();
@@ -3728,6 +3735,7 @@ fn bc_band_production_refresh_exact() {
             unsafe {memory.add(at).write(expected[at]);}
         }
         let mut lists=Vec::new();
+        let started=std::time::Instant::now();
         for index in 0..2 {
             let stage=&stages[index];
             let bytes=stage.refresh_timed();
@@ -3758,9 +3766,9 @@ fn bc_band_production_refresh_exact() {
                 assert_eq!(unsafe{std::slice::from_raw_parts(out.cast::<u8>(),total as usize)},linear);
             }
         }
-        println!("BC_PRODUCTION pass={pass} enabled={enabled} changed={changed} oracle=exact");
+        println!("BC_PRODUCTION pass={pass} enabled={enabled} changed={changed} width={width} eligible={eligible} total_ns={} oracle=exact",started.elapsed().as_nanos());
     }
-    assert_eq!(BC_REFRESH_HITS.load(Relaxed)-start,if enabled {6} else {0});
+    assert_eq!(BC_REFRESH_HITS.load(Relaxed)-start,if enabled && eligible {6} else {0});
     // Exercise the same fault-tolerant source copy with an unmapped tail.
     // The kernel watch path can refuse this range, so test the copy itself
     // separately rather than assert it remains eligible for write-watch.
@@ -3769,13 +3777,14 @@ fn bc_band_production_refresh_exact() {
     let mut reference=vec![0xA5;size];
     crate::host::copy_mapped(reference.as_mut_ptr(),memory,size,false);
     assert_eq!(reference,expected);
-    if enabled {
+    if enabled && eligible {
         assert_eq!(stages[0].stream_watched_bc(),Some(size));
         let mut linear = vec![0; total as usize];
         layout.detile(&reference,0,0,&mut linear,footprint.Footprint.RowPitch as usize,total as usize).unwrap();
         assert_eq!(unsafe{std::slice::from_raw_parts(stages[0].data,total as usize)},linear);
     }
+    if !eligible { assert!(stages[0].stream_watched_bc().is_none()); }
     drop(stages);
     assert_ne!(unsafe{VirtualFree(memory.cast(),0,MEM_RELEASE)},0);
-    println!("BC_PRODUCTION_FAULT enabled={enabled} oracle=exact");
+    println!("BC_PRODUCTION_FAULT enabled={enabled} width={width} oracle=exact");
 }
