@@ -354,4 +354,47 @@ void main(uint lane : SV_GroupIndex) {
             }
         }
     }
+    // The title container is supplied locally, never committed or uploaded.
+    // This exercises the real admission and production translate entry point.
+    // It establishes translation and binding parity, not execution parity.
+    #[test]
+    #[ignore = "requires locally captured original title containers"]
+    fn semantic_relocation_original_capture_abi() {
+        use super::super::{lower,translate,translate_native,semantic_relocation_binding_abi_equal};
+        let root=std::env::var_os("VICTORY_RELOCATION_CAPTURE_DIR").expect("local capture directory required");
+        let root=std::path::PathBuf::from(root);
+        assert!(super::super::semantic_relocation_on(),"enable actual production admission");
+        lower::set_thread_max_wave(Some(32));
+        let mut matched=std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(root).expect("capture directory") {
+            let path=entry.unwrap().path();
+            if !path.is_file() { continue; }
+            let bytes=std::fs::read(path).unwrap();
+            let hash=blake3::hash(&bytes);
+            let key=u64::from_be_bytes(hash.as_bytes()[..8].try_into().unwrap());
+            if !KNOWN.iter().any(|&(known,_)|known==key) { continue; }
+            let c=crate::dxbc::Container::parse(&bytes).expect("original container");
+            let part=c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC)).expect("native part");
+            let native=crate::native_programs(part.data).unwrap().into_iter()
+                .find(|p|p.stage==HwStage::Cs).expect("original compute program");
+            assert!(replacement(&bytes,&native).is_some(),"original hash/native admission");
+            let original=translate_native(&c,&native).expect("original production translation");
+            let candidate=translate(&bytes).expect("candidate production translation");
+            assert!(semantic_relocation_binding_abi_equal(&original,&candidate));
+            assert_ne!(original.dxil,candidate.dxil,"candidate must actually activate");
+            #[cfg(windows)]
+            {
+                use super::super::validator;
+                let mut v=validator::Validator::load(validator::Validator::default_path().as_deref()).expect("DXIL validator");
+                v.validate(&mut original.dxil.clone()).expect("original DXIL");
+                v.validate(&mut candidate.dxil.clone()).expect("candidate DXIL");
+            }
+            if matched.insert(key) {
+                println!("SEMANTIC_RELOCATION_CAPTURE_ABI hash={} original_bytes={} candidate_bytes={} activated=true oracle=exact_binding",hash.to_hex(),original.dxil.len(),candidate.dxil.len());
+            }
+        }
+        lower::set_thread_max_wave(None);
+        assert_eq!(matched.len(),KNOWN.len(),"both known original captures required");
+    }
+
 }
