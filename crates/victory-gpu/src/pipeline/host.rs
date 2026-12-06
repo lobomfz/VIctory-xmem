@@ -1500,6 +1500,8 @@ mod tests {
         assert!(host.mesh_shaders());
         let dxc=dxc().expect("SDK dxc");
         let dir=tempfile::tempdir().unwrap();
+        super::super::library::use_pipeline_cache(dir.path().join("pipeline-cache"));
+        let cache_supported=super::super::library::native_id().is_some();
         let ms=compile(&dxc,dir.path(),MS,"ms_6_5");
         let base=compile(&dxc,dir.path(),PS,"ps_6_5");
         let early=compile(&dxc,dir.path(),"[earlydepthstencil] float4 main() : SV_Target { return 1; }","ps_6_5");
@@ -1516,11 +1518,15 @@ mod tests {
         assert_ne!(a,b);
         mesh_pipeline(&host.device,&root,code(&ms),code(&base),&g,false,&a).expect("baseline");
         mesh_pipeline(&host.device,&root,code(&ms),code(&early),&g,false,&b).expect("early");
+        // Stores are asynchronous; flush the real writer before attempting reload.
+        super::super::library::save(true);
         let loaded=super::super::library::LOADED.load(Ordering::Relaxed);
         mesh_pipeline(&host.device,&root,code(&ms),code(&base),&g,false,&a).expect("baseline reload");
         mesh_pipeline(&host.device,&root,code(&ms),code(&early),&g,false,&b).expect("early reload");
-        assert!(super::super::library::LOADED.load(Ordering::Relaxed)>=loaded+2);
-        println!("EARLY_REJECT_NATIVE_PSO distinct=2 reload=2 oracle=exact");
+        let reloaded=super::super::library::LOADED.load(Ordering::Relaxed)-loaded;
+        if cache_supported { assert_eq!(reloaded,2,"supported library must reload both distinct entries"); }
+        else { assert_eq!(reloaded,0,"unsupported library must use creation fallback"); }
+        println!("EARLY_REJECT_NATIVE_PSO distinct=2 reload={reloaded} cache_supported={cache_supported} oracle=exact");
     }
 
     fn targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
