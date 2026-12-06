@@ -344,6 +344,11 @@ fn native_packed_fp16_chain_matches_exact_cases() {
 
 #[test]
 fn native_packed_fp16_multiply_exceptional_and_join() {
+    let physical = std::env::var("VICTORY_FP16_TEST_AMD").as_deref()==Ok("1");
+    let device=Host::new(!physical).expect("selected D3D12 device");
+    if physical {assert!(device.physical_amd_native16(),"physical AMD RDNA native16 required");}
+    println!("FP16_ADAPTER physical={physical} name={:?}",device.adapter_name());
+    let devices=[(if physical {"amd"} else {"warp"}, !physical)];
     // v_pk_mul_f16 and v_pk_add_f16 with independent high/low operands.
     let mul = [0xcc104000, 0x1a020501];
     let add = [0xcc0f4000, 0x1a020501];
@@ -385,16 +390,18 @@ fn native_packed_fp16_multiply_exceptional_and_join() {
         assert_eq!(base.dxil, refused.dxil, "{name}: unsupported device must fall back");
         assert_ne!(base.dxil, native.dxil, "{name}: native path must activate");
         let mut expected = vec![None; cases.len()];
-        run_cases_on(&base, &cases, &[("warp", true)], |_, i, _, got| {
+        run_cases_on(&base, &cases, &devices, |_, i, _, got| {
             assert!(expected[i].replace(got).is_none());
         });
         assert!(expected.iter().all(Option::is_some), "{name}: baseline execution missing");
         let mut executed = 0;
-        run_cases_on(&native, &cases, &[("warp", true)], |backend, i, _, got| {
+        let mut nan_payload_differences=0;
+        run_cases_on(&native, &cases, &devices, |backend, i, _, got| {
             let want = expected[i].unwrap();
             for shift in [0, 16] {
                 let (a, b) = ((got >> shift) as u16, (want >> shift) as u16);
                 if is_f16_nan(b) {
+                    nan_payload_differences+=usize::from(a!=b);
                     assert!(is_f16_nan(a), "{backend} {name} case={i} NaN class");
                 } else {
                     assert_eq!(a, b, "{backend} {name} case={i} half={shift}");
@@ -403,7 +410,7 @@ fn native_packed_fp16_multiply_exceptional_and_join() {
             executed += 1;
         });
         assert_eq!(executed, cases.len(), "{name}: native execution missing");
-        println!("PACKED_FP16_EXACT op={name} cases={executed}");
+        println!("PACKED_FP16_EXACT op={name} cases={executed} physical={physical} nan_payload_differences={nan_payload_differences}");
     }
 }
 

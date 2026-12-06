@@ -222,6 +222,17 @@ impl Host {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn physical_amd_native16(&self) -> bool {
+        let Ok(desc)=adapter_desc(&self.device) else {return false;};
+        let mut options=D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        desc.VendorId==0x1002 && desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32==0
+            && self.translation_caps().is_some_and(|(_,rdna)|rdna)
+            && unsafe {self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,(&raw mut options).cast(),size_of_val(&options) as u32
+            )}.is_ok() && options.Native16BitShaderOpsSupported.as_bool()
+    }
+
     /// The maximum wave size and whether the adapter is AMD RDNA, for
     /// offline shader translation followed by host pipeline creation.
     pub fn translation_caps(&self) -> Option<(u32, bool)> {
