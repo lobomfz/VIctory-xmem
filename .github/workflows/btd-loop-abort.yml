@@ -34,3 +34,17 @@ jobs:
         run: cargo test --locked -p victory-shader --lib
       - if: always() && runner.os == 'Windows'
         run: cargo check --locked -p victory-gpu
+      - if: runner.os == 'Windows' && matrix.enabled == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p victory-shader --lib loop_abort_nested_paired_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee paired.txt
+          test "$(grep -c 'LOOP_NESTED_PAIRED wave64=' paired.txt)" -eq 64
+      - if: always() && runner.os == 'Windows' && matrix.enabled == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: loop-abort-paired
+          path: |
+            paired.txt
+            loop-exact.log
+            nested.txt
