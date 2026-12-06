@@ -3486,3 +3486,87 @@ mod allocation_costs {
         }
     }
 }
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "real asynchronous texture prelude uploads with independent overlapping replicas"]
+fn stream_prelude_flight_exact() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use victory_formats::texture::{Desc,Dimension,Layout,Swizzle};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_BC1_UNORM,DXGI_SAMPLE_DESC};
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,MEM_COMMIT,MEM_RESERVE,MEM_RELEASE,PAGE_READWRITE};
+    let host=host().expect("selected D3D12 host");
+    for committed in [true, false] {
+    for (width,element_bytes,block,swizzle,format) in [
+        (256u32,4,1,Swizzle::LINEAR,DXGI_FORMAT_R8G8B8A8_UNORM),
+        (4096,8,4,Swizzle::SW_4KB_S,DXGI_FORMAT_BC1_UNORM),
+    ] {
+        let layout=Layout::new(&Desc{dimension:Dimension::Tex2d,width,height:width,depth:1,mips:1,element_bytes,block,samples:1,swizzle}).unwrap();
+        let size=layout.size as usize;
+        let memory=unsafe{VirtualAlloc(std::ptr::null(),size,MEM_COMMIT|MEM_RESERVE|0x0020_0000,PAGE_READWRITE)}.cast::<u8>();
+        assert!(!memory.is_null());
+        let desc=D3D12_RESOURCE_DESC{Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:width as u64,Height:width,
+            DepthOrArraySize:1,MipLevels:1,Format:format,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Layout:D3D12_TEXTURE_LAYOUT_UNKNOWN,..Default::default()};
+        let mut fp=D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut rows=0;let mut total=0;
+        unsafe{host.device.GetCopyableFootprints(&desc,0,1,0,Some(&mut fp),Some(&mut rows),None,Some(&mut total));}
+        let mut pending=Vec::new();
+        for pass in 0..3 {
+            let tiled=(0..size).map(|i|(i.wrapping_mul(73)^(i>>8)^(pass*29)) as u8).collect::<Vec<_>>();
+            unsafe{std::ptr::copy_nonoverlapping(tiled.as_ptr(),memory,size);}
+            let mut reference=vec![0;total as usize];
+            layout.detile(&tiled,0,0,&mut reference,fp.Footprint.RowPitch as usize,total as usize).unwrap();
+            let heap=D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,CreationNodeMask:1,VisibleNodeMask:1,..Default::default()};
+            let mut texture:Option<ID3D12Resource>=None;
+            let mut owner:Option<ID3D12Heap>=None;
+            unsafe {
+                if committed {
+                    host.device.CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,None,&mut texture).unwrap();
+                } else {
+                    let allocation=host.device.GetResourceAllocationInfo(0,&[desc]);
+                    let heap_desc=D3D12_HEAP_DESC {
+                        SizeInBytes:allocation.SizeInBytes,Properties:heap,Alignment:allocation.Alignment,
+                        Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                    };
+                    host.device.CreateHeap(&heap_desc,&mut owner).unwrap();
+                    host.device.CreatePlacedResource(owner.as_ref().unwrap(),0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,None,&mut texture).unwrap();
+                }
+            }
+            let copy=crate::resource::HostTexture::test_host_copy(texture.unwrap(),0x400,committed);
+            let (buffer,data)=host.texture_staging(total).unwrap();
+            STAGED[0].fetch_add(1,Relaxed);STAGED[1].fetch_add(total,Relaxed);
+            let staging=Arc::new(Staging{buffer,base:0,_piece:None,data,from_recheck:Default::default(),
+                footprints:vec![fp],rows:vec![rows],layout:layout.clone(),mips:1,first:0,level0:0,read:size,
+                serial:copy.serial,holds:copy.holds.clone(),once:Default::default(),bytes:total,shape:[0;4],
+                memory,last:Mutex::default(),dirty:true.into(),dirty_levels:u32::MAX.into(),
+                uploaded:Default::default(),used:Default::default(),expected:Default::default()});
+            let (readback,out)=host.shared_buffer(total).unwrap();
+            let list=host.new_list().unwrap();
+            list.defer_texture(PreludeUpload{staging:staging.clone(),copy:copy.clone(),_placed:None,spared:0});
+            list.settle(&copy,0x800);
+            let sub=D3D12_TEXTURE_COPY_LOCATION{pResource:unsafe{std::mem::transmute_copy(&copy.texture)},Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
+            let placed=D3D12_TEXTURE_COPY_LOCATION{pResource:unsafe{std::mem::transmute_copy(&readback)},Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:fp}};
+            unsafe{list.list.CopyTextureRegion(&placed,0,0,0,&sub,None);}
+            list.keep(&readback);
+            let weak=Arc::downgrade(&staging);
+            drop(staging);drop(copy);
+            list.close();
+            // The deferred production upload is the sole staging owner here.
+            assert!(weak.upgrade().is_some());
+            host.execute_late(vec![crate::list::Detached::test_from_host(list)],vec![0]);
+            pending.push((readback,out,reference,owner));
+        }
+        crate::host::settle_for_fence();
+        for (_,out,reference,_owner) in pending {
+            assert_eq!(unsafe{std::slice::from_raw_parts(out,total as usize)},reference);
+        }
+        assert_ne!(unsafe{VirtualFree(memory.cast(),0,MEM_RELEASE)},0);
+        assert!(host.log_messages().is_none(),"D3D12 debug-layer error after retirement");
+        println!("STREAM_FLIGHT_EXACT width={width} swizzle={} committed={committed} submissions=3 oracle=exact",swizzle.0);
+    }
+    }
+}
