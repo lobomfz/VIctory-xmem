@@ -10,4 +10,5 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked --release -p victory-shader --lib exact_half_scale_ -- --nocapture
       - run: cargo test --locked --release -p victory-shader --lib native_packed_fp16 -- --nocapture --test-threads=1

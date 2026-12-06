@@ -21996,3 +21996,46 @@ fn exact_half_scale_normal_exponent_proof() {
         assert!(exact_half_scale_bounds(bits).is_none());
     }
 }
+
+#[cfg(test)]
+#[test]
+fn exact_half_scale_exhaustive_normal_oracle() {
+    // All half bit patterns, every normal signed power of two. Independent
+    // widened arithmetic verifies the exact normal results selected by admission.
+    let widen = |bits: u16| -> f64 {
+        let exponent = i32::from((bits >> 10) & 31);
+        let fraction = u32::from(bits & 1023);
+        let value = if exponent == 0 { f64::from(fraction) * 2f64.powi(-24) }
+            else if exponent == 31 { if fraction == 0 { f64::INFINITY } else { f64::NAN } }
+            else { f64::from(1024 + fraction) * 2f64.powi(exponent - 25) };
+        if bits & 0x8000 != 0 { -value } else { value }
+    };
+    let mut cases = 0u64;
+    let mut rejected = 0u64;
+    for scale_exponent in 1u16..=30 {
+        for scale_sign in [0u16, 0x8000] {
+            let scale = scale_sign | (scale_exponent << 10);
+            let (lo, hi) = exact_half_scale_bounds(scale).unwrap();
+            for bits in 0u16..=u16::MAX {
+                let exp = u32::from((bits >> 10) & 31);
+                let wide = widen(bits) * widen(scale);
+                let normal = wide.is_finite() && wide.abs() >= 2f64.powi(-14) && wide.abs() <= 65504.0;
+                let admitted = (lo..=hi).contains(&exp);
+                if admitted {
+                    assert!(normal);
+                    let result_exp = exp as i32 + i32::from(scale_exponent) - 15;
+                    let result = ((bits ^ scale_sign) & 0x83ff) | ((result_exp as u16) << 10);
+                    assert_eq!(widen(result).to_bits(), wide.to_bits());
+                    cases += 1;
+                } else {
+                    // Subnormal inputs can scale into normal outputs, but remain
+                    // conservatively on the original conversion path.
+                    if (1..=30).contains(&exp) { assert!(!normal); }
+                    rejected += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(cases + rejected, 60 * 65536);
+    println!("FP16_SCALE_ORACLE exact_normal={cases} fallback={rejected}");
+}
