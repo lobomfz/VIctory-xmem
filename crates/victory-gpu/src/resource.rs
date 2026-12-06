@@ -1165,6 +1165,8 @@ pub(crate) struct HostTexture {
     pub(crate) base: u32,
     /// Tells host copies apart that one texture had one after the other.
     pub(crate) serial: u64,
+    /// Independently committed allocation, never a placed or reserved resource.
+    pub(crate) independently_committed: bool,
     /// Made in place of one with fewer levels: the slots that show that one
     /// are made again once this one was filled whole.
     pub(crate) grown: std::sync::atomic::AtomicBool,
@@ -1700,7 +1702,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
                 !is_alias,
             ),
         };
-        let Some(texture) = texture else {
+        let Some((texture, independently_committed)) = texture else {
             if fit.is_none() {
                 r.host.refused.store(true, Relaxed);
             }
@@ -1720,6 +1722,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
         }
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let mut host = HostTexture::new(texture, state);
+        host.independently_committed = independently_committed;
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
@@ -3034,6 +3037,7 @@ impl HostTexture {
             filled: false,
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
+            independently_committed: false,
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
@@ -3234,7 +3238,7 @@ fn host_texture_in(
     reserved: bool,
     grow: bool,
     allow_pool: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -3312,7 +3316,7 @@ fn host_texture_in(
                 d.width, d.height, d.format, d.flags
             )
         });
-        return Some(t);
+        return Some((t, false));
     }
     if !grow {
         return None;
@@ -3372,7 +3376,7 @@ fn host_texture_in(
             )
         });
     }
-    texture
+    texture.map(|t| (t, !reserved && made.is_ok()))
 }
 
 /// A texture's console memory and description; `None` for buffers.
