@@ -1406,11 +1406,9 @@ mod tests {
             let mut input = tiled.clone();
             let stamp=runs.get();
             runs.set(stamp.wrapping_add(1));
-            if reuse_allocations() { for b in &mut input { *b ^= stamp; } }
+            for b in &mut input { *b ^= stamp; }
             let mut changed_expected=expected.clone();
-            if reuse_allocations() {
-                layout.detile(&input,0,0,&mut changed_expected,pitch,pitch*rows as usize).unwrap();
-            }
+            layout.detile(&input,0,0,&mut changed_expected,pitch,pitch*rows as usize).unwrap();
             let start = Instant::now();
             let prepared = match mode {
                 0 => None,
@@ -1501,6 +1499,7 @@ mod tests {
             println!("GPU_DETILE_REUSE_EXACT reused=1 oracle=exact");
             return;
         }
+        let before=REUSED.load(Ordering::Relaxed);
         run(0); run(2);
         for block in 0..8 {
             let order = if block % 2 == 0 { [0,2,2,0] } else { [2,0,0,2] };
@@ -1510,6 +1509,13 @@ mod tests {
             }
             println!("GPU_DETILE_PRODUCTION block={block} order={order:?} prep_ns={prep:?} total_ns={total:?} oracle=exact physical={physical}");
         }
+        let reused=REUSED.load(Ordering::Relaxed)-before;
+        assert_eq!(reused,if physical && reuse_allocations() {16} else {0});
+        println!("GPU_DETILE_REUSE_SUMMARY enabled={} hits={reused} physical={physical}",reuse_allocations());
+        let idle=std::mem::take(&mut *IDLE.lock().unwrap());
+        drop(idle);
+        assert_eq!(STAGING_LIVE.load(Ordering::Acquire),0);
+
     }
 
     #[test]
