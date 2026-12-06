@@ -34,6 +34,8 @@ jobs:
         run: cargo test --locked -p victory-gpu --lib snapshot_lease_excludes_reclaim_and_rest
       - name: Prepared table late updates and cache identity
         run: cargo test --locked -p victory-gpu --lib prepared_record_reuse_requires_full_table_and_exact_capture
+      - name: Inline descriptor accumulator and overflow
+        run: cargo test --locked -p victory-gpu --lib resolved_slots_inline_and_overflow_exact
       - name: Compile real-UM binder benchmark (execution requires patched AMD RADV)
         run: cargo test --locked -p victory-gpu --features diagnostics --lib resolved_records_production_binder --no-run
       - name: Verify the real-UM fixture's static ABI
