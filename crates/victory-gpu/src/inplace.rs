@@ -280,6 +280,10 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 fn record_view(v: &mut Views, at: usize, len: usize, section: usize, offset: u64) {
     v.generation.entry(section).or_insert_with(next_version);
     v.extend(at, at + len, section, offset);
+    record_view_pages(v, at, len, section, offset);
+}
+
+fn record_view_pages(v: &mut Views, at: usize, len: usize, section: usize, offset: u64) {
     v.views.insert(at, (len, section, offset));
     for k in 0..len.div_ceil(K64) {
         let page = v
@@ -307,8 +311,12 @@ pub fn title_memory_page_run(at: usize, pages: usize, section: usize, offset: u6
     let len = pages.checked_mul(K64).expect("binding run size");
     {
         let mut v = views_mut();
+        v.generation.entry(section).or_insert_with(next_version);
+        // The entire run is contiguous in both address spaces. Updating the
+        // run index once preserves its union while retaining each page identity.
+        v.extend(at, at + len, section, offset);
         for k in 0..pages {
-            record_view(&mut v, at + k * K64, K64, section, offset + (k * K64) as u64);
+            record_view_pages(&mut v, at + k * K64, K64, section, offset + (k * K64) as u64);
         }
     }
     crate::watch::views_mapped(section, offset, len);
@@ -862,5 +870,42 @@ pub(crate) mod tests {
         assert_eq!(runs(0, 2 * K64), vec![(at, K64)]);
         super::views_gone(at, 8 * K64);
         assert_eq!(shown(0, 8 * K64), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "isolated metadata registration comparison"]
+fn page_run_paired_registration_cost() {
+    use std::time::Instant;
+    let at = 0x7ff2_0000_0000usize;
+    let section = 0x7ff2usize;
+    for pages in [1, 4, 16, 64, 256] {
+        let run = |batch: bool| {
+            title_memory_section(section);
+            let start = Instant::now();
+            if batch {
+                title_memory_page_run(at, pages, section, 0);
+            } else {
+                for k in 0..pages {
+                    title_memory_view(at + k*K64, K64, section, (k*K64) as u64);
+                }
+            }
+            let ns = start.elapsed().as_nanos();
+            assert_eq!(shown_bytes(at, pages*K64), Some((pages*K64) as u64));
+            for k in 0..pages {
+                assert_eq!(page_shown_at(section, (k*K64) as u64), vec![at+k*K64]);
+            }
+            views_gone(at, pages*K64);
+            assert_eq!(shown_bytes(at, pages*K64), None);
+            title_memory_section_gone(section);
+            ns
+        };
+        run(false); run(true);
+        for block in 0..8 {
+            let order = if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+            let ns = order.map(run);
+            println!("MAPPING_REGISTER pages={pages} block={block} order={order:?} ns={ns:?} oracle=exact");
+        }
     }
 }
