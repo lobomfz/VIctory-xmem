@@ -1,0 +1,20 @@
+name: BTD compute wait coverage
+on:
+  push:
+    branches: [btd/dr9-compute-wait-coverage-20261206]
+  workflow_dispatch:
+jobs:
+  exact:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --lib compute_wait_coverage_exact -- --ignored --nocapture --test-threads=1 | tee exact.log
+          test "$(grep -c 'COMPUTE_WAIT_EXACT enabled=' exact.log)" = 2
+          grep -q 'COMPUTE_WAIT_EXACT enabled=false issued=6 words=512' exact.log
+          grep -q 'COMPUTE_WAIT_EXACT enabled=true issued=3 words=512' exact.log

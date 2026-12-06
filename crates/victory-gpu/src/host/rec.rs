@@ -32,6 +32,8 @@ pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     precise: std::sync::OnceLock<Option<ID3D12GraphicsCommandList7>>,
     any: AtomicBool,
+    // valid only until the next access to the underlying recording
+    compute_wait_covered: AtomicBool,
     held: Mutex<Held>,
 }
 
@@ -41,11 +43,19 @@ impl Rec {
             list,
             precise: std::sync::OnceLock::new(),
             any: AtomicBool::new(false),
+            compute_wait_covered: AtomicBool::new(false),
             held: Mutex::new(Held(Vec::new())),
         }
     }
 
     pub(crate) fn precise(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        self.invalidate_compute_wait();
+        self.group_precise()
+    }
+
+    /// For groups_asked only: no work may be recorded through this reference
+    /// except record_group_wait. All other access must use precise or Deref.
+    pub(crate) fn group_precise(&self) -> Option<&ID3D12GraphicsCommandList7> {
         use windows::core::Interface;
         let list = self
             .precise
@@ -63,6 +73,33 @@ impl Rec {
         Some(list)
     }
 
+    fn invalidate_compute_wait(&self) {
+        if self.compute_wait_covered.load(Relaxed) {
+            self.compute_wait_covered.store(false, Relaxed);
+        }
+    }
+
+    /// Adjacent identical compute->all-shading UAV barriers cover exactly
+    /// the same preceding and succeeding commands. No resource/alias
+    /// inference and no reordering across even a single unknown operation.
+    /// Returns true if a barrier was recorded.
+    ///
+    /// SAFETY: the precise list is this open recording; the caller records
+    /// serially and does not retain raw list access across guest commands.
+    pub(crate) unsafe fn record_group_wait(
+        &self, precise: &ID3D12GraphicsCommandList7, stages: u8, enabled: bool,
+    ) -> bool {
+        let eligible = enabled && stages == crate::waits::COMPUTE;
+        if eligible && self.compute_wait_covered.load(Relaxed) {
+            COMPUTE_WAITS_ELIDED.fetch_add(1, Relaxed);
+            return false;
+        }
+        self.invalidate_compute_wait();
+        unsafe { crate::waits::record(precise, &crate::waits::after(stages)) };
+        self.compute_wait_covered.store(eligible, Relaxed);
+        true
+    }
+
     /// Records `barriers` now, or holds them for the next use of the list.
     ///
     /// # Safety
@@ -71,6 +108,7 @@ impl Rec {
         if barriers.is_empty() {
             return;
         }
+        self.invalidate_compute_wait();
         // (What was held while it was on goes first.)
         if self.any.load(Relaxed) {
             self.flush();
@@ -90,6 +128,7 @@ impl Rec {
         if held.0.is_empty() {
             return;
         }
+        self.invalidate_compute_wait();
         // SAFETY: the barriers were asked for on this open list, in order;
         // their resources are alive (`Held`).
         unsafe { self.list.ResourceBarrier(&held.0) };
@@ -103,6 +142,7 @@ impl std::ops::Deref for Rec {
 
     /// The list, with what is held recorded first.
     fn deref(&self) -> &ID3D12GraphicsCommandList {
+        self.invalidate_compute_wait();
         if self.any.load(Relaxed) {
             self.flush();
         }
@@ -110,8 +150,15 @@ impl std::ops::Deref for Rec {
     }
 }
 
+static COMPUTE_WAITS_ELIDED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
+    let elided = COMPUTE_WAITS_ELIDED.swap(0, Relaxed);
+    if elided > 0 {
+        tracing::info!("adjacent redundant compute waits elided per frame: {:.1}", elided as f64 / frames);
+    }
     let [asked, made] = [0, 1].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
     if asked > 0.0 {
         tracing::info!("barrier calls per frame: {asked:.0} asked for, {made:.0} made of them");

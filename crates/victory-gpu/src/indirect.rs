@@ -1035,6 +1035,73 @@ void main() {
         }
     }
 
+    /// Actual producer-consumer chain with RAW/WAR/WAW hazards. The
+    /// intervening dispatch must invalidate coverage; only the second
+    /// identical wait at each boundary may disappear.
+    #[test]
+    #[ignore = "strict enhanced-barrier WARP ordering and activation"]
+    fn compute_wait_coverage_exact() {
+        use crate::host::rec::Rec;
+        use crate::waits::COMPUTE;
+        const N: usize = 256;
+        const SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=1,b0), UAV(u0)"
+cbuffer C : register(b0) { uint phase; }
+RWByteAddressBuffer o : register(u0);
+[RootSignature(RS)]
+[numthreads(64,1,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint i=id.x, a=i*4, b=(256+i)*4;
+    if (phase==0) o.Store(a,i*17+3);
+    else if (phase==1) o.Store(b,o.Load((255-i)*4)*3+5);
+    else if (phase==2) o.Store(a,o.Load(b)^0x12345678);
+    else o.Store(b,o.Load(a)+7);
+}
+"#;
+        let mut gpu = WarpHarness::new().expect("WARP required");
+        let pso = compile_cs(&gpu.device, SOURCE).unwrap();
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        assert!(unsafe { gpu.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(),
+            std::mem::size_of_val(&options) as u32
+        ) }.is_ok() && options.EnhancedBarriersSupported.as_bool());
+        for enabled in [false, true] {
+            let (_data, ptr, address) = gpu.shared_buffer((N*8) as u64);
+            // SAFETY: the buffer is mapped and not in flight.
+            unsafe { std::ptr::write_bytes(ptr, 0xA5, N*8) };
+            let precise: ID3D12GraphicsCommandList7 = gpu.list.cast().unwrap();
+            let rec = Rec::new(gpu.list.clone());
+            let mut issued = 0;
+            unsafe {
+                rec.SetComputeRootSignature(&pso.root);
+                rec.SetPipelineState(&pso.pso);
+                rec.SetComputeRootUnorderedAccessView(1, address);
+                for phase in 0..4 {
+                    rec.SetComputeRoot32BitConstant(0, phase, 0);
+                    rec.Dispatch(4,1,1);
+                    if phase < 3 {
+                        for _ in 0..2 {
+                            issued += usize::from(rec.record_group_wait(&precise, COMPUTE, enabled));
+                        }
+                    }
+                }
+            }
+            assert_eq!(issued, if enabled {3} else {6});
+            drop(rec);
+            drop(precise);
+            gpu.submit_and_wait();
+            for i in 0..N {
+                let v = (((255-i) as u32*17+3)*3+5)^0x12345678;
+                // SAFETY: completed GPU work, within the mapped buffer.
+                unsafe {
+                    assert_eq!(ptr.cast::<u32>().add(i).read_volatile(), v);
+                    assert_eq!(ptr.cast::<u32>().add(N+i).read_volatile(), v+7);
+                }
+            }
+            println!("COMPUTE_WAIT_EXACT enabled={enabled} issued={issued} words={}", N*2);
+        }
+    }
+
     /// What raw loads through views that are not raw give past the view's
     /// end (ignored: a measurement of the card). A buffer view of 4 KiB in a
     /// buffer of 1 MiB whose every dword says where it lies: zeros past the

@@ -2377,7 +2377,7 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         let precise = if asked.named() {
-            list.list.precise()
+            list.list.group_precise()
         } else {
             None
         };
@@ -2391,7 +2391,9 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
         match precise {
             Some(precise) => {
                 with_state(this, |_, state| state.synced(asked.stages()));
-                unsafe { crate::waits::record(precise, &crate::waits::after(asked.stages())) };
+                static ELIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let enabled = *ELIDE.get_or_init(|| crate::switch::on("VICTORY_COMPUTE_WAIT_COVERAGE"));
+                unsafe { list.list.record_group_wait(precise, asked.stages(), enabled) };
             }
             None => {
                 with_state(this, |_, state| state.synced(crate::waits::SHADERS));
