@@ -15530,10 +15530,10 @@ impl<'a> Lower<'a> {
                 let mask = self.s.m.i32(31);
                 let exponent = self.s.m.bin(c, Bin::And, exponent, mask);
                 let lo = self.s.m.i32(low);
-                let hi = self.s.m.i32(high);
-                let above = self.s.m.cmp(c, pred::IUGE, exponent, lo);
-                let below = self.s.m.cmp(c, pred::IULE, exponent, hi);
-                (self.s.m.bin(c, Bin::And, above, below), None)
+                // Unsigned range test: exponents below low wrap and fail.
+                let span = self.s.m.i32(high - low);
+                let relative = self.s.m.bin(c, Bin::Sub, exponent, lo);
+                (self.s.m.cmp(c, pred::IULE, relative, span), None)
             } else {
                 let a = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[source_bits[0]]);
                 let b = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[source_bits[1]]);
@@ -22038,4 +22038,16 @@ fn exact_half_scale_exhaustive_normal_oracle() {
     }
     assert_eq!(cases + rejected, 60 * 65536);
     println!("FP16_SCALE_ORACLE exact_normal={cases} fallback={rejected}");
+}
+
+#[cfg(test)]
+#[test]
+fn exact_half_scale_unsigned_guard_equivalence() {
+    for lo in 1u32..=30 {
+        for hi in lo..=30 {
+            for exponent in 0u32..=31 {
+                assert_eq!(exponent.wrapping_sub(lo) <= hi-lo, exponent>=lo && exponent<=hi);
+            }
+        }
+    }
 }
