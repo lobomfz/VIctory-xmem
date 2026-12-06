@@ -586,6 +586,55 @@ fn govern() {
     }
 }
 
+// shared by the residency tick and deterministic telemetry controls
+fn residency_pressure_tick(
+    pressure: &mut PressureController,
+    enabled: bool,
+    pass: bool,
+    baseline_room: u64,
+    live: u64,
+    physical: Option<(u64, u64)>,
+    process: impl FnOnce() -> Option<(u64, u64)>,
+) -> Option<(u64, u64)> {
+    let Some((total, used)) = physical.filter(|&(total, _)| !enabled || total != 0) else {
+        if enabled {
+            // A missing physical sample must also invalidate the adaptive cap.
+            // Skip this tick because physical headroom is unknown.
+            pressure.reset();
+        }
+        return None;
+    };
+    let physical_free = total.saturating_sub(used);
+    if enabled && baseline_room == 0 {
+        pressure.reset();
+    }
+    if pass && baseline_room != 0 && enabled {
+        let sample = process().map(|(budget, usage)| PressureSample {
+                total_vram: total,
+                physical_used: used,
+                process_budget: budget,
+                process_usage: usage,
+            });
+        let (next_room, eff_free) = pressure.update(baseline_room, live, sample);
+        if eff_free.is_some() {
+            tracing::debug!(
+                budget = sample.map_or(0, |s| s.process_budget),
+                usage = sample.map_or(0, |s| s.process_usage),
+                physical_free,
+                guest_live = live,
+                guest_limit = next_room,
+                "guest VRAM pressure budget"
+            );
+        }
+    }
+    let (room, free) = if enabled {
+        (pressure.room(baseline_room), pressure.free(physical_free))
+    } else {
+        (baseline_room, physical_free)
+    };
+    Some((room, free))
+}
+
 fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
     let pools = POOLS.read().unwrap_or_else(|e| e.into_inner()).clone();
     let active = || {
@@ -657,46 +706,14 @@ fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
     let Some((_, baseline_room)) = um.vram else {
         return;
     };
-    let enabled = pressure_budget_on();
-    let Some((total, used)) = um.usage().filter(|&(total, _)| !enabled || total != 0) else {
-        if enabled {
-            // A missing physical sample must also invalidate the adaptive cap.
-            // Skip this tick because physical headroom is unknown.
-            pressure.reset();
-        }
-        return;
-    };
     let pass = ticks.is_multiple_of(wave());
     let live = LIVE_VRAM.load(Ordering::Relaxed);
-    let physical_free = total.saturating_sub(used);
-    if enabled && baseline_room == 0 {
-        pressure.reset();
-    }
-    if pass && baseline_room != 0 && enabled {
-        let sample = crate::host::made_host()
-            .and_then(|host| host.video_memory())
-            .map(|[budget, usage, ..]| PressureSample {
-                total_vram: total,
-                physical_used: used,
-                process_budget: budget,
-                process_usage: usage,
-            });
-        let (next_room, eff_free) = pressure.update(baseline_room, live, sample);
-        if eff_free.is_some() {
-            tracing::debug!(
-                budget = sample.map_or(0, |s| s.process_budget),
-                usage = sample.map_or(0, |s| s.process_usage),
-                physical_free,
-                guest_live = live,
-                guest_limit = next_room,
-                "guest VRAM pressure budget"
-            );
-        }
-    }
-    let (room, free) = if enabled {
-        (pressure.room(baseline_room), pressure.free(physical_free))
-    } else {
-        (baseline_room, physical_free)
+    let Some((room, free)) = residency_pressure_tick(
+        pressure, pressure_budget_on(), pass, baseline_room, live, um.usage(),
+        || crate::host::made_host().and_then(|host| host.video_memory())
+            .map(|[budget, usage, ..]| (budget, usage)),
+    ) else {
+        return;
     };
     COUNTS[FREE_MB].store(free >> 20, Ordering::Relaxed);
     let (mut up, mut cold, mut on_card): (Vec<Move>, Vec<Move>, Vec<Move>) = Default::default();
@@ -972,6 +989,29 @@ fn returned(paged: &Paged, index: usize, now_ms: u64, touched: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_residency_telemetry_controls() {
+        use super::super::pressure_budget::MIB;
+        let mut p = PressureController::default();
+        let base = 4096 * MIB;
+        let total = 16384 * MIB;
+        let phys = Some((total, total - 2048 * MIB));
+        let sample = || Some((512 * MIB, 0));
+        let never = || -> Option<(u64, u64)> { panic!("unexpected process query") };
+        assert_eq!(residency_pressure_tick(&mut p, false, true, base, base, phys, never), Some((base, 2048 * MIB)));
+        assert_eq!(residency_pressure_tick(&mut p, true, true, base, base, phys, sample), Some((3840 * MIB, 512 * MIB)));
+        assert_eq!(residency_pressure_tick(&mut p, true, false, base, base, phys, never), Some((3840 * MIB, 512 * MIB)));
+        assert_eq!(residency_pressure_tick(&mut p, true, false, base, base, Some((total, total-128*MIB)), never), Some((3840 * MIB, 128 * MIB)));
+        assert_eq!(residency_pressure_tick(&mut p, true, true, base, base, phys, || None), Some((base, 2048 * MIB)));
+        assert_eq!(residency_pressure_tick(&mut p, true, true, base, base, phys, sample), Some((3840 * MIB, 512 * MIB)));
+        assert_eq!(residency_pressure_tick(&mut p, true, false, base, base, None, never), None);
+        assert_eq!(residency_pressure_tick(&mut p, true, false, base, base, phys, never), Some((base, 2048 * MIB)));
+        assert_eq!(residency_pressure_tick(&mut p, true, true, base, base, phys, sample), Some((3840 * MIB, 512 * MIB)));
+        assert_eq!(residency_pressure_tick(&mut p, true, true, 0, 0, phys, never), Some((0, 2048 * MIB)));
+        assert_eq!(residency_pressure_tick(&mut p, true, true, base, base, Some((0,0)), never), None);
+        println!("RESIDENCY_TELEMETRY controls=11 oracle=exact");
+    }
 
     #[test]
     fn movement_budget_keeps_priority_before_joining_adjacent_pages() {

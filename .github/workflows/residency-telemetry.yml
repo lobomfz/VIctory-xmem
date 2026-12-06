@@ -1,0 +1,22 @@
+name: Residency telemetry production controls
+on:
+  push:
+    branches: ['perf/adaptive-vram-pressure']
+jobs:
+  residency:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --lib production_residency_telemetry_controls -- --nocapture 2>&1 | tee residency.log
+          grep -q 'RESIDENCY_TELEMETRY controls=11 oracle=exact' residency.log
+          cargo test --locked -p victory-gpu --lib pressure_budget
+          cargo check --locked -p victory-gpu --all-targets
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: residency-telemetry
+          path: residency.log
