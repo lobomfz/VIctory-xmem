@@ -3591,6 +3591,13 @@ fn bc_band_upload_exact() {
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC1_UNORM,DXGI_FORMAT_BC3_UNORM,DXGI_SAMPLE_DESC};
     use std::time::Instant;
     let host=host().expect("selected D3D12 host");
+    if std::env::var("PRC_AMD_TEXTURE_PHYSICAL").as_deref() == Ok("1") {
+        let id = host.adapter_id();
+        let vendor = u32::from_le_bytes(id[0..4].try_into().unwrap());
+        let device = u32::from_le_bytes(id[4..8].try_into().unwrap());
+        assert_eq!(vendor, 0x1002, "physical AMD adapter required");
+        println!("PRC_TEXTURE_ADAPTER vendor={vendor:#x} device={device:#x} driver={}", host.driver());
+    }
     for swizzle in [Swizzle::SW_4KB_S,Swizzle::SW_64KB_D] {
         for (element_bytes,format) in [(8,DXGI_FORMAT_BC1_UNORM),(16,DXGI_FORMAT_BC3_UNORM)] {
             let (width,height)=(4096u32,4096u32);
@@ -3674,6 +3681,13 @@ fn bc_band_refresh_case(width: u32) {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC1_UNORM;
     use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, MEM_DECOMMIT, PAGE_READWRITE};
     let host = host().expect("selected D3D12 host");
+    if std::env::var("PRC_AMD_TEXTURE_PHYSICAL").as_deref() == Ok("1") {
+        let id = host.adapter_id();
+        let vendor = u32::from_le_bytes(id[0..4].try_into().unwrap());
+        let device = u32::from_le_bytes(id[4..8].try_into().unwrap());
+        assert_eq!(vendor, 0x1002, "physical AMD adapter required");
+        println!("PRC_TEXTURE_ADAPTER vendor={vendor:#x} device={device:#x} driver={}", host.driver());
+    }
     let enabled = std::env::var("VICTORY_BC_BAND_STREAM").as_deref() == Ok("1");
     let height = width;
     let layout = Layout::new(&Desc {dimension:Dimension::Tex2d,width,height,depth:1,mips:1,element_bytes:8,block:4,samples:1,swizzle:Swizzle::SW_4KB_S}).unwrap();
