@@ -2255,6 +2255,8 @@ impl Staging {
         };
         #[cfg(feature = "direct-vulkan")]
         if victory_vk::detile(&self.layout, tiled, mip, slice, linear, pitch) {
+            #[cfg(test)]
+            VK_STAGE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return true;
         }
         if let Err(e) = self
@@ -3487,6 +3489,93 @@ mod allocation_costs {
             };
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
+        }
+    }
+}
+
+
+#[cfg(all(test, feature = "direct-vulkan"))]
+static VK_STAGE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(test, feature = "direct-vulkan"))]
+#[test]
+#[ignore = "physical AMD production staging conversion and D3D12 upload; use pinned runner"]
+fn vk_staging_production_physical_exact() {
+    use std::{sync::atomic::Ordering::Relaxed,time::Instant};
+    use victory_formats::texture::{Desc,Dimension,Layout,Swizzle};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    let host=host().expect("physical D3D12 host");
+    let id=host.adapter_id();
+    let vendor=u32::from_le_bytes(id[0..4].try_into().unwrap());
+    let device=u32::from_le_bytes(id[4..8].try_into().unwrap());
+    assert_eq!(vendor,0x1002,"physical AMD host required");
+    println!("VK_STAGE_ADAPTER vendor={vendor:#x} device={device:#x} driver={}",host.driver());
+    let enabled=std::env::var("VICTORY_VK_COMPUTE").as_deref()==Ok("1");
+    for (width,batch,swizzle) in [(128u32,1usize,Swizzle(5)),(128,4,Swizzle(5)),(256,4,Swizzle(5)),(128,4,Swizzle::LINEAR)] {
+        let eligible=swizzle!=Swizzle::LINEAR;
+        let layout=Layout::new(&Desc{dimension:Dimension::Tex2d,width,height:width,depth:1,mips:1,element_bytes:4,block:1,samples:1,swizzle}).unwrap();
+        let size=layout.size as usize;
+        let desc=D3D12_RESOURCE_DESC{
+            Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:u64::from(width),Height:width,
+            DepthOrArraySize:1,MipLevels:1,Format:DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc:windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Layout:D3D12_TEXTURE_LAYOUT_UNKNOWN,..Default::default()
+        };
+        let mut footprint=D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut rows=0;let mut total=0;
+        unsafe{host.device.GetCopyableFootprints(&desc,0,1,0,Some(&mut footprint),Some(&mut rows),None,Some(&mut total));}
+        assert_eq!(footprint.Footprint.RowPitch,width*4);
+        assert_eq!(total,u64::from(width)*u64::from(width)*4);
+        let heap=D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,CreationNodeMask:1,VisibleNodeMask:1,..Default::default()};
+        let mut work=Vec::new();
+        for index in 0..batch {
+            let (buffer,data)=host.texture_staging(total).unwrap();
+            STAGED[0].fetch_add(1,Relaxed);STAGED[1].fetch_add(total,Relaxed);
+            let stage=Staging{
+                buffer,base:0,_piece:None,data,from_recheck:Default::default(),footprints:vec![footprint],rows:vec![rows],
+                layout:layout.clone(),mips:1,first:0,level0:0,read:size,serial:1,holds:Arc::new(Mutex::new(None)),
+                once:Default::default(),bytes:total,shape:[0;4],memory:std::ptr::null(),last:Mutex::default(),
+                dirty:true.into(),dirty_levels:u32::MAX.into(),uploaded:Default::default(),used:Default::default(),expected:Default::default(),
+            };
+            let tiled=(0..size).map(|i|(i.wrapping_mul(73)^(i>>8)^index) as u8).collect::<Vec<_>>();
+            let mut reference=vec![0xA5;total as usize];
+            layout.detile(&tiled,0,0,&mut reference,width as usize*4,total as usize).unwrap();
+            let mut texture:Option<ID3D12Resource>=None;
+            unsafe{host.device.CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,None,&mut texture).unwrap();}
+            work.push((stage,tiled,reference,texture.unwrap(),host.shared_buffer(total).unwrap()));
+        }
+        let placed=|b:&ID3D12Resource|D3D12_TEXTURE_COPY_LOCATION{
+            pResource:unsafe{std::mem::transmute_copy(b)},Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:footprint},
+        };
+        for sample in 0..4 {
+            let prior=VK_STAGE_HITS.load(Relaxed);
+            let began=Instant::now();
+            for (stage,tiled,_,_,_) in &work {
+                assert!(stage.detile_part(tiled,0,&footprint,rows));
+            }
+            let prep=began.elapsed().as_nanos();
+            let list=host.new_list().unwrap();
+            for (stage,_,_,texture,(readback,_)) in &work {
+                let sub=D3D12_TEXTURE_COPY_LOCATION{
+                    pResource:unsafe{std::mem::transmute_copy(texture)},Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0},
+                };
+                unsafe {
+                    list.list.CopyTextureRegion(&sub,0,0,0,&placed(&stage.buffer),None);
+                    list.list.ResourceBarrier(&[crate::host::transition(texture,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.list.CopyTextureRegion(&placed(readback),0,0,0,&sub,None);
+                    list.list.ResourceBarrier(&[crate::host::transition(texture,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST)]);
+                }
+            }
+            list.close();host.execute(&[&list]);
+            let elapsed=began.elapsed().as_nanos();
+            for (_,_,reference,_,(_,out)) in &work {
+                assert_eq!(unsafe{std::slice::from_raw_parts(out.cast::<u8>(),total as usize)},reference);
+            }
+            let hits=VK_STAGE_HITS.load(Relaxed)-prior;
+            assert_eq!(hits,if enabled&&eligible {batch as u64}else{0});
+            println!("VK_STAGE_EXACT width={width} batch={batch} eligible={eligible} sample={sample} enabled={enabled} prep_ns={prep} total_ns={elapsed} hits={hits} oracle=exact");
         }
     }
 }
