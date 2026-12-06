@@ -73,6 +73,8 @@ pub(crate) struct Shader {
     pub(crate) bake: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    #[cfg(windows)]
+    early_reject: OnceLock<Option<victory_shader::emit::HostShader>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -139,6 +141,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                     && crate::draw::BAKE_PIXEL_SHADERS.contains(&&full.to_hex()[..16]),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                early_reject: OnceLock::new(),
             })
         })
         .clone()
@@ -210,7 +214,27 @@ impl Shader {
 }
 
 #[cfg(windows)]
-impl Shader {}
+impl Shader {
+    /// Keep a separate variant without touching the normal disk shader cache.
+    fn early_reject_variant(&self) -> Option<&victory_shader::emit::HostShader> {
+        self.early_reject.get_or_init(|| {
+            if self.stage != "pixel" {
+                return None;
+            }
+            let baseline = &self.translated()?.host;
+            let candidate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                victory_shader::emit::translate_early_reject(&self.container)
+            })).ok()?.ok()??;
+            if candidate.dxil == baseline.dxil {
+                return None;
+            }
+            // The original root signature and bindings must still be exact.
+            let mut metadata = candidate.clone();
+            metadata.dxil.clone_from(&baseline.dxil);
+            (metadata == *baseline).then_some(candidate)
+        }).as_ref()
+    }
+}
 
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {

@@ -824,25 +824,51 @@ impl HostPipeline {
         };
         let state = g.describe();
         if mesh.is_some() {
+            // Read-only depth, no stencil or coverage changes: early rejection,
+            // not early depth/stencil writes.
+            static EARLY_REJECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let early = if *EARLY_REJECT.get_or_init(|| std::env::var_os("VICTORY_EARLY_REJECT").is_some_and(|v| v == "1"))
+                && g.depth.DepthEnable.as_bool()
+                && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
+                && !g.depth.StencilEnable.as_bool()
+                && !g.depth_bounds
+                && g.depth_format != DXGI_FORMAT_UNKNOWN
+                && g.samples.Count == 1
+                && g.sample_mask == u32::MAX
+                && !g.blend.AlphaToCoverageEnable.as_bool()
+            {
+                stages.get(1).and_then(|(s, _)| s.early_reject_variant())
+            } else {
+                None
+            };
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
             // looked up again.
-            let name = super::library::name(
-                "mesh triangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            );
-            let pso = match mesh_pipeline(
-                &host.device,
-                &root,
-                code(0),
-                code(1),
-                g,
-                depth_bounds,
-                &name,
-            ) {
+            let make_mesh = |ps: D3D12_SHADER_BYTECODE| {
+                let name = super::library::name(
+                    "mesh triangles",
+                    &root_blob,
+                    &[&code_bytes(&code(0)), &code_bytes(&ps)],
+                    &state,
+                );
+                mesh_pipeline(&host.device, &root, code(0), ps, g, depth_bounds, &name)
+            };
+            let mut made = early.map(|s| make_mesh(D3D12_SHADER_BYTECODE {
+                pShaderBytecode: s.dxil.as_ptr().cast(),
+                BytecodeLength: s.dxil.len(),
+            }));
+            if made.as_ref().is_some_and(|r| r.is_ok()) {
+                tracing::info!(?shaders, "early rejection mesh PSO admitted");
+            }
+            if made.as_ref().is_none_or(|r| r.is_err()) {
+                if made.is_some() {
+                    host.log_messages();
+                    tracing::warn!(?shaders, "early rejection PSO refused; using baseline");
+                }
+                made = Some(make_mesh(code(1)));
+            }
+            let pso = match made.expect("mesh pipeline attempted") {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");

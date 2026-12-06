@@ -1,0 +1,18 @@
+name: BTD conservative early rejection
+on:
+  push:
+    branches: ['btd/dr9-early-reject-20261206']
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib early_reject_colour_family_rejects_unsafe_guest_state
+      - run: cargo test --locked -p victory-shader --lib
+  production:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets

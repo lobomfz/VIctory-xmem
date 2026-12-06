@@ -547,6 +547,115 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+thread_local! {
+    static EARLY_REJECT_SCOPE: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+/// Separate PSO-specific variant. The caller must prove read-only depth and
+/// compatible raster state; the ordinary translation/cache remains unchanged.
+pub fn translate_early_reject(container: &[u8]) -> Result<Option<HostShader>, ShaderError> {
+    struct Reset((bool, bool));
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EARLY_REJECT_SCOPE.set(self.0);
+        }
+    }
+    let _reset = Reset(EARLY_REJECT_SCOPE.replace((true, false)));
+    let shader = translate(container)?;
+    Ok(EARLY_REJECT_SCOPE.get().1.then_some(shader))
+}
+
+/// Initially admit only straight-line, resource-free colour shaders.
+/// Reject unknown instructions rather than guessing their helper/EXEC effects.
+fn early_reject_eligible(
+    native: &NativeProgram,
+    p: &ir::Program,
+    outputs: &[container::SigElement],
+) -> bool {
+    use crate::gfx10::Fields;
+    use crate::ir::{Exit, Reg};
+    let crate::native::StageIo::Ps { db_shader_control, patches, formats, .. } = &native.io else {
+        return false;
+    };
+    if native.stage != HwStage::Ps
+        || db_shader_control & (1 << 12) == 0
+        || db_shader_control & !((1 << 12) | (1 << 11)) != 0
+        || !patches.is_empty()
+        || formats.as_ref().is_some_and(|f| f.z != 0)
+        || !native.used.is_empty()
+        || outputs.is_empty()
+        || outputs.iter().any(|out| out.kind != 16)
+        || quad_guard_on()
+        || p.blocks.len() != 1
+        || p.blocks[0].exit != Exit::End
+    {
+        return false;
+    }
+    let mut exported = false;
+    let mut completed = false;
+    for inst in &p.blocks[0].insts {
+        if completed && inst.name() != "s_endpgm"
+            || inst.writes.iter().any(|(reg, _)| matches!(reg, Reg::S(126 | 127)))
+        {
+            return false;
+        }
+        let allowed = match &inst.fields {
+            Fields::Exp { target, src, done, .. } => {
+                exported = true;
+                completed = *done;
+                *target < 8 && src.iter().any(Option::is_some)
+            }
+            Fields::Valu(v) => v.dpp.is_none() && matches!(inst.name(),
+                "v_mov_b32" | "v_add_f32" | "v_sub_f32" | "v_mul_f32" |
+                "v_fma_f32" | "v_mad_f32" | "v_min_f32" | "v_max_f32" |
+                "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_f16_f32" |
+                "v_cvt_f32_f16" | "v_and_b32" | "v_or_b32" | "v_xor_b32"),
+            Fields::Vintrp { .. } => matches!(inst.name(),
+                "v_interp_p1_f32" | "v_interp_p2_f32" | "v_interp_mov_f32"),
+            Fields::Sop { .. } => matches!(inst.name(), "s_mov_b32" | "s_mov_b64"),
+            Fields::Sopp { .. } => inst.name() == "s_endpgm",
+            _ => false,
+        };
+        if !allowed {
+            return false;
+        }
+    }
+    exported && completed
+}
+
+#[cfg(test)]
+#[test]
+fn early_reject_colour_family_rejects_unsafe_guest_state() {
+    use crate::native::StageIo;
+    let words: [u32; 4] = [0x7e000280, 0xf800180f, 0, 0xbf810000];
+    let code = words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+    let mut native = NativeProgram {
+        stage: HwStage::Ps, wave64: false, vgprs: 8,
+        layout: vec![], used: vec![], code,
+        io: StageIo::Ps {
+            inputs: vec![], input_addr: 0, db_shader_control: 1 << 12,
+            patches: vec![], formats: None,
+        },
+    };
+    let p = ir::build(&native.code, false, 8).unwrap();
+    let mut outputs = vec![container::SigElement {
+        name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0,
+        row: Some(0), col: 0, cols: 4, usage: 0, half: false,
+    }];
+    assert!(early_reject_eligible(&native, &p, &outputs));
+    for bits in [0, (1 << 12) | 1, (1 << 12) | (1 << 6), (1 << 12) | (1 << 8), (1 << 12) | (1 << 9)] {
+        if let StageIo::Ps { db_shader_control, .. } = &mut native.io {
+            *db_shader_control = bits;
+        }
+        assert!(!early_reject_eligible(&native, &p, &outputs), "control {bits:#x}");
+    }
+    if let StageIo::Ps { db_shader_control, .. } = &mut native.io {
+        *db_shader_control = 1 << 12;
+    }
+    outputs[0].kind = 17;
+    assert!(!early_reject_eligible(&native, &p, &outputs));
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -980,6 +1089,9 @@ fn emit_program(
                 && db_shader_control & DEPTH_OR_COVERAGE_EXPORT == 0
     ) && !outputs.iter().any(|out| matches!(out.kind, 14 | 17..=20))
         && blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS;
+    let early_reject = !early_depth && EARLY_REJECT_SCOPE.get().0
+        && early_reject_eligible(native, p, &outputs);
+    let early_depth = early_depth || early_reject;
     glass_dither::set(glass_dither::applies_to(c.bytes));
     glass_dirt::set(glass_dirt::applies_to(c.bytes));
     let l = lower::lower_with_exits(
@@ -1002,6 +1114,9 @@ fn emit_program(
         loop_probe::applies_to(c.bytes),
         loop_probe::tag_of(c.bytes),
     )?;
+    if EARLY_REJECT_SCOPE.get().0 {
+        EARLY_REJECT_SCOPE.set((true, early_reject));
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
