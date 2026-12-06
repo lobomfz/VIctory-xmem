@@ -445,8 +445,20 @@ mod card_tests {
             assert!(shadow.card.as_ref().unwrap().on_card);
             shadow.update(ptr as usize, len);
             assert_eq!(shadow.watched.load(Ordering::Relaxed), 1);
+            // Establish the initial replica on the card before timing updates.
+            let initial = host.new_list().expect("initial list");
+            initial.defer_refresh(&shadow, ptr as usize, len);
+            let (initial_dst, initial_out) = host.shared_buffer(len as u64).expect("initial readback");
+            unsafe { initial.list.CopyBufferRegion(&initial_dst, 0, &shadow.buffer, 0, len as u64); }
+            initial.close();
+            host.execute(&[&initial]);
+            assert!(unsafe { std::slice::from_raw_parts(initial_out.cast::<u8>(), len) }.iter().all(|&b| b == 0x17));
+            drop(initial);
+            drop(initial_dst);
             let credit = ANNOUNCED_CREDIT.load(Ordering::Relaxed);
             let refresh = ANNOUNCED_REFRESH.load(Ordering::Relaxed);
+            let upload_bytes = CARD_STATS[0].load(Ordering::Relaxed);
+            let upload_ranges = CARD_STATS[1].load(Ordering::Relaxed);
             let src = vec![0x65u8; count];
             let start = Instant::now();
             let list = host.new_list().expect("list");
@@ -464,18 +476,22 @@ mod card_tests {
             assert!(result[count..].iter().all(|&b| b == 0x17));
             let credited = ANNOUNCED_CREDIT.load(Ordering::Relaxed) - credit;
             let refreshed = ANNOUNCED_REFRESH.load(Ordering::Relaxed) - refresh;
+            let uploaded = CARD_STATS[0].load(Ordering::Relaxed) - upload_bytes;
+            let ranges = CARD_STATS[1].load(Ordering::Relaxed) - upload_ranges;
+            assert!(uploaded >= count as u64 && uploaded <= len as u64);
+            assert!(ranges > 0);
             assert_eq!(credited, if enabled { (count / PAGE * PAGE) as u64 } else { 0 });
             drop(list);
             drop(shadow);
             unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE); }
-            (record, submit, credited, refreshed)
+            (record, submit, credited, refreshed, uploaded, ranges)
         };
         for (shape, count) in [("partial", PAGE / 2), ("page", PAGE), ("full", 4 * PAGE)] {
             for enabled in [false, true] { let _ = run(enabled, count); }
             for block in 0..8 {
                 for enabled in if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] } {
-                    let (record, submit, credit, refresh) = run(enabled, count);
-                    println!("ANNOUNCED_PAIRED shape={shape} block={block} enabled={enabled} record_ns={record} submit_ns={submit} credit={credit} refresh={refresh} oracle=exact");
+                    let (record, submit, credit, refresh, uploaded, ranges) = run(enabled, count);
+                    println!("ANNOUNCED_PAIRED shape={shape} block={block} enabled={enabled} record_ns={record} submit_ns={submit} credit={credit} refresh={refresh} uploaded={uploaded} upload_ranges={ranges} oracle=exact");
                 }
             }
         }
