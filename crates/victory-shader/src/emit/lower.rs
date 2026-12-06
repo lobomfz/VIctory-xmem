@@ -15960,11 +15960,14 @@ impl<'a> Lower<'a> {
                 // from the flattened invocation ID. Counting a literal
                 // all-ones mask below that lane is exactly the lane number
                 // for Wave32. Avoid rebuilding it via bitmask + popcount.
-                if self.s.mesh.is_some() && !wave64
+                let eligible_mesh_count = self.s.mesh.is_some() && !wave64
                     && name == "v_mbcnt_lo_u32_b32"
-                    && super::mesh_lane_count()
-                    && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))))
-                {
+                    && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))));
+                #[cfg(feature = "diagnostics")]
+                if self.s.mesh.is_some() {
+                    super::note_mesh_lane_count(eligible_mesh_count);
+                }
+                if eligible_mesh_count && super::mesh_lane_count() {
                     let lane = self.console_lane();
                     return Ok(self.s.m.bin(c, Bin::Add, lane, b));
                 }
