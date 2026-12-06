@@ -15362,6 +15362,9 @@ impl<'a> Lower<'a> {
             && guard.is_none() && v.sdwa.is_none() && v.abs == 0
             && v.neg == 0 && v.neg_hi == 0 && !v.clamp
         {
+            if op == "mul_f16" && self.try_exact_packed_scale(inst)? {
+                return Ok(());
+            }
             return self.native_packed16(inst, op);
         }
         let c = self.cur;
@@ -15460,6 +15463,77 @@ impl<'a> Lower<'a> {
         };
         self.write(inst, Reg::V(reg), r, guard);
         Ok(())
+    }
+
+    /// Exact normal power-of-two scales on both halves. Use a single packed
+    /// integer exponent adjustment and one shared fallback, not two native
+    /// half conversions and two independent guarded control-flow regions.
+    fn try_exact_packed_scale(&mut self, inst: &Inst) -> Result<bool, Why> {
+        let Fields::Valu(v) = &inst.fields else { unreachable!() };
+        let Some(Operand::Vector { reg, .. }) = v.dst else { return Ok(false); };
+        let mut selected = None;
+        for k in 0..2 {
+            let literal = match v.src.get(k) {
+                Some(&Operand::Const(code @ 240..=248)) => inline_f16(code),
+                Some(&Operand::Literal(bits)) => bits,
+                _ => continue,
+            };
+            let other = 1-k;
+            // Do not change lane selection or introduce a cross-half carry.
+            if v.opsel >> other & 1 != 0 || v.opsel_hi >> other & 1 != 1 { continue; }
+            let lo = (literal >> (16 * ((v.opsel >> k) & 1))) as u16;
+            let hi = (literal >> (16 * ((v.opsel_hi >> k) & 1))) as u16;
+            if let (Some(a),Some(b))=(exact_half_scale_bounds(lo),exact_half_scale_bounds(hi)) {
+                selected=Some((other,[lo,hi],[a,b]));
+                break;
+            }
+        }
+        let Some((other,scales,bounds))=selected else { return Ok(false); };
+        let raw=self.f16_operand(inst,v.src.get(other).ok_or("a missing operand")?)?;
+        let c=self.cur;
+        let mut guards=Vec::with_capacity(2);
+        for (i,(lo,hi)) in bounds.into_iter().enumerate() {
+            let shift=self.s.m.i32(10+16*i as u32);
+            let exp=self.s.m.bin(c,Bin::LShr,raw,shift);
+            let mask=self.s.m.i32(31);
+            let exp=self.s.m.bin(c,Bin::And,exp,mask);
+            let lower=self.s.m.i32(lo);
+            let span=self.s.m.i32(hi-lo);
+            let relative=self.s.m.bin(c,Bin::Sub,exp,lower);
+            guards.push(self.s.m.cmp(c,pred::IULE,relative,span));
+        }
+        let safe=self.s.m.bin(c,Bin::And,guards[0],guards[1]);
+        // Each admitted half remains normal, so its signed exponent delta
+        // cannot carry or borrow across the 16-bit boundary.
+        let delta=|bits:u16| ((i32::from((bits>>10)&31)-15)*1024) as u32;
+        let adjust=self.s.m.i32(delta(scales[0]).wrapping_add(delta(scales[1])<<16));
+        let normal=self.s.m.bin(c,Bin::Add,raw,adjust);
+        let sign=self.s.m.i32(u32::from(scales[0]&0x8000)|(u32::from(scales[1]&0x8000)<<16));
+        let normal=self.s.m.bin(c,Bin::Xor,normal,sign);
+        let yes=self.s.m.bool(true);
+        let fallback=self.s.m.bin(c,Bin::Xor,safe,yes);
+        let at=self.begin_guarded(Some(fallback));
+        let c=self.cur;
+        let (f32t,i32t)=(self.s.t.f32,self.s.t.i32);
+        let mut legacy=Vec::with_capacity(2);
+        for high in [false,true] {
+            // Use the original source order and conversion for exceptional
+            // values, including NaN payload selection and signed zero.
+            let a=self.packed_src(inst,0,high,true)?;
+            let b=self.packed_src(inst,1,high,true)?;
+            let a=self.s.op(c,"legacyF16ToF32",Attr::ReadNone,f32t,131,&[a]);
+            let b=self.s.op(c,"legacyF16ToF32",Attr::ReadNone,f32t,131,&[b]);
+            let wide=self.s.m.bin(c,Bin::Mul,a,b);
+            let word=self.s.op(c,"legacyF32ToF16",Attr::ReadNone,i32t,130,&[wide]);
+            let mask=self.s.m.i32(0xffff);
+            legacy.push(self.s.m.bin(c,Bin::And,word,mask));
+        }
+        let shift=self.s.m.i32(16);
+        let hi=self.s.m.bin(c,Bin::Shl,legacy[1],shift);
+        let legacy=self.s.m.bin(c,Bin::Or,legacy[0],hi);
+        let result=self.end_guarded(at,&[(legacy,normal)])[0];
+        self.write(inst,Reg::V(reg),result,None);
+        Ok(true)
     }
 
     /// Reuse native halves of the precise SSA producer, not a register index.
@@ -22047,6 +22121,33 @@ fn exact_half_scale_unsigned_guard_equivalence() {
         for hi in lo..=30 {
             for exponent in 0u32..=31 {
                 assert_eq!(exponent.wrapping_sub(lo) <= hi-lo, exponent>=lo && exponent<=hi);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn exact_half_scale_packed_carry_proof() {
+    // All normal input exponents, signs and mantissa boundaries for each
+    // pair of independent admitted scale exponents.
+    for a in 1u16..=30 {
+        for b in 1u16..=30 {
+            let (lo0,hi0)=exact_half_scale_bounds(a<<10).unwrap();
+            let (lo1,hi1)=exact_half_scale_bounds(b<<10).unwrap();
+            for exp0 in lo0..=hi0 {
+                for exp1 in lo1..=hi1 {
+                    for (m0,m1) in [(0,0),(0x83ff,0),(0,0x83ff),(0x83ff,0x83ff)] {
+                        let x0=(exp0<<10)|m0;
+                        let x1=(exp1<<10)|m1;
+                        let packed=x0|(x1<<16);
+                        let d0=((i32::from(a)-15)*1024) as u32;
+                        let d1=((i32::from(b)-15)*1024) as u32;
+                        let got=packed.wrapping_add(d0.wrapping_add(d1<<16));
+                        let want=(x0.wrapping_add(d0)&0xffff)|((x1.wrapping_add(d1)&0xffff)<<16);
+                        assert_eq!(got,want);
+                    }
+                }
             }
         }
     }
