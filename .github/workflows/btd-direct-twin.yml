@@ -1,7 +1,7 @@
 name: BTD direct twin texture graph
 on:
   push:
-    branches: ['btd/phase13-direct-twin-copy-20261206']
+    branches: ['perf/phase13-direct-twin-copy-20261206']
 jobs:
   exact:
     runs-on: windows-latest
@@ -17,6 +17,15 @@ jobs:
           test "$(grep -c 'DIRECT_TWIN_EXACT format=' twin.log)" = 192
           echo 'format,width,block,arm,mode,copy_ns,bytes,intermediate_bytes' > twin.csv
           grep 'DIRECT_TWIN_EXACT format=' twin.log | sed -E 's/.*format=([0-9]+) width=([0-9]+) block=([0-9]+) arm=([0-9]+) mode=([0-9]+) copy_ns=([0-9]+) bytes=([0-9]+) intermediate_bytes=([0-9]+).*/\1,\2,\3,\4,\5,\6,\7,\8/' >> twin.csv
+      - name: Production twin cache and multi-subresource recording
+        shell: bash
+        run: |
+          set -euo pipefail
+          for enabled in 0 1; do
+            VICTORY_DIRECT_TWIN_COPY=$enabled cargo test --release --locked -p victory-gpu --features diagnostics --lib direct_twin_production_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "production-$enabled.log"
+            test "$(grep -c 'DIRECT_TWIN_PRODUCTION format=' "production-$enabled.log")" -eq 6
+            test "$(grep -c 'DIRECT_TWIN_RETIRE format=' "production-$enabled.log")" -eq 2
+          done
       - run: cargo check --locked -p victory-gpu --all-targets
       - uses: actions/upload-artifact@v4
         if: always()
@@ -25,3 +34,4 @@ jobs:
           path: |
             twin.log
             twin.csv
+            production-*.log
