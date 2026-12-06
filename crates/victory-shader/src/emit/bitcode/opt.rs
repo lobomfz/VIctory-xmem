@@ -1799,6 +1799,97 @@ mod tests {
         }
     }
 
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "pressure-heavy independent loop accumulators, exact execution and compiler export"]
+    fn natural_loop_pressure_native_execution() {
+        use crate::emit::{HostShader, host::{Dispatch, Host, Root, View}, shader::Shader, validator};
+        use crate::native::{HwStage, RootType};
+        const GROUPS:u32=256;
+        const CHAINS:u32=16;
+        const SEED:u32=0x7f39a421;
+        let build=|enabled| {
+            let mut s=Shader::new(false);
+            s.threads=Some([1,1,1]);
+            let entry=s.entry;
+            let seed=s.user_word(0);
+            let zero=s.m.i32(0);
+            let one=s.m.i32(1);
+            let four=s.m.i32(4);
+            let limit=s.m.i32(64);
+            let odd=s.m.i32(0x85ebca77);
+            let id=s.op(entry,"threadId.i32",Attr::ReadNone,s.t.i32,93,&[zero]);
+            let stride=s.m.i32(CHAINS*4);
+            let base=s.m.bin(entry,Bin::Mul,id,stride);
+            let out=s.heap_handle_at(entry,zero,false,false,(0x100b,0),true);
+            let head=s.m.new_block();
+            let body=s.m.new_block();
+            let exit=s.m.new_block();
+            s.m.terminate(entry,Term::Br(head));
+            let count=s.m.phi(head,s.t.i32);
+            let acc:Vec<_>=(0..CHAINS).map(|_|s.m.phi(head,s.t.i32)).collect();
+            let more=s.m.cmp(head,pred::IULT,count,limit);
+            s.m.terminate(head,Term::CondBr(more,body,exit));
+            let mut invariants=Vec::new();
+            for k in 0..CHAINS {
+                let key=s.m.i32(0x9e3779b9u32.wrapping_mul(k+1));
+                let mixed=s.m.bin(body,Bin::Xor,seed,key);
+                let inv=s.m.bin(body,Bin::Add,mixed,id);
+                invariants.push(match inv {V::Inst(i)=>i,_=>panic!()});
+                let mixed=s.m.bin(body,Bin::Xor,acc[k as usize],inv);
+                let mixed=s.m.bin(body,Bin::Mul,mixed,odd);
+                let next=s.m.bin(body,Bin::Add,mixed,count);
+                s.m.set_phi(acc[k as usize],vec![(key,entry),(next,body)]);
+            }
+            let next=s.m.bin(body,Bin::Add,count,one);
+            s.m.terminate(body,Term::Br(head));
+            s.m.set_phi(count,vec![(zero,entry),(next,body)]);
+            let u=s.m.undef(s.t.i32);
+            let mask=s.m.i8(1);
+            for k in 0..CHAINS {
+                let offset=s.m.i32(k*4);
+                let at=s.m.bin(exit,Bin::Add,base,offset);
+                s.op(exit,"rawBufferStore.i32",Attr::NoUnwind,s.t.void,140,&[out,at,u,acc[k as usize],u,u,u,mask,four]);
+            }
+            s.m.terminate(exit,Term::Ret);
+            if enabled {s.m.optimise(LOOP_HOIST);}
+            let hoisted=invariants.iter().filter(|i|s.m.blocks[entry].body.contains(i)).count();
+            assert!(if enabled {hoisted>0 && hoisted<=8} else {hoisted==0});
+            let mut dxil=s.finish();
+            validator::Validator::load(validator::Validator::default_path().as_deref()).unwrap().validate(&mut dxil).unwrap();
+            let dir=std::path::PathBuf::from(std::env::var_os("VICTORY_LICM_EXPORT_DIR").expect("export path"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("pressure-licm-{}.dxil",u8::from(enabled))),&dxil).unwrap();
+            println!("LICM_PRESSURE_ACTIVATION enabled={enabled} hoisted={hoisted}");
+            HostShader {stage:HwStage::Cs,dxil,user_data:vec![crate::emit::UserData{root:RootType::Constants,slot:0,dword:0,index:0}],
+                samplers:Vec::new(),static_samplers:Vec::new(),root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:Vec::new(),root_indexed_views:Vec::new(),half_views:Vec::new()}
+        };
+        let shaders=[build(false),build(true)];
+        assert_ne!(shaders[0].dxil,shaders[1].dxil);
+        let expected:Vec<_>=(0..GROUPS).flat_map(|id|(0..CHAINS).map(move |k| {
+            let key=0x9e3779b9u32.wrapping_mul(k+1);
+            let inv=(SEED^key).wrapping_add(id);
+            (0..64).fold(key,|v,n|(v^inv).wrapping_mul(0x85ebca77).wrapping_add(n))
+        })).collect();
+        let _one=crate::emit::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP device");
+        let psos=shaders.each_ref().map(|shader|host.compute_pipeline(shader).unwrap());
+        let dispatch=Dispatch{roots:vec![(0,Root::Constants(vec![SEED]))],views:&[View::RawUav(GROUPS*CHAINS)],samplers:&[],groups:[GROUPS,1,1]};
+        let run=|arm:usize|{
+            let (root,pso)=&psos[arm];
+            let (words,ns)=host.dispatch_timed(root,pso,&dispatch).unwrap();
+            assert_eq!(words,vec![expected.clone()]);
+            ns
+        };
+        run(0);run(1);
+        for block in 0..8 {
+            let order=if block%2==0 {[0,1,1,0]}else{[1,0,0,1]};
+            let ns=order.map(run);
+            println!("LICM_PRESSURE block={block} order={order:?} ns={ns:?} oracle=exact");
+        }
+    }
+
     #[test]
     fn branch_conditions_and_phi_cycles() {
         let Kit {
