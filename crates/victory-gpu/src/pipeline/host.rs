@@ -824,25 +824,24 @@ impl HostPipeline {
         };
         let state = g.describe();
         if mesh.is_some() {
-            // "triangles": the stream names its topology since it did not
-            // load from the library without one (see `mesh_pipeline`); a
-            // new name keeps such entries, stored before, from being
-            // looked up again.
-            let name = super::library::name(
-                "mesh triangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            );
-            let pso = match mesh_pipeline(
-                &host.device,
-                &root,
-                code(0),
-                code(1),
-                g,
-                depth_bounds,
-                &name,
-            ) {
+            static CLIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let clip = if *CLIP.get_or_init(|| crate::switch::on("VICTORY_MESH_CLIP_REJECT"))
+                && g.rasterizer.DepthClipEnable.as_bool()
+                && g.rasterizer.FillMode == D3D12_FILL_MODE_SOLID
+                && g.rasterizer.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+            {
+                stages.first().and_then(|(s, _)| s.mesh_clip_variant())
+            } else { None };
+            let make_mesh = |ms: D3D12_SHADER_BYTECODE| {
+                let name = super::library::name(
+                    "mesh triangles", &root_blob, &[&code_bytes(&ms), &code_bytes(&code(1))], &state,
+                );
+                mesh_pipeline(&host.device, &root, ms, code(1), g, depth_bounds, &name)
+            };
+            let selected = clip.and_then(|s| make_mesh(D3D12_SHADER_BYTECODE {
+                pShaderBytecode: s.dxil.as_ptr().cast(), BytecodeLength: s.dxil.len(),
+            }).ok());
+            let pso = match selected.map_or_else(|| make_mesh(code(0)), Ok) {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");

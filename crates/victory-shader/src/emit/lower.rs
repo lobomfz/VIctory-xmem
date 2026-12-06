@@ -788,6 +788,8 @@ struct Lower<'a> {
     mesh_live: bool,
     /// A wave-reduced live mask for groups exporting at most 32 vertices.
     mesh_live_mask: bool,
+    // PSO-proven near/far clipping, separate from ordinary position-first.
+    mesh_clip: bool,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
@@ -2859,6 +2861,7 @@ impl<'a> Lower<'a> {
             flat: None,
             mesh_live: false,
             mesh_live_mask: false,
+            mesh_clip: false,
             no_barrier,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -3559,15 +3562,20 @@ impl<'a> Lower<'a> {
             }
         }
 
-        let position_plan = if super::mesh_position_first() && self.idx.sections.is_empty() {
+        let position_plan = if (super::mesh_position_first() || super::mesh_clip_requested()) && self.idx.sections.is_empty() {
             position_first(self.x)
         } else { None };
         if position_plan.is_some() {
             self.mesh_live = true;
             self.mesh_live_mask = self.s.mesh.is_some_and(|m| m.max_vertices <= 32);
-            self.s.lds_dwords = if self.mesh_live_mask { 1 } else {
+            self.mesh_clip = super::mesh_clip_requested() && self.mesh_live_mask
+                && self.x.native.used.is_empty();
+            self.s.lds_dwords = if self.mesh_clip {
+                1 + self.s.threads.expect("mesh")[0]
+            } else if self.mesh_live_mask { 1 } else {
                 self.s.threads.expect("mesh")[0]
             };
+            if self.mesh_clip { super::mesh_clip_selected(); }
         }
         self.cur = self.s.entry;
         self.inputs()?;
@@ -3632,7 +3640,24 @@ impl<'a> Lower<'a> {
                 self.lds_meeting();
             }
             if let Some(plan) = &position_plan {
-                for &i in &plan.early { self.inst(b, i)?; }
+                if self.mesh_clip {
+                    // Positions and every SSA input first. The primitive export
+                    // has no SSA output; postpone only that export until all
+                    // per-vertex clip masks are visible to the group.
+                    for &i in &plan.early {
+                        if !self.exports.get(&(b, i)).is_some_and(|e| e.target == Target::Primitive) {
+                            self.inst(b, i)?;
+                        }
+                    }
+                    self.group_sync(self.cur);
+                    for &i in &plan.early {
+                        if self.exports.get(&(b, i)).is_some_and(|e| e.target == Target::Primitive) {
+                            self.inst(b, i)?;
+                        }
+                    }
+                } else {
+                    for &i in &plan.early { self.inst(b, i)?; }
+                }
                 self.group_sync(self.cur);
                 let c = self.cur;
                 let flat = self.mesh_thread();
@@ -18515,6 +18540,9 @@ impl<'a> Lower<'a> {
         if mesh && e.target == Target::Primitive {
             return self.emit_indices(e, guard);
         }
+        if self.mesh_clip && e.target == Target::Position(0) {
+            self.store_mesh_clip_mask(e)?;
+        }
         let param_row = |usage: Usage, row: u8| match usage {
             // The 2020 compiler leaves a mesh program's first entry zeroed
             // (usage "position"): its row is the one no other entry names.
@@ -18811,6 +18839,49 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    // The mask is nonzero only for finite positions with positive normal W.
+    // Use ordered IEEE bit comparisons, excluding negative zero/subnormal
+    // near distances and all nonfinite coordinates. Only the two depth
+    // planes are used: no guard-band or viewport assumption.
+    fn store_mesh_clip_mask(&mut self, e: &Export) -> Result<(), Why> {
+        let mut v = Vec::with_capacity(4);
+        for value in e.values {
+            v.push(self.i32_of(value.ok_or("incomplete clip position")?)?);
+        }
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(1);
+        let two = self.s.m.i32(2);
+        let abs = self.s.m.i32(0x7fff_ffff);
+        let inf = self.s.m.i32(0x7f80_0000);
+        let normal = self.s.m.i32(0x0080_0000);
+        let mut valid = self.s.m.cmp(c, pred::IUGE, v[3], normal);
+        let w_finite = self.s.m.cmp(c, pred::IULT, v[3], inf);
+        valid = self.s.m.bin(c, Bin::And, valid, w_finite);
+        for &coord in &v[..3] {
+            let a = self.s.m.bin(c, Bin::And, coord, abs);
+            let finite = self.s.m.cmp(c, pred::IULT, a, inf);
+            valid = self.s.m.bin(c, Bin::And, valid, finite);
+        }
+        let z_abs = self.s.m.bin(c, Bin::And, v[2], abs);
+        let neg = self.s.m.cmp(c, pred::SLT, v[2], zero);
+        let z_normal = self.s.m.cmp(c, pred::IUGE, z_abs, normal);
+        let near = self.s.m.bin(c, Bin::And, neg, z_normal);
+        let pos = self.s.m.cmp(c, pred::SGE, v[2], zero);
+        let beyond = self.s.m.cmp(c, pred::IUGT, z_abs, v[3]);
+        let far = self.s.m.bin(c, Bin::And, pos, beyond);
+        let near = self.s.m.select(c, near, one, zero);
+        let far = self.s.m.select(c, far, two, zero);
+        let bits = self.s.m.bin(c, Bin::Or, near, far);
+        let bits = self.s.m.select(c, valid, bits, zero);
+        let flat = self.mesh_thread();
+        let at = self.s.m.bin(c, Bin::Add, flat, one);
+        let lds = self.s.lds();
+        let ptr = self.s.m.element(c, lds, at);
+        self.s.m.store(c, ptr, bits);
+        Ok(())
+    }
+
     /// Mesh: `exp prim` as the lane's primitive. Each corner takes ten
     /// bits: a 9-bit vertex index and, above it, its edge flag (bits 9, 19
     /// and 29), which only the console's edge-flag rasterisation reads and
@@ -18866,8 +18937,25 @@ impl<'a> Lower<'a> {
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         if self.mesh_live {
-            // Use the original admitted indices, not a geometric guess.
-            // Every non-culled primitive contributes all three corners.
+            // The original indices and primitive order remain unchanged.
+            // For a PSO-proven clip plane, omit attribute work only if every
+            // corner is strictly outside that same plane. Hardware still clips.
+            if self.mesh_clip {
+                let one = self.s.m.i32(1);
+                let limit = self.s.m.i32(written.expect("mesh vertices"));
+                let lds = self.s.lds();
+                let mut common = self.s.m.i32(3);
+                for i in indices {
+                    let inside = self.s.m.cmp(c, pred::IULT, i, limit);
+                    let safe = self.s.m.select(c, inside, i, z);
+                    let at = self.s.m.bin(c, Bin::Add, safe, one);
+                    let ptr = self.s.m.element(c, lds, at);
+                    let mask = self.s.m.load(c, ptr);
+                    common = self.s.m.bin(c, Bin::And, common, mask);
+                }
+                let outside = self.s.m.cmp(c, pred::NE, common, z);
+                culled = self.s.m.bin(c, Bin::Or, culled, outside);
+            }
             // Zero is already live for the original degenerate output.
             let yes = self.s.m.bool(true);
             let visible = self.s.m.bin(c, Bin::Xor, culled, yes);

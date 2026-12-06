@@ -237,6 +237,22 @@ thread_local! {
     static TEST_MESH_POSITION_FIRST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    static MESH_CLIP_SCOPE: std::cell::Cell<(bool,bool)> = const { std::cell::Cell::new((false,false)) };
+}
+pub(crate) fn mesh_clip_requested() -> bool { MESH_CLIP_SCOPE.get().0 }
+pub(crate) fn mesh_clip_selected() { MESH_CLIP_SCOPE.set((true,true)); }
+
+/// PSO-specific position-first variant. The caller must guarantee solid,
+/// non-conservative rasterization and enabled near/far depth clipping.
+pub fn translate_mesh_clip(container: &[u8]) -> Result<Option<HostShader>, ShaderError> {
+    struct Reset((bool,bool));
+    impl Drop for Reset { fn drop(&mut self) { MESH_CLIP_SCOPE.set(self.0); } }
+    let _reset = Reset(MESH_CLIP_SCOPE.replace((true,false)));
+    let shader = translate(container)?;
+    Ok(MESH_CLIP_SCOPE.get().1.then_some(shader))
+}
+
 /// Group consecutive guest loads only where their page and guard are proven.
 pub fn cluster_guest_loads() -> bool {
     #[cfg(test)]

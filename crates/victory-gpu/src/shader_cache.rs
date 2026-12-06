@@ -137,7 +137,7 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"bounded guest global load clusters v3");
         }
         if victory_shader::emit::mesh_position_first() {
-            bytes.extend_from_slice(b"mesh position-first live vertices v1");
+            bytes.extend_from_slice(b"mesh position-first live vertices v2");
         }
         if victory_shader::emit::reuse_guest_pages() {
             bytes.extend_from_slice(b"reuse guest page lookup within aligned bands");
