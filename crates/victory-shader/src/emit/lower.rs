@@ -15956,6 +15956,18 @@ impl<'a> Lower<'a> {
                 if name == "v_mbcnt_hi_u32_b32" && !wave64 {
                     return Ok(b);
                 }
+                // A mesh shader's console lane index is already available
+                // from the flattened invocation ID. Counting a literal
+                // all-ones mask below that lane is exactly the lane number
+                // for Wave32. Avoid rebuilding it via bitmask + popcount.
+                if self.s.mesh.is_some() && !wave64
+                    && name == "v_mbcnt_lo_u32_b32"
+                    && super::mesh_lane_count()
+                    && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))))
+                {
+                    let lane = self.console_lane();
+                    return Ok(self.s.m.bin(c, Bin::Add, lane, b));
+                }
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
                 let host = self.mask_data == MaskData::Host;
