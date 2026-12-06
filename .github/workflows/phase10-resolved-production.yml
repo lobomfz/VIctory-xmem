@@ -42,6 +42,13 @@ jobs:
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --lib resolved_slots_inline_paired_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee inline-cost.txt
           test "$(grep -c 'RESOLVED_INLINE_CPU .*oracle=exact' inline-cost.txt)" -eq 128
+      - name: Isolate descriptor storage and table cache comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib resolved_record_component_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee component-cost.txt
+          test "$(grep -c 'RESOLVED_COMPONENT .*oracle=exact' component-cost.txt)" -eq 128
+          test "$(grep -c 'RESOLVED_TABLE_COMPARE .*oracle=exact' component-cost.txt)" -eq 64
       - name: Compile real-UM binder benchmark (execution requires patched AMD RADV)
         run: cargo test --locked -p victory-gpu --features diagnostics --lib resolved_records_production_binder --no-run
       - name: Verify the real-UM fixture's static ABI
@@ -59,4 +66,5 @@ jobs:
             snapshot-native.txt
             snapshot-multi.txt
             inline-cost.txt
+            component-cost.txt
           if-no-files-found: warn

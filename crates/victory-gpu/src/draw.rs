@@ -6834,3 +6834,70 @@ fn resolved_slots_inline_paired_cost() {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "isolated production descriptor storage and table comparison costs"]
+fn resolved_record_component_cost() {
+    use std::{hint::black_box,time::Instant};
+    const ROUNDS: usize = 32768;
+    for n in 1..=4u32 {
+        let mut slots: Few<(u32,u32),4> = Few::default();
+        for k in 0..n { slots.push((k,k+100)); }
+        let vec = slots.to_vec();
+        let saved = PreparedRecordReuse { count: n, slots: slots.clone() };
+        let capture: Vec<u32> = (0..n).collect();
+        let pinned = vec![[17u32;8];n as usize];
+        let mut changed = pinned.clone();
+        changed[n as usize-1][7] ^= 1;
+        for block in 0..8 {
+            let order = if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+            for (position,inline) in order.into_iter().enumerate() {
+                let start=Instant::now();
+                let mut sum=0u64;
+                for _ in 0..ROUNDS {
+                    if inline {
+                        let mut a: Few<(u32,u32),4>=Few::default();
+                        for &v in black_box(&vec) { a.push(v); }
+                        sum+=u64::from(black_box(&*a)[0].1);
+                    } else {
+                        let mut a=Vec::new();
+                        for &v in black_box(&vec) { a.push(v); }
+                        sum+=u64::from(black_box(&a)[0].1);
+                    }
+                }
+                let build_ns=start.elapsed().as_nanos();
+                assert_eq!(sum,ROUNDS as u64*100);
+                let start=Instant::now();
+                let mut sum=0u64;
+                for _ in 0..ROUNDS {
+                    if inline {
+                        let a=black_box(&slots).clone();
+                        sum+=u64::from(black_box(&*a)[0].1);
+                    } else {
+                        let a=black_box(&vec).clone();
+                        sum+=u64::from(black_box(&a)[0].1);
+                    }
+                }
+                let clone_ns=start.elapsed().as_nanos();
+                assert_eq!(sum,ROUNDS as u64*100);
+                println!("RESOLVED_COMPONENT count={n} block={block} position={position} inline={inline} rounds={ROUNDS} build_ns={build_ns} clone_ns={clone_ns} oracle=exact");
+            }
+            for hit in [true,false] {
+                let src=if hit {&pinned} else {&changed};
+                let start=Instant::now();
+                let mut matches=0usize;
+                for _ in 0..ROUNDS {
+                    if saved.matches(n,black_box(&capture)) && unsafe {
+                        same_prepared_table(black_box(src.as_ptr() as u64),black_box(pinned.as_ptr() as u64),n)
+                    } { matches+=1; }
+                }
+                let ns=start.elapsed().as_nanos();
+                assert_eq!(matches,if hit {ROUNDS} else {0});
+                println!("RESOLVED_TABLE_COMPARE count={n} block={block} hit={hit} rounds={ROUNDS} ns={ns} oracle=exact");
+            }
+        }
+        assert!(slots.many.is_empty());
+        assert!(slots.clone().many.is_empty());
+    }
+}
