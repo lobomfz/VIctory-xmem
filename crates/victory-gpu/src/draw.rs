@@ -5225,7 +5225,13 @@ impl State {
                     if let Some(p) = self.draw_pipeline() {
                         self.tiled(list, p, false, false, None);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    let mesh_stamp = self.draw_pipeline().and_then(|p| {
+                        crate::host::rtstamps::mesh_before(list, &p.state, &p.name, false, x.min(65_535))
+                    });
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::rtstamps::mesh_after(list, mesh_stamp);
                     #[cfg(feature = "diagnostics")]
                     drop(_sample);
                     self.drew(list, self.draw_pipeline());
@@ -5946,6 +5952,12 @@ impl State {
             kind == INDEXED,
             Some((kind, stride, max, arguments, count)),
         );
+        #[cfg(feature = "diagnostics")]
+        let mesh_stamp = if kind == MESH {
+            crate::host::rtstamps::mesh_before(list, &p.state, &p.name, true, max)
+        } else {
+            None
+        };
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,
@@ -5956,6 +5968,8 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        #[cfg(feature = "diagnostics")]
+        crate::host::rtstamps::mesh_after(list, mesh_stamp);
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
