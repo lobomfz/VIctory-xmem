@@ -1,7 +1,7 @@
-name: BTD direct Vulkan texture compute
+name: PRC direct Vulkan texture compute
 on:
   push:
-    branches: ['btd/phase13-vulkan-texture-compute-20261206']
+    branches: ['perf/phase13-vulkan-texture-compute-20261206']
 jobs:
   vulkan:
     runs-on: ubuntu-latest
@@ -14,6 +14,18 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y glslang-tools spirv-tools mesa-vulkan-drivers libvulkan1
       - run: glslangValidator -V --target-env vulkan1.1 crates/victory-vk/shaders/detile.comp -o detile.spv && spirv-val --target-env vulkan1.1 detile.spv
       - run: VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)" cargo test --locked -p victory-vk --features backend -- --nocapture
+      - name: Paired exact conversion costs
+        shell: bash
+        run: |
+          set -o pipefail
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)"
+          test -f "$VK_ICD_FILENAMES"
+          cargo test --locked --release -p victory-vk --features backend paired_conversion_cost -- --ignored --nocapture --test-threads=1 | tee paired-vulkan.log
+          test "$(grep -c '^DIRECT_VK_PAIRED ' paired-vulkan.log)" -eq 96
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paired-vulkan
+          path: paired-vulkan.log
       - uses: actions/upload-artifact@v4
         with:
           name: detile-spv
