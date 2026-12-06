@@ -2214,3 +2214,56 @@ fn empty_edge_exact() {
         }
     }
 }
+
+#[test]
+#[ignore = "paired complete translation/PSO and divergent exact execution"]
+fn empty_edge_full_translation_cost() {
+    use std::{hint::black_box,time::Instant};
+    let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    let host=Host::new(true).expect("WARP");
+    let host_wave=host.translation_caps().expect("wave caps").0;
+    for wave64 in [false,true] {
+        let lanes=if wave64 {64} else {32};
+        for diamonds in [1,8,32] {
+            let mut words=vec![0x7E02_0281];
+            for _ in 0..diamonds {
+                words.extend([0xBF06_8001,0xBF85_0002,0xBE90_0382,0xBF82_0001,0xBE90_0383]);
+                // A divergent write consumes the joined scalar each time.
+                words.extend([0x7D88_0000,if wave64 {0xBE8C_246A} else {0xBE8D_3C6A},
+                    0x7E02_0210,if wave64 {0xBEFE_040C} else {0xBEFE_030D}]);
+            }
+            words.extend([0x340C_0082,0xE070_1000,0x8002_0106]);
+            let native=native_of(&words,wave64,lanes);
+            let run=|enabled| {
+                let start=Instant::now();
+                let p=ir::build(black_box(&native.code),wave64,native.vgprs).expect("IR");
+                let old=super::TEST_JOIN_EDGES.replace(Some(enabled));
+                let (_,mut shader)=lowered_sized(&native,&p,&HashSet::new(),host_wave,false).expect("lower");
+                super::TEST_JOIN_EDGES.set(old);
+                let translation_ns=start.elapsed().as_nanos();
+                let bytes=shader.dxil.len();
+                let start=Instant::now();
+                validator::Validator::load(validator::Validator::default_path().as_deref()).expect("DXIL validator").validate(&mut shader.dxil).expect("DXIL");
+                let validation_ns=start.elapsed().as_nanos();
+                let start=Instant::now();
+                let (root,pso)=host.compute_pipeline(&shader).expect("PSO");
+                let pso_ns=start.elapsed().as_nanos();
+                for branch in [0u32,1] {
+                    let mut ud=vec![0;shader.user_data_dwords().max(1) as usize];
+                    for u in &shader.user_data {if u.root==RootType::Constants {ud[u.index as usize]=[17,branch,0,0][u.dword as usize];}}
+                    let out=host.dispatch(&root,&pso,&Dispatch {roots:vec![(0,Root::Constants(ud))],views:&[View::RawUav(lanes)],samplers:&[],groups:[1,1,1]}).expect("dispatch");
+                    for lane in 0..lanes {assert_eq!(out[0][lane as usize],if lane<17 {if branch==0 {3} else {2}} else {1});}
+                }
+                (translation_ns,validation_ns,pso_ns,bytes)
+            };
+            run(false);run(true);
+            for block in 0..8 {
+                let order=if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+                for enabled in order {
+                    let (t,v,p,b)=run(enabled);
+                    println!("EMPTY_EDGE_FULL wave64={wave64} diamonds={diamonds} block={block} enabled={enabled} translation_ns={t} validation_ns={v} pso_ns={p} dxil_bytes={b} oracle=exact");
+                }
+            }
+        }
+    }
+}

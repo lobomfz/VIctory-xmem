@@ -24,6 +24,12 @@ jobs:
           set -o pipefail
           cargo test --locked -p victory-shader --lib empty_edge_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee exact.log
           test "$(grep -c EMPTY_EDGE_EXACT exact.log)" -eq 56
+      - if: runner.os == 'Windows' && matrix.enabled == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-shader --lib empty_edge_full_translation_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee full.txt
+          test "$(grep -c 'EMPTY_EDGE_FULL wave64=.*oracle=exact' full.txt)" -eq 192
       - if: runner.os == 'Linux'
         run: cargo test --locked -p victory-shader --lib
       - if: always() && runner.os == 'Windows'
