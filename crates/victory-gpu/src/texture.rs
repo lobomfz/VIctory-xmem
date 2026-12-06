@@ -1888,7 +1888,7 @@ fn stream_bc_bands(
     use victory_formats::texture::{Dimension, Swizzle};
     let d=&layout.desc;
     if d.dimension!=Dimension::Tex2d || d.block!=4 || d.samples!=1 || d.mips!=1
-        || layout.slices!=1 || read as u64!=layout.size || read<2<<20
+        || layout.slices!=1 || read as u64!=layout.size || read<8<<20
         || !matches!(d.swizzle,Swizzle::SW_4KB_S|Swizzle::SW_64KB_D)
         || footprint.Footprint.Depth!=1
     {return None;}
@@ -3557,7 +3557,7 @@ fn bc_band_upload_exact() {
     let host=host().expect("selected D3D12 host");
     for swizzle in [Swizzle::SW_4KB_S,Swizzle::SW_64KB_D] {
         for (element_bytes,format) in [(8,DXGI_FORMAT_BC1_UNORM),(16,DXGI_FORMAT_BC3_UNORM)] {
-            let (width,height)=(4096u32,2048u32);
+            let (width,height)=(4096u32,4096u32);
             let layout=Layout::new(&Desc{dimension:Dimension::Tex2d,width,height,depth:1,mips:1,
                 element_bytes,block:4,samples:1,swizzle}).unwrap();
             let src:Vec<u8>=(0..layout.size as usize).map(|i|(i.wrapping_mul(73)^(i>>8)) as u8).collect();
@@ -3571,6 +3571,9 @@ fn bc_band_upload_exact() {
             let mut size=0;
             unsafe {host.device.GetCopyableFootprints(&desc,0,1,0,Some(&mut fp),Some(&mut rows),None,Some(&mut size));}
             let pitch=fp.Footprint.RowPitch as usize;
+            let mut rejected=[0xA5;16];
+            assert!(stream_bc_bands(&layout,src.as_ptr(),src.len()-1,rejected.as_mut_ptr(),&fp,rows,16).is_none());
+            assert_eq!(rejected,[0xA5;16]);
             let mut expected=vec![0;size as usize];
             layout.detile(&src,0,0,&mut expected,pitch,pitch*rows as usize).unwrap();
             let (staging,data)=host.texture_staging(size).unwrap();
