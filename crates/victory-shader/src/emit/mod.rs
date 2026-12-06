@@ -2787,7 +2787,12 @@ mod tests {
             0x100A_06FF, 2.0f32.to_bits(),
             0x060A_0AF3,
         ]);
-        if depth_case == 0 {
+        if depth_case >= 10 {
+            // Vertices 0..3 have z=0; 4..7 are beyond the near plane.
+            // Their x/y geometry is identical, so surviving shared vertices
+            // have an independent pixel oracle regardless of rejection pattern.
+            words.extend([0x360C_0284, 0x7E0C_0D06, 0x100C_0CFF, (-0.25f32).to_bits()]);
+        } else if depth_case == 0 {
             words.push(0x7E0C_02F0);
         } else if depth_case == 3 {
             // z = x bit - 0.25: near plane crosses the center of the target.
@@ -2801,15 +2806,42 @@ mod tests {
         }
         if depth_case == 8 { words.extend([0x7E0E_02FF,(-1.0f32).to_bits()]); }
         else { words.push(0x7E0E_02F2); }
+        if depth_case >= 10 {
+            // 0/25/50/75/100% rejection, clustered or scattered among
+            // the 32 primitive lanes. Select triangle 0,1,2 or 4,5,6.
+            let pattern = depth_case - 10;
+            let quarter = pattern % 5;
+            let bit = if pattern < 5 { 0 } else { 3 };
+            let vop2 = |op:u32,dst:u32,a:u32,b:u32| op<<25 | dst<<17 | b<<9 | a;
+            let extract = |dst:u32,shift:u32| [
+                vop2(0x16,dst,128+shift,1), vop2(0x1b,dst,129,dst),
+            ];
+            match quarter {
+                0 => words.push(0x7E16_0280), // v11 = 0
+                4 => words.push(0x7E16_0281), // v11 = 1
+                _ => {
+                    words.extend(extract(11,bit));
+                    if quarter != 2 {
+                        words.extend(extract(12,bit+1));
+                        words.push(vop2(if quarter==1 {0x1b} else {0x1c},11,256+12,11));
+                    }
+                }
+            }
+            // Add four to each corner, using disjoint bit fields.
+            words.extend([
+                vop2(0x1a,9,130,11), vop2(0x1a,12,140,11),
+                vop2(0x1c,9,256+12,9), vop2(0x1a,12,150,11),
+                vop2(0x1c,9,256+12,9), vop2(0x1c,9,255,9), prim,
+            ]);
+        } else { words.extend([0x7E12_02FF,prim]); }
         words.extend([
-            0x7E12_02FF, prim,
             0xF800_0941, 0x0000_0009, // primitive
             0xF800_08CF, 0x0706_0504, // position
             0xF800_0A0F, 0x0707060A, // param0
             0xBF81_0000,
         ]);
         let native = NativeProgram {
-            stage: HwStage::Ms, wave64, vgprs: if texture {15} else {11},
+            stage: HwStage::Ms, wave64, vgprs: if texture || depth_case >= 10 {15} else {11},
             layout: if texture {vec![crate::RootParam {root:crate::RootType::Table,
                 table_offset_dwords:0,sgprs:1,base_register:0,user_data:0,slot:0}]} else {vec![]},
             used: if texture {vec![crate::UsedResource {kind:crate::ResourceType::Srv,
@@ -2984,6 +3016,71 @@ mod tests {
                 assert_ne!(shaders[0],shaders[1]);
                 assert_eq!(images[0],images[1],"depth_case={depth_case} wave64={wave64}");
                 println!("POSITION_FIRST_CLIP_EXACT wave64={wave64} case={depth_case}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "strict mixed near-clip and shared vertex rendering"]
+    fn position_first_mixed_clip_exact() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_MESH;
+        use super::bitcode::{Attr, Term};
+        let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP");
+        let mut validator=super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref()).unwrap();
+        let mut s=Shader::new(true);
+        s.inputs.push(SigElement {name:"TEXCOORD".into(),index:0,kind:0,comp:9,
+            interp:2,row:Some(0),col:0,cols:4,usage:15,half:false});
+        s.outputs.push(SigElement {name:"SV_Target".into(),index:0,kind:16,comp:9,
+            interp:0,row:Some(0),col:0,cols:4,usage:15,half:false});
+        for col in 0..4 {
+            let args=[s.m.i32(0),s.m.i32(0),s.m.i8(col),s.m.undef(s.t.i32)];
+            let v=s.op(s.entry,"loadInput.f32",Attr::ReadNone,s.t.f32,4,&args);
+            let args=[s.m.i32(0),s.m.i32(0),s.m.i8(col),v];
+            s.op(s.entry,"storeOutput.f32",Attr::NoUnwind,s.t.void,5,&args);
+        }
+        s.m.terminate(s.entry,Term::Ret);
+        let mut ps=s.finish();
+        validator.validate(&mut ps).unwrap();
+        let export=std::env::var_os("VICTORY_POSITION_EXPORT").map(std::path::PathBuf::from);
+        if let Some(dir)=&export {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("mixed-pixel.dxil"),&ps).unwrap();
+        }
+        for wave64 in [false,true] {
+            for pattern in 0..10u32 {
+                let quarter=pattern%5;
+                let mut codes=Vec::new();
+                let mut images=Vec::new();
+                for mode in 0..3 {
+                    let old=super::TEST_MESH_POSITION_FIRST.replace(Some(mode!=0));
+                    let scope=super::MESH_CLIP_SCOPE.replace((mode==2,false));
+                    let mut ms=position_first_fixture_depth(TRIANGLE,48,wave64,false,10+pattern);
+                    assert_eq!(super::MESH_CLIP_SCOPE.replace(scope).1,mode==2);
+                    super::TEST_MESH_POSITION_FIRST.set(old);
+                    validator.validate(&mut ms.dxil).unwrap();
+                    if let Some(dir)=&export {
+                        std::fs::write(dir.join(format!("mixed-{pattern}-w{}-{mode}.dxil",if wave64{64}else{32})),&ms.dxil).unwrap();
+                    }
+                    let root=host.root_signature_for(&[(&ms,D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                    let pso=host.mesh_pipeline_with(&root,&ms.dxil,&ps).unwrap();
+                    let image=host.draw(&root,&pso,&Draw {
+                        roots:vec![(0,Root::Constants(vec![0]))],textures:&[],samplers:&[],
+                        vertices:&[],stride:0,size:(16,16),mesh_groups:1,
+                    }).unwrap();
+                    for y in 0..16 { for x in 0..16 {
+                        let expected=if quarter==4 {[0.0;4]} else {[48.0+(x as f32+0.5)/32.0,0.5,1.0,1.0]};
+                        assert_eq!(image[y*16+x],expected,"pattern={pattern} mode={mode} pixel=({x},{y})");
+                    }}
+                    codes.push(ms.dxil);
+                    images.push(image);
+                }
+                assert_ne!(codes[0],codes[1]);assert_ne!(codes[1],codes[2]);
+                assert_eq!(images[0],images[1]);assert_eq!(images[1],images[2]);
+                println!("POSITION_FIRST_MIXED_EXACT wave64={wave64} pattern={pattern} rejected_pct={} oracle=exact",25*quarter);
             }
         }
     }

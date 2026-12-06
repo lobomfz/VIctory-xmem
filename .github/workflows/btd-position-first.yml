@@ -1,7 +1,7 @@
 name: BTD position-first mesh
 on:
   push:
-    branches: ['btd/dr9-position-first-mesh-20261206']
+    branches: ['up/btd-position-first-clip-20261206']
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -32,6 +32,12 @@ jobs:
           set -euo pipefail
           cargo test --locked -p victory-shader --lib position_first_clip_exact -- --ignored --nocapture --test-threads=1 | tee clip.log
           test "$(grep -c 'POSITION_FIRST_CLIP_EXACT wave64=' clip.log)" = 18
+      - shell: bash
+        run: |
+          set -euo pipefail
+          export VICTORY_POSITION_EXPORT="$(cygpath -w "$PWD/offline-export")"
+          cargo test --locked -p victory-shader --lib position_first_mixed_clip_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee mixed.log
+          test "$(grep -c 'POSITION_FIRST_MIXED_EXACT .*oracle=exact' mixed.log)" = 20
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -40,4 +46,5 @@ jobs:
             exact.log
             texture.log
             clip.log
+            mixed.log
             offline-export/
