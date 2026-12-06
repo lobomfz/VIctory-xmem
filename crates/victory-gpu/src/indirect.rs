@@ -1145,7 +1145,21 @@ void main(uint3 id : SV_DispatchThreadID) {
         let (root,pso)=coverage_worker(&gpu.device);
         let (_data,ptr,address)=gpu.shared_buffer(2048);
         let repeats=if physical {256}else{128};
-        let blocks=8;
+        let blocks=std::env::var("VICTORY_WAIT_BLOCKS").unwrap_or("8".into()).parse::<u32>().unwrap();
+        assert!(matches!(blocks,4|8));
+        let queries=if physical {
+            unsafe {
+                let mut query=None;
+                gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC{Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0},&mut query).unwrap();
+                let query:ID3D12QueryHeap=query.unwrap();
+                let frequency=gpu.queue.GetTimestampFrequency().unwrap();
+                assert!(frequency>0);
+                let mut readback=None;
+                gpu.device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_READBACK,..Default::default()},D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC{Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:16,Height:1,DepthOrArraySize:1,MipLevels:1,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,..Default::default()},D3D12_RESOURCE_STATE_COPY_DEST,None,&mut readback).unwrap();
+                let readback:ID3D12Resource=readback.unwrap();
+                Some((query,readback,frequency))
+            }
+        }else{None};
         macro_rules! measure {
             ($rec:expr,$wait:expr,$arm:expr,$case:expr,$block:expr,$pos:expr,$period:expr) => {{
                 let rec=$rec;
@@ -1162,6 +1176,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                     rec.SetComputeRootSignature(&root);
                     rec.SetPipelineState(&pso);
                     rec.SetComputeRootUnorderedAccessView(1,address);
+                    if let Some((q,_,_))=&queries {rec.EndQuery(q,D3D12_QUERY_TYPE_TIMESTAMP,0);}
                     for i in 0..repeats {
                         for phase in 0..4 {
                             rec.SetComputeRoot32BitConstant(0,phase,0);
@@ -1172,6 +1187,11 @@ void main(uint3 id : SV_DispatchThreadID) {
                             if $period!=0 && (i*4+phase)%$period.max(1)==0 {
                                 issued+=u32::from(wait(&rec,precise,COMPUTE)); asked+=1;
                             }
+                            // explicit raw access must invalidate coverage even without a command
+                            if (i*4+phase)%32==7 {
+                                assert!(rec.precise().is_some());
+                                issued+=u32::from(wait(&rec,precise,COMPUTE)); asked+=1;
+                            }
                             // every 16th boundary includes an intervening distinct wait.
                             if (i*4+phase)%16==15 {
                                 issued+=u32::from(wait(&rec,precise,SHADERS)); asked+=1;
@@ -1179,18 +1199,33 @@ void main(uint3 id : SV_DispatchThreadID) {
                             }
                         }
                     }
+                    if let Some((q,rb,_))=&queries {
+                        rec.EndQuery(q,D3D12_QUERY_TYPE_TIMESTAMP,1);
+                        rec.ResolveQueryData(q,D3D12_QUERY_TYPE_TIMESTAMP,0,2,rb,0);
+                    }
                 }
                 let record=started.elapsed().as_nanos();
                 drop(rec);
                 gpu.submit_and_wait();
                 let total=started.elapsed().as_nanos();
+                let gpu_ns=if let Some((_,rb,freq))=&queries {
+                    unsafe {
+                        let mut p=std::ptr::null_mut();
+                        rb.Map(0,None,Some(&mut p)).unwrap();
+                        let ticks=std::slice::from_raw_parts(p.cast::<u64>(),2);
+                        let elapsed=ticks[1].checked_sub(ticks[0]).expect("ordered GPU timestamps");
+                        rb.Unmap(0,None);
+                        assert!(elapsed>0);
+                        (u128::from(elapsed)*1_000_000_000)/u128::from(*freq)
+                    }
+                }else{0};
                 for i in 0..256 {
                     let v=(((255-i) as u32*17+3)*3+5)^0x12345678;
                     unsafe {assert_eq!(ptr.cast::<u32>().add(i).read(),v);assert_eq!(ptr.cast::<u32>().add(256+i).read(),v+7);}
                 }
                 let duplicates=if $period==0 {0}else{(0..repeats*4-1).filter(|i|i%$period.max(1)==0).count() as u32};
                 assert_eq!(issued,asked-if $arm==2 {duplicates}else{0});
-                println!("WAIT_PROFILE case={} block={} pos={} arm={} asked={} issued={} access_ns={} record_ns={} total_ns={} words=512", $case,$block,$pos,$arm,asked,issued,access,record,total);
+                println!("WAIT_PROFILE case={} block={} pos={} arm={} asked={} issued={} access_ns={} record_ns={} total_ns={} gpu_ns={} words=512", $case,$block,$pos,$arm,asked,issued,access,record,total,gpu_ns);
             }};
         }
         for (case,period) in [("none",0u32),("sparse",16),("quarter",4),("every",1)] {
@@ -1200,7 +1235,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                     if arm==0 {
                         measure!(benchmark_baseline::Rec::new(gpu.list.clone()),|_:&benchmark_baseline::Rec,p:&ID3D12GraphicsCommandList7,s| {unsafe {crate::waits::record(p,&crate::waits::after(s))};true},arm,case,block,pos,period);
                     } else {
-                        measure!(Rec::new(gpu.list.clone()),|r:&Rec,p:&ID3D12GraphicsCommandList7,s| unsafe {r.record_group_wait(p,s,arm==2)},arm,case,block,pos,period);
+                        measure!(Rec::new(gpu.list.clone()),|r:&Rec,p:&ID3D12GraphicsCommandList7,s| unsafe {r.record_group_wait_profile(p,s,arm==2)},arm,case,block,pos,period);
                     }
                 }
             }

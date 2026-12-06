@@ -86,8 +86,16 @@ impl Rec {
     }
 
     // Recording is serial; the flags are never changed by a concurrent recorder.
+    #[inline]
     fn before_access(&self) {
         let flags = self.flags.load(Relaxed);
+        if flags != 0 {
+            self.clear_access_flags(flags);
+        }
+    }
+
+    #[cold]
+    fn clear_access_flags(&self, flags: u8) {
         if flags & COVERED != 0 {
             self.flags.store(flags & !COVERED, Relaxed);
         }
@@ -106,17 +114,37 @@ impl Rec {
     pub(crate) unsafe fn record_group_wait(
         &self, precise: &ID3D12GraphicsCommandList7, stages: u8, enabled: bool,
     ) -> bool {
+        unsafe { self.record_group_wait_inner::<{cfg!(test)}>(precise, stages, enabled) }
+    }
+
+    #[cfg(test)]
+    pub(crate) unsafe fn record_group_wait_profile(
+        &self, precise: &ID3D12GraphicsCommandList7, stages: u8, enabled: bool,
+    ) -> bool {
+        // no test-only atomics in the measured recording path
+        unsafe { self.record_group_wait_inner::<false>(precise, stages, enabled) }
+    }
+
+    #[inline]
+    unsafe fn record_group_wait_inner<const COUNT: bool>(
+        &self, precise: &ID3D12GraphicsCommandList7, stages: u8, enabled: bool,
+    ) -> bool {
+        // the production switch is immutable for a process/recording
+        if !COUNT && !enabled {
+            unsafe { crate::waits::record(precise, &crate::waits::after(stages)) };
+            return true;
+        }
         let eligible = enabled && stages == crate::waits::COMPUTE;
         let flags = self.flags.load(Relaxed);
         if eligible && flags & COVERED != 0 {
             #[cfg(test)]
-            self.coverage_counts[1].fetch_add(1, Relaxed);
+            if COUNT { self.coverage_counts[1].fetch_add(1, Relaxed); }
             COMPUTE_WAITS_ELIDED.fetch_add(1, Relaxed);
             return false;
         }
         unsafe { crate::waits::record(precise, &crate::waits::after(stages)) };
         #[cfg(test)]
-        self.coverage_counts[0].fetch_add(1, Relaxed);
+        if COUNT { self.coverage_counts[0].fetch_add(1, Relaxed); }
         let next = if eligible { flags | COVERED } else { flags & !COVERED };
         if next != flags { self.flags.store(next, Relaxed); }
         true
