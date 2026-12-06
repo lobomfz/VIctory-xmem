@@ -225,6 +225,19 @@ pub fn uniform_guest_loads() -> bool {
     }
 
 /// Group consecutive guest loads only where their page and guard are proven.
+pub fn mesh_position_first() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_POSITION_FIRST.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_MESH_POSITION_FIRST").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MESH_POSITION_FIRST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Group consecutive guest loads only where their page and guard are proven.
 pub fn cluster_guest_loads() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_CLUSTER_GUEST_LOADS.get() {

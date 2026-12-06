@@ -585,6 +585,86 @@ fn export_format_fits(
     }
 }
 
+/// Exact first slice: all dependencies of the position and primitive
+/// exports, then only independent pure vertex attribute work.
+struct PositionFirst {
+    early: Vec<usize>,
+    late: Vec<usize>,
+}
+
+fn position_first(x: &Parts<'_>) -> Option<PositionFirst> {
+    let StageIo::Ms(ms) = &x.native.io else { return None };
+    if ms.topology != 2 || ms.lds_bytes != 0 || ms.clip_cntl != 0
+        || ms.threads == 0 || ms.threads > 128
+        || ms.max_vertices == 0 || ms.max_vertices > ms.threads
+        || ms.max_primitives == 0 || ms.max_primitives > ms.threads
+        || !x.native.used.is_empty() || !x.prims.is_empty()
+        || ms.outputs.iter().any(|o| o.fp16 || o.pack2 || o.param & 0x80 != 0)
+        || x.outputs.iter().any(|o| !matches!(o.kind, 0 | 3) || o.half)
+        || x.p.blocks.len() != 1 || x.p.blocks[0].exit != Exit::End
+        || !x.p.blocks[0].phis.is_empty()
+        || x.st.guards[0].iter().any(Option::is_some)
+    {
+        return None;
+    }
+    let insts = &x.p.blocks[0].insts;
+    let exports: HashMap<_, _> = x.io.exports.iter().map(|e| (e.site.1, e)).collect();
+    let mut early = vec![false; insts.len()];
+    let mut positions = 0;
+    let mut primitives = 0;
+    let mut attributes = 0;
+    for (i, inst) in insts.iter().enumerate() {
+        match &inst.fields {
+            Fields::Exp { .. } => {
+                let export = exports.get(&i)?;
+                match export.target {
+                    Target::Position(0) if export.values.iter().all(Option::is_some) => {
+                        positions += 1;
+                        early[i] = true;
+                    }
+                    Target::Primitive if export.values[0].is_some() => {
+                        primitives += 1;
+                        early[i] = true;
+                    }
+                    Target::Param { .. } if !export.compressed => attributes += 1,
+                    _ => return None,
+                }
+            }
+            Fields::Valu(v) if v.dpp.is_none() && v.sdwa.is_none()
+                && inst.writes.iter().all(|(reg, _)| matches!(reg, Reg::V(_))) => {
+                match inst.name() {
+                    "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => early[i] = true,
+                    "v_mov_b32" | "v_add_f32" | "v_sub_f32" | "v_mul_f32"
+                    | "v_fma_f32" | "v_mad_f32" | "v_min_f32" | "v_max_f32"
+                    | "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_and_b32" | "v_or_b32"
+                    | "v_xor_b32" | "v_lshlrev_b32" | "v_lshrrev_b32" => {},
+                    _ => return None,
+                }
+            }
+            Fields::Sopp { .. } if inst.name() == "s_endpgm" => early[i] = true,
+            _ => return None,
+        }
+    }
+    if positions != 1 || primitives != 1 || attributes == 0 { return None; }
+    // SSA definitions precede uses in this single block. Read every
+    // implicit old VGPR/EXEC operand too; do not sever a dependency.
+    let mut need = HashSet::new();
+    for (i, inst) in insts.iter().enumerate().rev() {
+        if early[i] || inst.writes.iter().any(|(_, v)| need.contains(v)) {
+            early[i] = true;
+            need.extend(inst.reads.iter().map(|(_, v)| *v));
+        }
+    }
+    // Cost gate: don't add LDS and barriers to very cheap attributes.
+    let work = insts.iter().enumerate().filter(|(i, inst)| !early[*i]
+        && matches!(inst.fields, Fields::Valu(_))).count();
+    if work < 16 { return None; }
+    Some(PositionFirst {
+        early: (0..insts.len()).filter(|&i| early[i]).collect(),
+        late: (0..insts.len()).filter(|&i| !early[i]).collect(),
+    })
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -675,6 +755,8 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Separate live-vertex flags for the admitted position-first family.
+    mesh_live: bool,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
@@ -2744,6 +2826,7 @@ impl<'a> Lower<'a> {
             partial_active: None,
             wave_base: None,
             flat: None,
+            mesh_live: false,
             no_barrier,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -3444,6 +3527,13 @@ impl<'a> Lower<'a> {
             }
         }
 
+        let position_plan = if super::mesh_position_first() && self.idx.sections.is_empty() {
+            position_first(self.x)
+        } else { None };
+        if position_plan.is_some() {
+            self.mesh_live = true;
+            self.s.lds_dwords = self.s.threads.expect("mesh")[0];
+        }
         self.cur = self.s.entry;
         self.inputs()?;
         if self.loop_probe {
@@ -3451,6 +3541,20 @@ impl<'a> Lower<'a> {
         }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
+            if self.mesh_live {
+                // Initial degenerate indices are all zero, so retain vertex
+                // zero even when every explicit primitive is culled.
+                let flat = self.mesh_thread();
+                let c = self.cur;
+                let lds = self.s.lds();
+                let ptr = self.s.m.element(c, lds, flat);
+                let zero = self.s.m.i32(0);
+                let one = self.s.m.i32(1);
+                let first = self.s.m.cmp(c, pred::EQ, flat, zero);
+                let value = self.s.m.select(c, first, one, zero);
+                self.s.m.store(c, ptr, value);
+                self.group_sync(c);
+            }
             self.block[order[0]] = Some(self.cur);
         }
         for &b in &order {
@@ -3483,6 +3587,20 @@ impl<'a> Lower<'a> {
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
             }
+            if let Some(plan) = &position_plan {
+                for &i in &plan.early { self.inst(b, i)?; }
+                self.group_sync(self.cur);
+                let c = self.cur;
+                let flat = self.mesh_thread();
+                let lds = self.s.lds();
+                let ptr = self.s.m.element(c, lds, flat);
+                let live = self.s.m.load(c, ptr);
+                let zero = self.s.m.i32(0);
+                let live = self.s.m.cmp(c, pred::NE, live, zero);
+                let guard = self.begin_guarded(Some(live));
+                for &i in &plan.late { self.inst(b, i)?; }
+                self.end_guarded(guard, &[]);
+            } else {
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
                 if super::cluster_guest_loads() {
@@ -3507,6 +3625,7 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 i += 1;
+            }
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
@@ -18688,6 +18807,22 @@ impl<'a> Lower<'a> {
         let void = self.s.t.void;
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        if self.mesh_live {
+            // Use the original admitted indices, not a geometric guess.
+            // Every non-culled primitive contributes all three corners.
+            // Zero is already live for the original degenerate output.
+            let yes = self.s.m.bool(true);
+            let visible = self.s.m.bin(c, Bin::Xor, culled, yes);
+            let mark = self.begin_guarded(Some(visible));
+            let c = self.cur;
+            let lds = self.s.lds();
+            let one = self.s.m.i32(1);
+            for index in indices {
+                let ptr = self.s.m.element(c, lds, index);
+                self.s.m.atomic(c, Rmw::Or, ptr, one);
+            }
+            self.end_guarded(mark, &[]);
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }
