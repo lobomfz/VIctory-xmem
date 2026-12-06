@@ -30,5 +30,11 @@ jobs:
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --features diagnostics --lib recycle_batch_paired_production_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee paired.txt
           test "$(grep -c 'RECYCLE_PAIRED n=' paired.txt)" -eq 128
+      - if: matrix.enabled == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib recycle_concurrent_paired_tail_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee contention.txt
+          test "$(grep -c 'RECYCLE_CONCURRENT shape=.*oracle=exact' contention.txt)" -eq 96
       - if: always() && runner.os == 'Windows'
         run: cargo check --locked -p victory-gpu --all-targets --features diagnostics

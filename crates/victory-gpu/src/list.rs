@@ -2826,6 +2826,88 @@ mod tests {
         TEST_BATCH_RECYCLE.set(None);
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "isolated concurrent real command-list retirement"]
+    fn recycle_concurrent_paired_tail_cost() {
+        use std::{sync::Barrier, time::Instant};
+        use windows::core::Interface;
+        let host = crate::host::host().expect("selected D3D12 host");
+        let run = |sizes: &[usize], enabled: bool| {
+            assert_eq!(idle_pool().0,0);
+            let start = Barrier::new(sizes.len());
+            // Serialize fence submission only; the measured recycling runs
+            // concurrently on already completed lists.
+            let submit = std::sync::Mutex::new(());
+            let mut rows = std::thread::scope(|scope| {
+                let jobs: Vec<_> = sizes.iter().enumerate().map(|(worker,&n)| {
+                    let start=&start; let submit=&submit;
+                    scope.spawn(move || {
+                        let host=crate::host::host().expect("host");
+                        TEST_BATCH_RECYCLE.set(Some(enabled));
+                        let mut lists=Vec::new();
+                        let mut targets=Vec::new();
+                        let mut ids=Vec::new();
+                        for i in 0..n {
+                            let list=host.new_list().expect("list");
+                            let (src,offset,data)=list.scratch_at(4).expect("scratch");
+                            let (dst,out)=host.shared_buffer(4).expect("destination");
+                            let expected=(worker*64+i+1) as u32;
+                            unsafe {
+                                data.cast::<u32>().write(expected);
+                                out.cast::<u32>().write(0);
+                                list.list.CopyBufferRegion(&dst,0,&src,offset,4);
+                            }
+                            drop(src);
+                            ids.push(list.list.as_raw() as usize);
+                            list.close();
+                            targets.push((dst,out,expected));
+                            lists.push(Detached{host:list,_uploads:Vec::new(),_state:crate::draw::State::default()});
+                        }
+                        let ran:Vec<_>=(0..n).collect();
+                        {
+                            let _submit=submit.lock().unwrap();
+                            let runs:Vec<_>=lists.iter().map(Detached::host).collect();
+                            host.execute(&runs);
+                        }
+                        start.wait();
+                        TEST_RECYCLE_LOCKS.set(0);
+                        let begin=Instant::now();
+                        recycle(lists,&ran);
+                        let ns=begin.elapsed().as_nanos();
+                        let locks=TEST_RECYCLE_LOCKS.get();
+                        assert_eq!(locks, if enabled && n>=16 {2} else {2*n});
+                        for (_,out,expected) in targets {
+                            assert_eq!(unsafe {out.cast::<u32>().read_volatile()},expected);
+                        }
+                        (ns,ids)
+                    })
+                }).collect();
+                jobs.into_iter().map(|j|j.join().unwrap()).collect::<Vec<_>>()
+            });
+            assert_eq!(idle_pool().0, sizes.iter().sum::<usize>() as u64);
+            let mut expected:Vec<_>=rows.iter_mut().flat_map(|(_,ids)|std::mem::take(ids)).collect();
+            expected.sort_unstable();
+            let reused:Vec<_>=(0..expected.len()).map(|_|fresh_list().expect("reused")).collect();
+            let mut actual:Vec<_>=reused.iter().map(|l|l.list.as_raw() as usize).collect();
+            actual.sort_unstable();
+            assert_eq!(actual,expected);
+            assert_eq!(idle_pool().0,0);
+            unsafe {host.device.GetDeviceRemovedReason().expect("device alive");}
+            rows.into_iter().map(|(ns,_)|ns).collect::<Vec<_>>()
+        };
+        for (shape,sizes) in [("small",vec![4,4,4,4]),("mixed",vec![1,4,16,32]),("wide",vec![16,16,16,16])] {
+            run(&sizes,false); run(&sizes,true);
+            for block in 0..8 {
+                let order=if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+                for enabled in order {
+                    let ns=run(&sizes,enabled);
+                    println!("RECYCLE_CONCURRENT shape={shape} block={block} enabled={enabled} ns={ns:?} oracle=exact");
+                }
+            }
+        }
+    }
+
     use crate::object::slot;
 
     #[test]
