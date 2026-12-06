@@ -978,6 +978,21 @@ pub(crate) fn wrote(at: usize, len: usize) -> Option<u64> {
     j.ahead.holds(at / PAGE, at.saturating_add(len).div_ceil(PAGE)).then_some(now)
 }
 
+/// Recheck a kernel-watched range even when the submission's earlier
+/// asking covers it. Resetting the watch must publish every returned write.
+pub(crate) fn announced_recheck(start: usize, end: usize) -> Option<u64> {
+    if start >= end || refused_as_view(start, end) || guarded(start, end) {
+        return None;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let _hold = Asking::hold(first, last);
+    let writes = kernel_written(first, last)?;
+    let now = note_shared(&writes);
+    let mut j = journal_mut();
+    j.ahead_asked = j.ahead_asked.max(now);
+    Some(now)
+}
+
 /// The blocks of `[at, at + len)` whose pages the title shows at other
 /// addresses too, and there.
 fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {

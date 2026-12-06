@@ -40,6 +40,7 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    announced: Mutex<std::collections::BTreeSet<usize>>,
     /// Two ranges of title memory taken whole, the last one and the longest,
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `copied`. Locked inside
@@ -193,7 +194,8 @@ pub(crate) fn send_copied(dst: usize, len: usize, announcement: Option<u64>) {
             && shadow.watched.load(Ordering::Relaxed) == 1
             && !shadow.changes_only.load(Ordering::Relaxed)
             && shadow.card.as_ref().is_some_and(|card| card.on_card)
-            && let Some(stamp) = announcement
+            && announcement.is_some()
+            && let Some(stamp) = crate::watch::announced_recheck(from, to)
         {
             let mut copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the intersection lies inside the CPU replica.
@@ -201,6 +203,12 @@ pub(crate) fn send_copied(dst: usize, len: usize, announcement: Option<u64>) {
             if crate::host::read(from as *const u8, data, to - from) {
                 shadow.card_changed(from - start, to - start);
                 let bytes = credit_announced_pages(&mut copied, start, end, from, to, stamp);
+                let mut pending = shadow.announced.lock().unwrap_or_else(|e| e.into_inner());
+                for page in from / PAGE..=(to - 1) / PAGE {
+                    if from <= (page * PAGE).max(start) && to >= ((page + 1) * PAGE).min(end) {
+                        pending.insert(page);
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 if bytes != 0 {
                     tracing::trace!(bytes, "announced shadow bytes credited");
@@ -307,6 +315,17 @@ mod card_tests {
             unsafe { ptr.add(2 * PAGE + 9).write(value ^ 0xff); }
             let list = host.new_list().expect("host list");
             list.defer_copy(unsafe { ptr.add(off) }, src.as_ptr(), count);
+            if enabled && count == PAGE {
+                // A distinct writer runs after the announced copy has been
+                // captured, but before the consumer's refresh in this list.
+                let address = ptr as usize + off + 13;
+                let late = value ^ 0x71;
+                expected[off + 13] = late;
+                list.defer_host(move || {
+                    std::thread::spawn(move || unsafe { (address as *mut u8).write(late); })
+                        .join().expect("independent writer");
+                });
+            }
             list.defer_refresh(&shadow, ptr as usize, len);
             let (dst, out) = host.shared_buffer(len as u64).expect("readback");
             unsafe { list.list.CopyBufferRegion(&dst, 0, &shadow.buffer, 0, len as u64); }
@@ -1174,6 +1193,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            announced: Mutex::default(),
             ranged: Mutex::default(),
             watched: AtomicU8::new(0),
             used: AtomicU64::new(crate::host::moment()),
@@ -1255,6 +1275,11 @@ impl Shadow {
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
+        if self.announced.lock().unwrap_or_else(|e| e.into_inner())
+            .range(from / PAGE..to.div_ceil(PAGE)).next().is_some()
+        {
+            return false;
+        }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let same =
             crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
@@ -1282,6 +1307,18 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        // A credited snapshot is not a promise that the CPU stopped writing.
+        // Query the real watch before consuming its credit, even inside the
+        // standing submission. Never skip a refresh on an uncertain answer.
+        let pending: Vec<_> = self.announced.lock().unwrap_or_else(|e| e.into_inner())
+            .range(from / PAGE..to.div_ceil(PAGE)).copied().collect();
+        if !pending.is_empty() {
+            if crate::watch::announced_recheck(from, to).is_none() {
+                self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            }
+            let mut announced = self.announced.lock().unwrap_or_else(|e| e.into_inner());
+            for page in pending { announced.remove(&page); }
+        }
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
