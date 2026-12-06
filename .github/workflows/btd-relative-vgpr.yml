@@ -28,6 +28,12 @@ jobs:
           set -o pipefail
           cargo test --locked -p victory-shader --lib bounded_relative_native_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee exact.txt
           test "$(grep -c 'BOUNDED_RELATIVE_EXACT wave64=true' exact.txt)" -eq 140
+      - if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-shader --lib bounded_relative_full_translation_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee full.txt
+          test "$(grep -c 'RELATIVE_FULL wave64=.*oracle=exact' full.txt)" -eq 128
       - if: matrix.os == 'ubuntu-latest'
         run: cargo test --locked -p victory-shader --lib
       - if: matrix.os == 'windows-latest'

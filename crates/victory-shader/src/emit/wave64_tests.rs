@@ -2247,3 +2247,76 @@ fn bounded_relative_native_exact() {
         }
     }
 }
+
+#[test]
+#[ignore = "paired complete translation and D3D12 PSO creation"]
+fn bounded_relative_full_translation_cost() {
+    use std::{hint::black_box, time::Instant};
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(true).expect("WARP");
+    let (host_wave, _) = host.translation_caps().expect("wave caps");
+    for wave64 in [false,true] {
+        for literal in [false,true] {
+        let lanes = if wave64 {64} else {32};
+        let mut words = vec![0x7E02_02A1]; // v1 = 33
+        for reg in 2..128u32 {
+            words.extend([0x7E00_02FF | (reg<<17), 1000+reg]); // known inactive register values
+        }
+        words.extend([
+            0xBF06_8001, 0xBF85_0002, 0xBEFC_0381, 0xBF82_0001, 0xBEFC_0383,
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            if wave64 {0xBE8C_246A} else {0xBE8D_3C6A},
+            0x7E04_8501, // v[2+m0] = 33, active lanes only
+            if wave64 {0xBEFE_040C} else {0xBEFE_030D},
+            0xBEFC_0302, // m0 = runtime index
+            0x7E02_8702, // v1 = v[2+m0], before overwriting v6
+            0x340C_0082, // v6 = lane*4
+        ]);
+        for (i,reg) in [2u32,3,4,5,127,1].into_iter().enumerate() {
+            words.extend([0xE070_1000 | (i as u32*256),0x8002_0006 | (reg<<8)]);
+        }
+        if literal {
+            // Use a literal M0 at the write site, without changing the later dynamic observer.
+            let site = words.iter().position(|&w| w == 0x7E04_8501).unwrap();
+            words.insert(site, 0xBEFC_0382);
+        }
+        let mut native = native_of(&words,wave64,lanes);
+        native.vgprs=128;
+
+            let run = |enabled| {
+                let started = Instant::now();
+                let old = super::TEST_BOUNDED_RELATIVE.replace(Some(enabled));
+                let p = ir::build(black_box(&native.code),wave64,128).expect("IR");
+                super::TEST_BOUNDED_RELATIVE.set(old);
+                let (_,mut shader) = lowered_sized(&native,&p,&HashSet::new(),host_wave,false).expect("lower");
+                let translation_ns = started.elapsed().as_nanos();
+                let bytes = shader.dxil.len();
+                let started = Instant::now();
+                validator::Validator::load(validator::Validator::default_path().as_deref()).expect("DXIL validator").validate(&mut shader.dxil).expect("strict DXIL");
+                let validation_ns = started.elapsed().as_nanos();
+                let started = Instant::now();
+                let pipeline = host.compute_pipeline(&shader).expect("actual PSO");
+                let pso_ns = started.elapsed().as_nanos();
+                let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    if u.root == RootType::Constants { ud[u.index as usize] = [17,1,2,0][u.dword as usize]; }
+                }
+                let output = host.dispatch(&pipeline.0,&pipeline.1,&Dispatch {
+                    roots:vec![(0,Root::Constants(ud))], views:&[View::RawUav(384)],samplers:&[],groups:[1,1,1],
+                }).expect("dispatch");
+                (translation_ns,validation_ns,pso_ns,bytes,output)
+            };
+            let baseline=run(false);
+            let candidate=run(true);
+            assert_eq!(baseline.4,candidate.4);
+            for block in 0..8 {
+                let order=if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+                for enabled in order {
+                    let (translation,validation,pso,bytes,output)=run(enabled);
+                    assert_eq!(output,baseline.4);
+                    println!("RELATIVE_FULL wave64={wave64} literal={literal} block={block} enabled={enabled} translation_ns={translation} validation_ns={validation} pso_ns={pso} dxil_bytes={bytes} oracle=exact");
+                }
+            }
+        }
+    }
+}
