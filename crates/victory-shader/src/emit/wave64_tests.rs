@@ -1084,6 +1084,7 @@ fn rdna_wave32_relaxation_is_exact_and_opt_in() {
 fn rdna_wave32_relaxation_hardware_exact() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let host = Host::new(false).expect("physical D3D12 device");
+    host.require_physical_amd_wave32_and64();
     let words = [
         0x4A04_00FF, 0x0000_4000, 0x3602_009F, 0x3402_0282,
         0x4A02_02FF, 0x0000_0103, 0xDACC_000C, 0x0300_0201,
