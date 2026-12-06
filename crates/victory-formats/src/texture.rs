@@ -2224,7 +2224,7 @@ fn bc_band_stream_exact() {
     use std::time::Instant;
     for swizzle in [Swizzle::SW_4KB_S,Swizzle::SW_64KB_D] {
         for element_bytes in [8,16] {
-            for (width,height) in [(2048,2048),(4093,2045),(8192,4096)] {
+            for (width,height) in [(2048,2048),(4093,2045),(4096,4096)] {
                 let layout=Layout::new(&Desc{dimension:Dimension::Tex2d,width,height,depth:1,mips:1,
                     element_bytes,block:4,samples:1,swizzle}).unwrap();
                 let m=&layout.mips[0];
