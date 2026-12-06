@@ -2788,10 +2788,10 @@ mod tests {
             0x060A_0AF3,
         ]);
         if depth_case >= 10 {
-            // Vertices 0..3 have z=0; 4..7 are beyond the near plane.
+            // Vertices 0..3 have z=+0.5; 4..7 are beyond the near plane.
             // Their x/y geometry is identical, so surviving shared vertices
             // have an independent pixel oracle regardless of rejection pattern.
-            words.extend([0x360C_0284, 0x7E0C_0D06, 0x100C_0CFF, (-0.25f32).to_bits()]);
+            words.extend([0x360C_0284, 0x7E0C_0D06, 0x100C_0CFF, (-0.25f32).to_bits(), 0x060C_0CF0]);
         } else if depth_case == 0 {
             words.push(0x7E0C_02F0);
         } else if depth_case == 3 {

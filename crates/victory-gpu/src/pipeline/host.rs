@@ -825,10 +825,7 @@ impl HostPipeline {
         let state = g.describe();
         if mesh.is_some() {
             static CLIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let clip = if *CLIP.get_or_init(|| crate::switch::on("VICTORY_MESH_CLIP_REJECT"))
-                && g.rasterizer.DepthClipEnable.as_bool()
-                && g.rasterizer.FillMode == D3D12_FILL_MODE_SOLID
-                && g.rasterizer.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+            let clip = if mesh_clip_admitted(*CLIP.get_or_init(|| crate::switch::on("VICTORY_MESH_CLIP_REJECT")), &g.rasterizer)
             {
                 stages.first().and_then(|(s, _)| s.mesh_clip_variant())
             } else { None };
@@ -1177,6 +1174,12 @@ fn graphics_depth_bounds_pipeline(
 /// "already exists"). The translation makes triangle mesh shaders only
 /// (`mesh_prologue` refuses others), and the debug layer wants the two to
 /// agree (1323).
+fn mesh_clip_admitted(enabled: bool, rasterizer: &D3D12_RASTERIZER_DESC) -> bool {
+    enabled && rasterizer.DepthClipEnable.as_bool()
+        && rasterizer.FillMode == D3D12_FILL_MODE_SOLID
+        && rasterizer.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+}
+
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -1342,6 +1345,31 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn mesh_clip_pso_admission_and_library_identity() {
+        let mut raster=D3D12_RASTERIZER_DESC {
+            FillMode:D3D12_FILL_MODE_SOLID,
+            ConservativeRaster:D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+            DepthClipEnable:true.into(),
+            ..Default::default()
+        };
+        assert!(mesh_clip_admitted(true,&raster));
+        assert!(!mesh_clip_admitted(false,&raster));
+        raster.DepthClipEnable=false.into();
+        assert!(!mesh_clip_admitted(true,&raster));
+        raster.DepthClipEnable=true.into();
+        raster.FillMode=D3D12_FILL_MODE_WIREFRAME;
+        assert!(!mesh_clip_admitted(true,&raster));
+        raster.FillMode=D3D12_FILL_MODE_SOLID;
+        raster.ConservativeRaster=D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+        assert!(!mesh_clip_admitted(true,&raster));
+        let base=super::super::library::name("mesh triangles",b"root",&[b"base",b"pixel"],"solid/depth");
+        let clip=super::super::library::name("mesh triangles",b"root",&[b"clip",b"pixel"],"solid/depth");
+        let state=super::super::library::name("mesh triangles",b"root",&[b"clip",b"pixel"],"wire/no-depth");
+        assert_ne!(base,clip);
+        assert_ne!(clip,state);
+    }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };
