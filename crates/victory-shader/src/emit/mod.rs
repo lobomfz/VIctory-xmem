@@ -2678,9 +2678,13 @@ mod tests {
 
     /// The triangle with its far corners at `reach` - 1.
     fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
+        triangle_mesh_variant(prim, reach, false, false)
+    }
+
+    fn triangle_mesh_variant(prim: u32, reach: f32, wave64: bool, masked: bool) -> Result<HostShader, ShaderError> {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
-        let words = [
+        let mut words = [
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
             0x0001_00C1,
             0x3604_0281, // v_and_b32 v2, 1, v1
@@ -2703,9 +2707,10 @@ mod tests {
             0x0706_0504,
             0xBF81_0000, // s_endpgm
         ];
+        if masked { words[1] = (words[1] & !0x1ff) | 159; } // inline 31, not all ones
         let native = NativeProgram {
             stage: HwStage::Ms,
-            wave64: false,
+            wave64,
             vgprs: 10,
             layout: vec![],
             used: vec![],
@@ -2791,6 +2796,17 @@ mod tests {
             }
             assert_eq!(images[0],images[1]);
             println!("MESH_LANE_COUNT_RENDER_EXACT case={case}");
+        }
+        // Rejected guest-wave and non-all-ones mask cases must be byte-identical.
+        for (wave64, masked) in [(true, false), (false, true)] {
+            let pair = [false,true].map(|enabled| {
+                let old = super::TEST_MESH_LANE_COUNT.replace(Some(enabled));
+                let shader = triangle_mesh_variant(TRIANGLE,4.0,wave64,masked).unwrap();
+                super::TEST_MESH_LANE_COUNT.set(old);
+                shader.dxil
+            });
+            assert_eq!(pair[0],pair[1]);
+            println!("MESH_LANE_COUNT_REJECT_EXACT wave64={wave64} masked={masked}");
         }
         println!("MESH_LANE_COUNT_RENDER_CAPABLE {capable}");
     }
