@@ -598,7 +598,7 @@ fn position_first(x: &Parts<'_>) -> Option<PositionFirst> {
         || ms.threads == 0 || ms.threads > 128
         || ms.max_vertices == 0 || ms.max_vertices > ms.threads
         || ms.max_primitives == 0 || ms.max_primitives > ms.threads
-        || !x.native.used.is_empty() || !x.prims.is_empty()
+        || x.native.used.iter().any(|u| u.kind != ResourceType::Srv) || !x.prims.is_empty()
         || ms.outputs.iter().any(|o| o.fp16 || o.pack2 || o.param & 0x80 != 0)
         || x.outputs.iter().any(|o| !matches!(o.kind, 0 | 3) || o.half)
         || x.p.blocks.len() != 1 || x.p.blocks[0].exit != Exit::End
@@ -609,6 +609,22 @@ fn position_first(x: &Parts<'_>) -> Option<PositionFirst> {
     }
     let insts = &x.p.blocks[0].insts;
     let exports: HashMap<_, _> = x.io.exports.iter().map(|e| (e.site.1, e)).collect();
+    // Resource operations remain in the early slice (including all their
+    // SSA inputs). This first resource-bearing family eliminates expensive
+    // dependent attribute ALU, not the descriptor or texture loads.
+    let static_srv = |site, words: u8| {
+        let Some((_, address)) = x.res.scalar.iter().find(|(s, _)| *s == site) else { return false; };
+        let Some(root) = x.native.layout.get(address.param) else { return false; };
+        root.root == RootType::Table && address.dynamic.is_none()
+            && address.dynamic2.is_none() && address.offset % 4 == 0
+            && x.native.used.iter().any(|u| u.root == RootType::Table
+                && u.slot == root.slot && u.user_data == root.user_data
+                && u.kind == ResourceType::Srv && u.dwords == words
+                && u.table_offset_dwords == address.offset / 4)
+    };
+    let static_image = |site| x.res.descriptors.iter().any(|d|
+        d.site == site && d.role == Role::Resource
+            && matches!(&d.source, Source::Loaded { load, first: 0 } if static_srv(*load, 8)));
     let mut early = vec![false; insts.len()];
     let mut positions = 0;
     let mut primitives = 0;
@@ -641,6 +657,19 @@ fn position_first(x: &Parts<'_>) -> Option<PositionFirst> {
                     _ => return None,
                 }
             }
+            Fields::Sop { .. } if inst.name() == "s_mov_b32"
+                && inst.writes.iter().all(|(reg, _)| matches!(reg, Reg::S(n) if *n < 104)) => early[i] = true,
+            Fields::Smem { cache, .. } if !cache.glc && !cache.slc && !cache.dlc
+                && inst.name() == "s_load_dwordx8" && static_srv((0, i), 8)
+                && inst.writes.iter().all(|(reg, _)| matches!(reg, Reg::S(n) if *n < 104))
+                => early[i] = true,
+            Fields::Image { sampler, a16, d16, tfe, lwe, cache, dim, .. }
+                if sampler.is_none() && !*a16 && !*d16 && !*tfe && !*lwe && *dim == 1
+                    && !cache.glc && !cache.slc && !cache.dlc
+                    && matches!(inst.name(), "image_load" | "image_load_mip")
+                    && static_image((0, i))
+                    && inst.writes.iter().all(|(reg, _)| matches!(reg, Reg::V(_)))
+                => early[i] = true,
             Fields::Sopp { .. } if inst.name() == "s_endpgm" => early[i] = true,
             _ => return None,
         }

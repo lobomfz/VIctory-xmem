@@ -2745,12 +2745,21 @@ mod tests {
     /// A real translated mesh with attribute work interleaved before
     /// position/primitive export. The position-first pass must move it.
     fn position_first_fixture(prim: u32, work: usize, wave64: bool) -> HostShader {
-        let mut words = vec![
+        position_first_fixture_with_texture(prim, work, wave64, false)
+    }
+
+    fn position_first_fixture_with_texture(prim: u32, work: usize, wave64: bool, texture: bool) -> HostShader {
+        let mut words = Vec::new();
+        if texture {
+            words.extend([0xBE82_0300u32,0xBE83_0380,0xF40C_0201,0xFA00_0000,
+                0x7E00_0280,0x7E02_0280,0xF000_1F08,0x0002_0B00]);
+        }
+        words.extend([
             0xD765_0001u32, 0x0001_00C1, // lane
             0x3604_0281, 0x3606_0282,     // x/y lane bits
             0x7E04_0D02, 0x7E06_0D03,     // float
-            0x7E14_0302,                 // v10 = float x bit
-        ];
+            if texture {0x7E14_030B} else {0x7E14_0302}, // v10 = texture red or float x bit
+        ]);
         words.extend(std::iter::repeat_n(0x0614_14F2, work)); // v10 += 1
         words.extend([
             0x1008_04FF, 4.0f32.to_bits(),
@@ -2765,8 +2774,12 @@ mod tests {
             0xBF81_0000,
         ]);
         let native = NativeProgram {
-            stage: HwStage::Ms, wave64, vgprs: 11,
-            layout: vec![], used: vec![],
+            stage: HwStage::Ms, wave64, vgprs: if texture {15} else {11},
+            layout: if texture {vec![crate::RootParam {root:crate::RootType::Table,
+                table_offset_dwords:0,sgprs:1,base_register:0,user_data:0,slot:0}]} else {vec![]},
+            used: if texture {vec![crate::UsedResource {kind:crate::ResourceType::Srv,
+                root:crate::RootType::Table,table_offset_dwords:0,lower_bound:0,stride:8,
+                dwords:8,user_data:0,slot:0}]} else {vec![]},
             io: StageIo::Ms(crate::native::MeshIo {
                 outputs: vec![crate::native::VsOutput {
                     usage: crate::native::Usage::Generic, row: 0, param: 0,
@@ -2874,6 +2887,59 @@ mod tests {
                 assert_ne!(dxil[0],dxil[1]);
                 assert_eq!(images[0],images[1]);
                 println!("POSITION_FIRST_RENDER_EXACT wave64={wave64} case={case}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "strict translated position-first mesh with real texture"]
+    fn position_first_texture_exact() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_MESH;
+        use super::bitcode::{Attr, Term};
+        let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP");
+        let mut validator=super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref()).unwrap();
+        let mut s=Shader::new(true);
+        s.inputs.push(SigElement {name:"TEXCOORD".into(),index:0,kind:0,comp:9,
+            interp:2,row:Some(0),col:0,cols:4,usage:15,half:false});
+        s.outputs.push(SigElement {name:"SV_Target".into(),index:0,kind:16,comp:9,
+            interp:0,row:Some(0),col:0,cols:4,usage:15,half:false});
+        for col in 0..4 {
+            let args=[s.m.i32(0),s.m.i32(0),s.m.i8(col),s.m.undef(s.t.i32)];
+            let v=s.op(s.entry,"loadInput.f32",Attr::ReadNone,s.t.f32,4,&args);
+            let args=[s.m.i32(0),s.m.i32(0),s.m.i8(col),v];
+            s.op(s.entry,"storeOutput.f32",Attr::NoUnwind,s.t.void,5,&args);
+        }
+        s.m.terminate(s.entry,Term::Ret);
+        let mut ps=s.finish();
+        validator.validate(&mut ps).unwrap();
+        for wave64 in [false,true] {
+            for (case,prim) in [("visible",TRIANGLE),("culled",TRIANGLE|CULL)] {
+                let mut shaders=[false,true].map(|enabled|{
+                    let old=super::TEST_MESH_POSITION_FIRST.replace(Some(enabled));
+                    let shader=position_first_fixture_with_texture(prim,48,wave64,true);
+                    super::TEST_MESH_POSITION_FIRST.set(old);
+                    shader
+                });
+                assert_ne!(shaders[0].dxil,shaders[1].dxil,"actual production activation");
+                for ms in &mut shaders { validator.validate(&mut ms.dxil).unwrap(); }
+                for red in [0.125f32,0.75] {
+                    let texels=[[red,0.25,0.5,1.0]];
+                    let expected=if case=="culled" {[0.0;4]} else {[red+48.0,0.5,1.0,1.0]};
+                    for ms in &shaders {
+                        let root=host.root_signature_for(&[(ms,D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                        let pso=host.mesh_pipeline_with(&root,&ms.dxil,&ps).unwrap();
+                        let result=host.draw(&root,&pso,&Draw {
+                            roots:vec![(0,Root::Constants(vec![0;ms.user_data_dwords().max(1) as usize]))],
+                            textures:&[(1,1,&texels)],samplers:&[],vertices:&[],stride:0,size:(16,16),mesh_groups:1,
+                        }).unwrap();
+                        assert_eq!(result,vec![expected;256]);
+                    }
+                    println!("POSITION_FIRST_TEXTURE_EXACT wave64={wave64} case={case} red={red}");
+                }
             }
         }
     }

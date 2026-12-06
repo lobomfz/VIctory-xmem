@@ -22,10 +22,16 @@ jobs:
           export VICTORY_POSITION_EXPORT="$(cygpath -w "$PWD/offline-export")"
           cargo test --locked -p victory-shader --lib position_first_render_exact -- --ignored --nocapture --test-threads=1 | tee exact.log
           test "$(grep -c 'POSITION_FIRST_RENDER_EXACT wave64=' exact.log)" = 8
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib position_first_texture_exact -- --ignored --nocapture --test-threads=1 | tee texture.log
+          test "$(grep -c 'POSITION_FIRST_TEXTURE_EXACT wave64=' texture.log)" = 8
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: position-first-evidence
           path: |
             exact.log
+            texture.log
             offline-export/
