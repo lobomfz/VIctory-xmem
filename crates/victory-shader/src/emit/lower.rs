@@ -15956,6 +15956,25 @@ impl<'a> Lower<'a> {
                 if name == "v_mbcnt_hi_u32_b32" && !wave64 {
                     return Ok(b);
                 }
+                // For a literal full half-mask, the count is a clamped
+                // console lane, not a population count. Mesh thread IDs
+                // retain guest lane numbering even with a different host wave.
+                if self.s.mesh.is_some() && wave64 && super::mesh_lane_count64()
+                    && self.src0.is_none()
+                    && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))))
+                {
+                    let lane=self.console_lane();
+                    let k32=k(self,32);
+                    let low=self.s.m.cmp(c,pred::IULT,lane,k32);
+                    let count=if name=="v_mbcnt_lo_u32_b32" {
+                        self.s.m.select(c,low,lane,k32)
+                    } else {
+                        let zero=k(self,0);
+                        let high=self.s.m.bin(c,Bin::Sub,lane,k32);
+                        self.s.m.select(c,low,zero,high)
+                    };
+                    return Ok(self.s.m.bin(c,Bin::Add,count,b));
+                }
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
                 let host = self.mask_data == MaskData::Host;
