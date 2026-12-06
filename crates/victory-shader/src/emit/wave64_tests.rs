@@ -2240,7 +2240,7 @@ fn loop_abort_join_nested_native_exact() {
             0xBF82_FFF7, // outer backedge to index 1
             0x8111_8111, // outer normal exit: s17++
             0x7E02_0281, // v1 = 1
-            0x7D88_0400, // v_cmp_gt_u32 vcc, s2, v0
+            0x7D88_0002, // v_cmp_gt_u32 vcc, s2, v0
             if wave64 {0xBE8C_246A} else {0xBE8D_3C6A},
             0x7E02_0211, // active lanes: v1 = s17
             if wave64 {0xBEFE_040C} else {0xBEFE_030D},
