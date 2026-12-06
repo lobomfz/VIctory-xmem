@@ -6437,11 +6437,17 @@ impl HostList {
     pub(crate) fn resolved_record(&self, canon: &'static crate::records::Canon, key: u64) -> u32 {
         let mut deferred = self.deferred();
         if let Some(lease) = deferred.resolved_records.get(&key) {
+            #[cfg(test)]
+            crate::draw::resolved_bind_stats_update(|stats| stats.lease_hits+=1);
             return lease.slot;
         }
         let Some(lease) = canon.lease_record(key) else {
+            #[cfg(test)]
+            crate::draw::resolved_bind_stats_update(|stats| stats.lease_failed+=1);
             return 0;
         };
+        #[cfg(test)]
+        crate::draw::resolved_bind_stats_update(|stats| stats.lease_new+=1);
         let slot = lease.slot;
         deferred.resolved_records.insert(key, lease);
         slot

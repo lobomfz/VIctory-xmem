@@ -128,6 +128,12 @@ fn resolved_records_production_binder() {
                 state.set_table(true,0,table);
                 let mut hits=0;
                 let mut bind_ns=0u128;
+                // Ensure every dispatch is independently observed, even if a
+                // failed dispatch leaves a previous sample's output unchanged.
+                for &(_,data) in &outputs {
+                    unsafe { std::ptr::write_bytes(data.cast::<u32>(),0xA5,count as usize); }
+                }
+                crate::draw::resolved_bind_stats_start();
                 let start=Instant::now();
                 for i in 0..16u64 {
                     if scenario=="late" && i==8 {
@@ -148,6 +154,15 @@ fn resolved_records_production_binder() {
                 let record_ns=start.elapsed().as_nanos();
                 host.execute(&[&list]);
                 let ns=start.elapsed().as_nanos();
+                let stats=crate::draw::resolved_bind_stats_end();
+                assert!(stats.prep_ns<=bind_ns);
+                if enabled {
+                    assert!(stats.cache_misses>=1 && stats.lease_new>=u64::from(count));
+                    if scenario=="late" { assert!(stats.cache_misses>=2); }
+                    assert_eq!(stats.lease_failed,0);
+                } else {
+                    assert_eq!((stats.cache_hits,stats.cache_misses,stats.lease_hits,stats.lease_new,stats.lease_failed),(0,0,0,0,0));
+                }
                 for (i,(_,data)) in outputs.iter().enumerate() {
                     let bank=if scenario=="late"&&i>=8 {4}else{0};
                     let got=unsafe {std::slice::from_raw_parts(data.cast::<u32>(),count as usize)};
@@ -156,7 +171,7 @@ fn resolved_records_production_binder() {
                 }
                 assert_eq!(host.log_messages(),None);
                 list.reset();
-                if sample==1 {println!("RESOLVED_BIND_EXACT count={count} scenario={scenario} enabled={} ns={ns} hits={hits} bind_ns={bind_ns} record_ns={record_ns}",enabled as u8);}
+                if sample==1 {println!("RESOLVED_BIND_EXACT count={count} scenario={scenario} enabled={} ns={ns} hits={hits} bind_ns={bind_ns} record_ns={record_ns} prep_ns={} execute_wait_ns={} cache_hits={} cache_misses={} lease_hits={} lease_new={} lease_failed={}",enabled as u8,stats.prep_ns,ns-record_ns,stats.cache_hits,stats.cache_misses,stats.lease_hits,stats.lease_new,stats.lease_failed);}
             }
         }
         slot::<Release>(pipeline,0x10)(pipeline);

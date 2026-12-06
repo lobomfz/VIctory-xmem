@@ -480,6 +480,34 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
         .collect()
 }
 
+// Test-only counters for the actual patched-UM binder. No shipping-path
+// overhead; collect nested prep time separately from the outer bind timer.
+#[cfg(test)]
+#[derive(Clone,Copy,Default)]
+pub(crate) struct ResolvedBindStats {
+    pub prep_ns: u128,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub lease_hits: u64,
+    pub lease_new: u64,
+    pub lease_failed: u64,
+}
+#[cfg(test)]
+thread_local! {
+    static RESOLVED_BIND_STATS: std::cell::Cell<Option<ResolvedBindStats>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn resolved_bind_stats_start() { RESOLVED_BIND_STATS.set(Some(ResolvedBindStats::default())); }
+#[cfg(test)]
+pub(crate) fn resolved_bind_stats_end() -> ResolvedBindStats { RESOLVED_BIND_STATS.take().unwrap() }
+#[cfg(test)]
+pub(crate) fn resolved_bind_stats_update(update: impl FnOnce(&mut ResolvedBindStats)) {
+    if let Some(mut stats)=RESOLVED_BIND_STATS.get() {
+        update(&mut stats);
+        RESOLVED_BIND_STATS.set(Some(stats));
+    }
+}
+
 // Fence-held prepared table cache; only read-only fully covered groups qualify.
 struct PreparedRecordReuse {
     count: u32,
@@ -2143,7 +2171,13 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             let resolved_started = (!request.is_empty()).then(crate::clock::Instant::now);
+            #[cfg(test)]
+            let prep_started = RESOLVED_BIND_STATS.get().map(|_| std::time::Instant::now());
             let (made, resolved) = self.record_tables(list, canon, &t.tables, compute, &request);
+            #[cfg(test)]
+            if let Some(start)=prep_started {
+                resolved_bind_stats_update(|stats| stats.prep_ns+=start.elapsed().as_nanos());
+            }
             #[cfg(feature = "diagnostics")]
             let resolved_cpu_ns = resolved_started.map(|t| t.elapsed().as_nanos() as u64);
             WRITE_PAGES.set(false);
@@ -2851,9 +2885,13 @@ impl State {
                         && self.ready.get(&record).is_some_and(|v| v.0 == *epoch && v.1 == tested.0))
             }) {
                 if *depth { TESTED_DEPTH.set((tested.0, true)); }
+                #[cfg(test)]
+                resolved_bind_stats_update(|stats| stats.cache_hits+=1);
                 return Some((*offset, saved.slots.clone()));
             }
         }
+        #[cfg(test)]
+        if !capture.is_empty() { resolved_bind_stats_update(|stats| stats.cache_misses+=1); }
         // A newly prepared table must not resolve against a cached scan of a different copy.
         let previous = if !capture.is_empty() {
             self.scanned.remove(&key).and_then(|(_, _, _, saved)| saved)
