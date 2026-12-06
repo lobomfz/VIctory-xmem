@@ -1121,6 +1121,92 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
 
+
+    /// Actual command recording, not a stand-alone atomic microbenchmark.
+    #[test]
+    #[ignore = "paired recording and submission cost"]
+    #[cfg(feature = "diagnostics")]
+    fn compute_wait_recording_profile() {
+        use crate::host::rec::{Rec, benchmark_baseline};
+        use crate::waits::{COMPUTE, SHADERS};
+        use std::{hint::black_box, time::Instant};
+        let physical=std::env::var("VICTORY_WAIT_PHYSICAL").as_deref()==Ok("1");
+        let mut gpu=WarpHarness::on(!physical).expect("requested adapter");
+        let mut opts=D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        assert!(unsafe {gpu.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12,(&raw mut opts).cast(),std::mem::size_of_val(&opts) as u32)}.is_ok() && opts.EnhancedBarriersSupported.as_bool());
+        if physical {
+            let luid=unsafe {gpu.device.GetAdapterLuid()};
+            let factory:IDXGIFactory4=unsafe {CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))}.unwrap();
+            let adapter:IDXGIAdapter1=unsafe {factory.EnumAdapterByLuid(luid)}.unwrap();
+            let desc=unsafe {adapter.GetDesc1()}.unwrap();
+            assert_eq!(desc.VendorId,0x1002);
+            println!("WAIT_PHYSICAL_ADAPTER vendor={:x} device={:x}",desc.VendorId,desc.DeviceId);
+        }
+        let (root,pso)=coverage_worker(&gpu.device);
+        let (_data,ptr,address)=gpu.shared_buffer(2048);
+        let repeats=if physical {256}else{128};
+        let blocks=8;
+        macro_rules! measure {
+            ($rec:expr,$wait:expr,$arm:expr,$case:expr,$block:expr,$pos:expr,$period:expr) => {{
+                let rec=$rec;
+                let wait=$wait;
+                let precise=rec.precise().expect("enhanced barriers");
+                let started=Instant::now();
+                for _ in 0..65536 {black_box(std::ops::Deref::deref(black_box(&rec)));}
+                let access=started.elapsed().as_nanos();
+                unsafe {std::ptr::write_bytes(ptr,0xA5,2048);}
+                let started=Instant::now();
+                let mut issued=0u32;
+                let mut asked=0u32;
+                unsafe {
+                    rec.SetComputeRootSignature(&root);
+                    rec.SetPipelineState(&pso);
+                    rec.SetComputeRootUnorderedAccessView(1,address);
+                    for i in 0..repeats {
+                        for phase in 0..4 {
+                            rec.SetComputeRoot32BitConstant(0,phase,0);
+                            rec.Dispatch(4,1,1);
+                            if i+1==repeats && phase==3 {continue;}
+                            issued+=u32::from(wait(&rec,precise,COMPUTE));
+                            asked+=1;
+                            if $period!=0 && (i*4+phase)%$period.max(1)==0 {
+                                issued+=u32::from(wait(&rec,precise,COMPUTE)); asked+=1;
+                            }
+                            // every 16th boundary includes an intervening distinct wait.
+                            if (i*4+phase)%16==15 {
+                                issued+=u32::from(wait(&rec,precise,SHADERS)); asked+=1;
+                                issued+=u32::from(wait(&rec,precise,COMPUTE)); asked+=1;
+                            }
+                        }
+                    }
+                }
+                let record=started.elapsed().as_nanos();
+                drop(rec);
+                gpu.submit_and_wait();
+                let total=started.elapsed().as_nanos();
+                for i in 0..256 {
+                    let v=(((255-i) as u32*17+3)*3+5)^0x12345678;
+                    unsafe {assert_eq!(ptr.cast::<u32>().add(i).read(),v);assert_eq!(ptr.cast::<u32>().add(256+i).read(),v+7);}
+                }
+                let duplicates=if $period==0 {0}else{(0..repeats*4-1).filter(|i|i%$period.max(1)==0).count() as u32};
+                assert_eq!(issued,asked-if $arm==2 {duplicates}else{0});
+                println!("WAIT_PROFILE case={} block={} pos={} arm={} asked={} issued={} access_ns={} record_ns={} total_ns={} words=512", $case,$block,$pos,$arm,asked,issued,access,record,total);
+            }};
+        }
+        for (case,period) in [("none",0u32),("sparse",16),("quarter",4),("every",1)] {
+            for block in 0..blocks {
+                let order=if block%2==0 {[0,1,2,2,1,0]}else{[2,1,0,0,1,2]};
+                for (pos,arm) in order.into_iter().enumerate() {
+                    if arm==0 {
+                        measure!(benchmark_baseline::Rec::new(gpu.list.clone()),|_:&benchmark_baseline::Rec,p:&ID3D12GraphicsCommandList7,s| {unsafe {crate::waits::record(p,&crate::waits::after(s))};true},arm,case,block,pos,period);
+                    } else {
+                        measure!(Rec::new(gpu.list.clone()),|r:&Rec,p:&ID3D12GraphicsCommandList7,s| unsafe {r.record_group_wait(p,s,arm==2)},arm,case,block,pos,period);
+                    }
+                }
+            }
+        }
+    }
+
     /// What raw loads through views that are not raw give past the view's
     /// end (ignored: a measurement of the card). A buffer view of 4 KiB in a
     /// buffer of 1 MiB whose every dword says where it lies: zeros past the

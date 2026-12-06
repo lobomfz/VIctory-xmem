@@ -11,7 +11,7 @@
 //! its upload followed by the next texture's aliasing).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -28,12 +28,14 @@ unsafe impl Send for Held {}
 pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+const HELD: u8 = 1;
+const COVERED: u8 = 2;
+
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     precise: std::sync::OnceLock<Option<ID3D12GraphicsCommandList7>>,
-    any: AtomicBool,
-    // valid only until the next access to the underlying recording
-    compute_wait_covered: AtomicBool,
+    // one hot-path load for pending barriers and duplicate-wait coverage
+    flags: AtomicU8,
     #[cfg(test)]
     coverage_counts: [std::sync::atomic::AtomicU64; 2],
     held: Mutex<Held>,
@@ -44,8 +46,7 @@ impl Rec {
         Self {
             list,
             precise: std::sync::OnceLock::new(),
-            any: AtomicBool::new(false),
-            compute_wait_covered: AtomicBool::new(false),
+            flags: AtomicU8::new(0),
             #[cfg(test)]
             coverage_counts: Default::default(),
             held: Mutex::new(Held(Vec::new())),
@@ -53,14 +54,21 @@ impl Rec {
     }
 
     pub(crate) fn precise(&self) -> Option<&ID3D12GraphicsCommandList7> {
-        self.invalidate_compute_wait();
-        self.group_precise()
+        self.precise_inner(true)
     }
 
     /// For groups_asked only: no work may be recorded through this reference
     /// except record_group_wait. All other access must use precise or Deref.
     pub(crate) fn group_precise(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        self.precise_inner(false)
+    }
+
+    fn precise_inner(&self, invalidate: bool) -> Option<&ID3D12GraphicsCommandList7> {
         use windows::core::Interface;
+        let flags = self.flags.load(Relaxed);
+        if invalidate && flags & COVERED != 0 {
+            self.flags.store(flags & !COVERED, Relaxed);
+        }
         let list = self
             .precise
             .get_or_init(|| {
@@ -71,15 +79,20 @@ impl Rec {
                 }
             })
             .as_ref()?;
-        if self.any.load(Relaxed) {
+        if flags & HELD != 0 {
             self.flush();
         }
         Some(list)
     }
 
-    fn invalidate_compute_wait(&self) {
-        if self.compute_wait_covered.load(Relaxed) {
-            self.compute_wait_covered.store(false, Relaxed);
+    // Recording is serial; the flags are never changed by a concurrent recorder.
+    fn before_access(&self) {
+        let flags = self.flags.load(Relaxed);
+        if flags & COVERED != 0 {
+            self.flags.store(flags & !COVERED, Relaxed);
+        }
+        if flags & HELD != 0 {
+            self.flush();
         }
     }
 
@@ -94,17 +107,18 @@ impl Rec {
         &self, precise: &ID3D12GraphicsCommandList7, stages: u8, enabled: bool,
     ) -> bool {
         let eligible = enabled && stages == crate::waits::COMPUTE;
-        if eligible && self.compute_wait_covered.load(Relaxed) {
+        let flags = self.flags.load(Relaxed);
+        if eligible && flags & COVERED != 0 {
             #[cfg(test)]
             self.coverage_counts[1].fetch_add(1, Relaxed);
             COMPUTE_WAITS_ELIDED.fetch_add(1, Relaxed);
             return false;
         }
-        self.invalidate_compute_wait();
         unsafe { crate::waits::record(precise, &crate::waits::after(stages)) };
         #[cfg(test)]
         self.coverage_counts[0].fetch_add(1, Relaxed);
-        self.compute_wait_covered.store(eligible, Relaxed);
+        let next = if eligible { flags | COVERED } else { flags & !COVERED };
+        if next != flags { self.flags.store(next, Relaxed); }
         true
     }
 
@@ -121,11 +135,7 @@ impl Rec {
         if barriers.is_empty() {
             return;
         }
-        self.invalidate_compute_wait();
-        // (What was held while it was on goes first.)
-        if self.any.load(Relaxed) {
-            self.flush();
-        }
+        self.before_access();
         // SAFETY: the caller's.
         unsafe { self.list.ResourceBarrier(barriers) };
         // A resource whose state changes again: what is held goes first, so
@@ -137,11 +147,10 @@ impl Rec {
     /// What is held goes to the list, in one call.
     fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        self.any.store(false, Relaxed);
+        self.flags.store(0, Relaxed);
         if held.0.is_empty() {
             return;
         }
-        self.invalidate_compute_wait();
         // SAFETY: the barriers were asked for on this open list, in order;
         // their resources are alive (`Held`).
         unsafe { self.list.ResourceBarrier(&held.0) };
@@ -155,10 +164,7 @@ impl std::ops::Deref for Rec {
 
     /// The list, with what is held recorded first.
     fn deref(&self) -> &ID3D12GraphicsCommandList {
-        self.invalidate_compute_wait();
-        if self.any.load(Relaxed) {
-            self.flush();
-        }
+        self.before_access();
         &self.list
     }
 }
@@ -177,3 +183,7 @@ pub(crate) fn line(frames: f64) {
         tracing::info!("barrier calls per frame: {asked:.0} asked for, {made:.0} made of them");
     }
 }
+
+#[cfg(test)]
+#[path = "rec_benchmark_baseline.rs"]
+pub(crate) mod benchmark_baseline;

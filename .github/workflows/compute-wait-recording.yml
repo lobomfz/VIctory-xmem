@@ -1,0 +1,25 @@
+name: Compute wait recording profile
+on:
+  push:
+    branches: [up/btd-compute-wait-coverage-20261206]
+permissions:
+  contents: read
+jobs:
+  recording:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p victory-gpu --all-targets
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib compute_wait_recording_profile -- --ignored --nocapture --test-threads=1 2>&1 | tee wait-profile.txt
+          test "$(grep -c '^WAIT_PROFILE\|\.\.\. WAIT_PROFILE' wait-profile.txt)" = 192
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compute-wait-recording
+          path: wait-profile.txt
