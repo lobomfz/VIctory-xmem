@@ -244,6 +244,25 @@ impl Host {
     /// Whether the adapter runs 32-lane waves. A pipeline that declares
     /// `WaveSize(32)` cannot be made on a host that runs 64-lane waves only
     /// (GCN cards such as Polaris).
+    #[cfg(test)]
+    pub(crate) fn require_physical_amd_wave32_and64(&self) {
+        let desc=adapter_desc(&self.device).expect("DXGI adapter identity");
+        assert!(!software(&desc) && desc.VendorId==0x1002,"physical AMD adapter required");
+        let mut waves=D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut waves).cast(),
+                size_of_val(&waves) as u32,
+            )
+        }.expect("query physical wave capabilities");
+        assert!(waves.WaveOps.as_bool() && waves.WaveLaneCountMin<=32 && waves.WaveLaneCountMax>=64,
+            "both physical Wave32 and Wave64 support required");
+        println!("PRC_WAVE_ADAPTER vendor=0x{:04x} device=0x{:04x} min={} max={} name={}",
+            desc.VendorId,desc.DeviceId,waves.WaveLaneCountMin,waves.WaveLaneCountMax,
+            self.adapter_name().unwrap_or_default());
+    }
+
     pub fn runs_wave32(&self) -> bool {
         let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         // SAFETY: a feature structure of the requested type and size.
