@@ -2844,6 +2844,68 @@ mod tests {
         emit(&c, &native, &p, &st, &io, &res)
     }
 
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "independent read-only depth/stencil and colour oracle"]
+    fn early_reject_render_exact() {
+        use super::host::{Draw,Host,Root};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP");
+        let mut validator=super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).unwrap();
+        let mut ms=triangle_mesh(TRIANGLE).unwrap();
+        validator.validate(&mut ms.dxil).unwrap();
+        let words=[0x7E0002F2,0x7E0202F0,0x7E0402FF,0.25f32.to_bits(),
+            0x7E0602F2,0xF800180F,0x03020100,0xBF810000];
+        let mut native=emit_native(&words,0);
+        let crate::native::StageIo::Ps {db_shader_control,..}=&mut native.io else{unreachable!()};
+        *db_shader_control=1<<12;
+        let target=SigElement{name:"SV_Target".into(),index:0,kind:16,comp:9,interp:0,
+            row:Some(0),col:0,cols:4,usage:15,half:false};
+        let osg1=container::signature(&[target],false);
+        let bytes=crate::dxbc::build(&[(FourCC::OSG1,&osg1)]);
+        let c=Container::parse(&bytes).unwrap();
+        let p=ir::build(&native.patched_code(),native.wave64,native.vgprs).unwrap();
+        let st=structure::structure(&p).unwrap();
+        let res=resource::track(&p,&native.layout,native.stage,Some(&st)).unwrap();
+        let io=io::raise(&p,&native).unwrap();
+        let shaders=[false,true].map(|on|{
+            let old=super::EARLY_REJECT_SCOPE.replace((on,false));
+            let mut ps=emit(&c,&native,&p,&st,&io,&res).unwrap();
+            let selected=super::EARLY_REJECT_SCOPE.replace(old).1;
+            assert_eq!(selected,on,"production flag activation");
+            validator.validate(&mut ps.dxil).unwrap();
+            ps
+        });
+        assert_ne!(shaders[0].dxil,shaders[1].dxil);
+        let mut comparable=shaders[1].clone();
+        comparable.dxil.clone_from(&shaders[0].dxil);
+        assert_eq!(comparable,shaders[0]);
+        for (z,stencil) in [(0.25f32,0x25),(0.5,0xa7),(0.75,0xe1)] {
+            let mut results=Vec::new();
+            for ps in &shaders {
+                let root=host.root_signature_for(&[(&ms,D3D12_SHADER_VISIBILITY_MESH),(ps,D3D12_SHADER_VISIBILITY_PIXEL)]).unwrap();
+                let depth=D3D12_DEPTH_STENCIL_DESC {
+                    DepthEnable:true.into(),DepthWriteMask:D3D12_DEPTH_WRITE_MASK_ZERO,
+                    DepthFunc:D3D12_COMPARISON_FUNC_LESS,StencilEnable:false.into(),..Default::default()
+                };
+                let pso=host.mesh_pipeline_depth(&root,&ms.dxil,&ps.dxil,Some((depth,DXGI_FORMAT_D32_FLOAT_S8X24_UINT))).unwrap();
+                let result=host.draw_readonly_depth(&root,&pso,&Draw {
+                    roots:vec![(0,Root::Constants(vec![0])),(1,Root::Constants(vec![0]))],
+                    textures:&[],samplers:&[],vertices:&[],stride:0,size:(16,16),mesh_groups:1,
+                },(z,stencil)).unwrap();
+                let expected=if z>0.5 {[1.0,0.5,0.25,1.0]}else{[0.0;4]};
+                assert_eq!(result.0,vec![expected;256]);
+                assert_eq!(result.1,vec![z.to_bits();256]);
+                assert_eq!(result.2,vec![stencil;256]);
+                results.push(result);
+            }
+            assert_eq!(results[0],results[1]);
+            println!("EARLY_REJECT_RENDER_EXACT z={z} stencil={stencil}");
+        }
+    }
+
     /// A primitive export's corners are 9-bit indices: the edge flag above
     /// each (bits 9, 19, 29) is no part of it. Masking ten bits made a
     /// flagged corner index 512 or more, past any mesh program's vertices

@@ -572,6 +572,13 @@ impl Host {
         ms: &[u8],
         ps: &[u8],
     ) -> Result<ID3D12PipelineState, String> {
+        self.mesh_pipeline_depth(root, ms, ps, None)
+    }
+
+    pub(crate) fn mesh_pipeline_depth(
+        &self, root: &ID3D12RootSignature, ms: &[u8], ps: &[u8],
+        forced_depth: Option<(D3D12_DEPTH_STENCIL_DESC, DXGI_FORMAT)>,
+    ) -> Result<ID3D12PipelineState, String> {
         /// A stream subobject: its type, then its description, pointer-aligned.
         #[repr(C, align(8))]
         struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
@@ -610,6 +617,10 @@ impl Host {
         if outputs.iter().any(|o| o.kind == 20) {
             dsv = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
             depth.StencilEnable = true.into();
+        }
+        if let Some((state, format)) = forced_depth {
+            depth = state;
+            dsv = format;
         }
         let code = |b: &[u8]| D3D12_SHADER_BYTECODE {
             pShaderBytecode: b.as_ptr().cast(),
@@ -797,6 +808,20 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Draw,
     ) -> Result<Vec<[f32; 4]>, String> {
+        self.draw_inner(root, pso, d, None).map(|r| r.0)
+    }
+
+    pub(crate) fn draw_readonly_depth(
+        &self, root: &ID3D12RootSignature, pso: &ID3D12PipelineState, d: &Draw,
+        clear: (f32,u8),
+    ) -> Result<(Vec<[f32;4]>, Vec<u32>, Vec<u8>), String> {
+        self.draw_inner(root,pso,d,Some(clear))
+    }
+
+    fn draw_inner(
+        &self, root: &ID3D12RootSignature, pso: &ID3D12PipelineState, d: &Draw,
+        clear: Option<(f32,u8)>,
+    ) -> Result<(Vec<[f32;4]>, Vec<u32>, Vec<u8>), String> {
         let dev = &self.device;
         let (w, h) = d.size;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
@@ -879,6 +904,33 @@ impl Host {
                 .map_err(err)?;
             let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
             dev.CreateRenderTargetView(&target, None, rtv);
+            let depth = if let Some((z, stencil)) = clear {
+                list.ClearRenderTargetView(rtv, &[0.0;4], &[]);
+                let mut desc = tex_desc(w,h,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+                desc.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+                let image = make(D3D12_HEAP_TYPE_DEFAULT, &desc,
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                    Some(&D3D12_CLEAR_VALUE {
+                        Format:desc.Format,
+                        Anonymous:D3D12_CLEAR_VALUE_0 {DepthStencil:D3D12_DEPTH_STENCIL_VALUE {Depth:z,Stencil:stencil}},
+                    }))?;
+                let heap:ID3D12DescriptorHeap=dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type:D3D12_DESCRIPTOR_HEAP_TYPE_DSV,NumDescriptors:2,..Default::default()
+                }).map_err(err)?;
+                let write=heap.GetCPUDescriptorHandleForHeapStart();
+                dev.CreateDepthStencilView(&image,None,write);
+                list.ClearDepthStencilView(write,D3D12_CLEAR_FLAG_DEPTH|D3D12_CLEAR_FLAG_STENCIL,z,stencil,&[]);
+                let mut read=write;
+                read.ptr+=dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize;
+                let dsv=D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format:desc.Format,ViewDimension:D3D12_DSV_DIMENSION_TEXTURE2D,
+                    Flags:D3D12_DSV_FLAG_READ_ONLY_DEPTH|D3D12_DSV_FLAG_READ_ONLY_STENCIL,
+                    ..Default::default()
+                };
+                dev.CreateDepthStencilView(&image,Some(&dsv),read);
+                list.ResourceBarrier(&[transition(&image,D3D12_RESOURCE_STATE_DEPTH_WRITE,D3D12_RESOURCE_STATE_DEPTH_READ)]);
+                Some((image,heap,read,desc))
+            } else {None};
             let views: ID3D12DescriptorHeap = dev
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -1010,7 +1062,7 @@ impl Host {
                     Root::View { .. } => return Err("root views in a draw".into()),
                 }
             }
-            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.OMSetRenderTargets(1, Some(&rtv), false, depth.as_ref().map(|d| &d.2 as *const _));
             list.RSSetViewports(&[D3D12_VIEWPORT {
                 Width: w as f32,
                 Height: h as f32,
@@ -1036,6 +1088,7 @@ impl Host {
             if d.mesh_groups > 0 {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
                 list6.DispatchMesh(d.mesh_groups, 1, 1);
+                if clear.is_some() { list6.DispatchMesh(d.mesh_groups,1,1); }
             } else {
                 list.DrawInstanced(3, 1, 0, 0);
             }
@@ -1075,6 +1128,32 @@ impl Host {
                 },
             };
             list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            let depth_read = if let Some((image,_,_,desc)) = &depth {
+                list.OMSetRenderTargets(0,None,false,None);
+                list.ResourceBarrier(&[transition(image,D3D12_RESOURCE_STATE_DEPTH_READ,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let mut layouts=[D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();2];
+                let mut rows=[0u32;2];
+                let mut row_bytes=[0u64;2];
+                let mut bytes=0u64;
+                dev.GetCopyableFootprints(desc,0,2,0,Some(layouts.as_mut_ptr()),
+                    Some(rows.as_mut_ptr()),Some(row_bytes.as_mut_ptr()),Some(&mut bytes));
+                if bytes==0 || bytes==u64::MAX || rows != [h,h] {
+                    return Err("invalid depth readback footprints".into());
+                }
+                let buffer=make(D3D12_HEAP_TYPE_READBACK,&buf_desc(bytes),D3D12_RESOURCE_STATE_COPY_DEST,None)?;
+                for (i,layout) in layouts.iter().enumerate() {
+                    let dst=D3D12_TEXTURE_COPY_LOCATION {
+                        pResource:std::mem::transmute_copy(&buffer),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous:D3D12_TEXTURE_COPY_LOCATION_0 {PlacedFootprint:*layout},
+                    };
+                    let src=D3D12_TEXTURE_COPY_LOCATION {
+                        pResource:std::mem::transmute_copy(image),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous:D3D12_TEXTURE_COPY_LOCATION_0 {SubresourceIndex:i as u32},
+                    };
+                    list.CopyTextureRegion(&dst,0,0,0,&src,None);
+                }
+                Some((buffer,layouts,row_bytes))
+            } else {None};
             list.Close().map_err(err)?;
             queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
             let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
@@ -1102,8 +1181,29 @@ impl Host {
                 out.extend_from_slice(row);
             }
             readback.Unmap(0, None);
+            let mut depths=Vec::new();
+            let mut stencils=Vec::new();
+            if let Some((buffer,layouts,row_bytes))=depth_read {
+                let mut p=std::ptr::null_mut();
+                buffer.Map(0,None,Some(&mut p)).map_err(err)?;
+                for i in 0..2 {
+                    let stride=(row_bytes[i]/u64::from(w)) as usize;
+                    if row_bytes[i]%u64::from(w)!=0 || (i==0 && !matches!(stride,4|8))
+                        || (i==1 && !matches!(stride,1|8)) {
+                        buffer.Unmap(0,None);
+                        return Err(format!("unsupported depth-plane stride {stride}, plane {i}, format {:?}",layouts[i].Footprint.Format));
+                    }
+                    for y in 0..h as usize {for x in 0..w as usize {
+                        let at=p.cast::<u8>().add(layouts[i].Offset as usize
+                            +y*layouts[i].Footprint.RowPitch as usize+x*stride);
+                        if i==0 {depths.push(at.cast::<u32>().read_unaligned());}
+                        else {stencils.push(at.add(if stride==8 {4}else{0}).read());}
+                    }}
+                }
+                buffer.Unmap(0,None);
+            }
             drop(keep);
-            Ok(out)
+            Ok((out,depths,stencils))
         }
     }
 }

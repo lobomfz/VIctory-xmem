@@ -16,3 +16,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib early_reject_render_exact -- --ignored --nocapture --test-threads=1 | tee exact.log
+          test "$(grep -c 'EARLY_REJECT_RENDER_EXACT z=' exact.log)" = 3
