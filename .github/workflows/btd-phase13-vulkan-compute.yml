@@ -1,0 +1,33 @@
+name: BTD direct Vulkan texture compute
+on:
+  push:
+    branches: ['btd/phase13-vulkan-texture-compute-20261206']
+jobs:
+  vulkan:
+    runs-on: ubuntu-latest
+    env:
+      VICTORY_VK_COMPUTE: '1'
+      VICTORY_VK_DEVICE: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y glslang-tools spirv-tools mesa-vulkan-drivers libvulkan1
+      - run: glslangValidator -V --target-env vulkan1.1 crates/victory-vk/shaders/detile.comp -o detile.spv && spirv-val --target-env vulkan1.1 detile.spv
+      - run: VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)" cargo test --locked -p victory-vk --features backend -- --nocapture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: detile-spv
+          path: detile.spv
+  production:
+    needs: vulkan
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: detile-spv
+      - shell: pwsh
+        run: |
+          $env:VICTORY_VK_SPIRV = Join-Path $PWD detile.spv
+          cargo check --locked -p victory --features direct-vulkan

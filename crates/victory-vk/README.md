@@ -1,0 +1,5 @@
+# Optional direct Vulkan compute
+
+Design reference: [Boxon direct Vulkan](https://github.com/CaullenOmdahl/Boxon/blob/main/docs/direct-vulkan-backend.md), specifically the GPL-3.0-or-later run-based detile kernel in greenfield/vkback/shaders/detile.comp. This is a separate descriptor-bound private-buffer implementation. Build with `cargo build -p victory --features direct-vulkan` (requires glslangValidator or VICTORY_VK_SPIRV). Set VICTORY_VK_COMPUTE=1 and VICTORY_VK_DEVICE to the zero-based eligible compute adapter index if multiple devices exist.
+
+This is the first limited production conversion path, called by D3D12 Staging::detile_part. It creates a Vulkan device, compute queue, pipeline, descriptors and private coherent buffers; publishes bytes only after a fence and retains CPU fallback for every unsupported operation. It does NOT route title D3D12.X dispatches yet, share Vulkan/D3D12 resources, implement Wine unixlib/dma-buf UM, or remove final staging/upload. No performance claim. The next stage is an exclusive resource domain with direct image consumption, then title compute pipeline routing.

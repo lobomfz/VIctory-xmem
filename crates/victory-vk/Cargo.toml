@@ -1,0 +1,18 @@
+[package]
+name = "victory-vk"
+description = "Optional direct Vulkan compute backend for isolated production operations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+backend = ["dep:ash"]
+
+[dependencies]
+ash = { version = "=0.38.0", optional = true }
+victory-formats.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+#version 450
+// Run-based detile design inspired by Boxon greenfield/vkback/shaders/detile.comp
+// (GPL-3.0-or-later). This implementation uses private descriptor-bound buffers.
+layout(local_size_x = 64) in;
+layout(set=0,binding=0,std430) readonly buffer Source { uint words[]; } src;
+layout(set=0,binding=1,std430) writeonly buffer Destination { uint words[]; } dst;
+layout(set=0,binding=2,std430) readonly buffer Runs { uint words[]; } plan;
+layout(push_constant) uniform Count { uint runs; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.runs) return;
+    uint s = plan.words[3u*i];
+    uint d = plan.words[3u*i+1u];
+    uint n = plan.words[3u*i+2u];
+    for(uint k=0u;k<n;k++) dst.words[d+k] = src.words[s+k];
+}

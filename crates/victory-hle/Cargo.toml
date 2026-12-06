@@ -51,6 +51,7 @@ windows-core = { workspace = true, optional = true }
 tempfile.workspace = true
 
 [features]
+direct-vulkan = ["victory-gpu/direct-vulkan"]
 # Debugging switches (scripted keys and the like).
 diagnostics = [
     "victory-gpu/diagnostics", "victory-loader/diagnostics", "dep:windows-core",

@@ -2253,6 +2253,10 @@ impl Staging {
         let linear = unsafe {
             std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
         };
+        #[cfg(feature = "direct-vulkan")]
+        if victory_vk::detile(&self.layout, tiled, mip, slice, linear, pitch) {
+            return true;
+        }
         if let Err(e) = self
             .layout
             .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
