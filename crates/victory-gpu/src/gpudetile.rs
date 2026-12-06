@@ -466,14 +466,22 @@ pub(crate) struct Prepared {
     pipeline: &'static DetilerPipeline,
 }
 
+const IDLE_LIMIT: u64 = 32 << 20;
+const IDLE_PAIRS: usize = 2;
+
+fn return_allocation(a: Allocation) {
+    if reuse_allocations() && let Ok(mut pool)=IDLE.try_lock() {
+        let retained:u64=pool.iter().map(|a|a.budget.bytes).sum();
+        if pool.len()<IDLE_PAIRS && retained.saturating_add(a.budget.bytes)<=IDLE_LIMIT {
+            pool.push(a);
+        }
+    }
+}
+
 impl Drop for Prepared {
     fn drop(&mut self) {
-        let Some(a)=self.allocation.take() else {return;};
-        if reuse_allocations() && let Ok(mut pool)=IDLE.try_lock() {
-            let retained:u64=pool.iter().map(|a|a.budget.bytes).sum();
-            if pool.len()<2 && retained.saturating_add(a.budget.bytes)<=32<<20 {
-                pool.push(a);
-            }
+        if let Some(a)=self.allocation.take() {
+            return_allocation(a);
         }
     }
 }
@@ -1516,6 +1524,81 @@ mod tests {
         drop(idle);
         assert_eq!(STAGING_LIVE.load(Ordering::Acquire),0);
 
+    }
+
+    #[test]
+    #[ignore = "requires explicit native WARP pool and lifetime validation"]
+    fn gpudetile_idle_pool_concurrent_retirement() {
+        use std::sync::Barrier;
+        assert!(reuse_allocations());
+        assert_eq!(STAGING_LIVE.load(Ordering::Acquire),0);
+        let host=crate::host::host().expect("native host");
+        let layout=Layout::new(&Desc {
+            dimension: Dimension::Tex2d,width:1024,height:512,depth:1,mips:1,
+            element_bytes:4,block:1,samples:1,swizzle:Swizzle::SW_64KB_S,
+        }).unwrap();
+        let desc=D3D12_RESOURCE_DESC {
+            Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:1024,Height:512,
+            DepthOrArraySize:1,MipLevels:1,Format:DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},Layout:D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        let mut fp=D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut rows=0u32;
+        unsafe { host.device.GetCopyableFootprints(&desc,0,1,0,Some(&mut fp),Some(&mut rows),None,None); }
+        let input=vec![0x31;layout.size as usize];
+        let first=Arc::new(Prepared::prepare_diagnostic(&layout,&input,fp,rows).unwrap());
+        let addr=unsafe { first.allocation.as_ref().unwrap().source.GetGPUVirtualAddress() };
+        let list=host.new_list().unwrap();
+        first.keep(&list);
+        drop(first);
+        assert!(IDLE.lock().unwrap().is_empty(),"list-held snapshot may not be pooled");
+        let other=Prepared::prepare_diagnostic(&layout,&input,fp,rows).unwrap();
+        assert_ne!(unsafe { other.allocation.as_ref().unwrap().source.GetGPUVirtualAddress() },addr);
+        // No GPU commands were submitted. Reset releases the abandoned owner.
+        list.close();
+        list.reset();
+        drop(other);
+        let idle=std::mem::take(&mut *IDLE.lock().unwrap());
+        drop(idle);
+        assert_eq!(STAGING_LIVE.load(Ordering::Acquire),0);
+        let enter=Barrier::new(4);
+        let held=Barrier::new(4);
+        let release=Barrier::new(4);
+        let addresses=std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let (enter,held,release,addresses)=(&enter,&held,&release,&addresses);
+                scope.spawn(move || {
+                    enter.wait();
+                    let a=take_allocation(2<<20,2<<20).expect("pool allocation");
+                    addresses.lock().unwrap().push(unsafe { a.source.GetGPUVirtualAddress() });
+                    held.wait();
+                    assert!(IDLE.lock().unwrap().is_empty());
+                    release.wait();
+                    return_allocation(a);
+                });
+            }
+        });
+        let mut addresses=addresses.into_inner().unwrap();
+        addresses.sort_unstable(); addresses.dedup();
+        assert_eq!(addresses.len(),4,"live snapshots must never share storage");
+        let count=IDLE.lock().unwrap().len();
+        assert!((1..=IDLE_PAIRS).contains(&count));
+        let before=REUSED.load(Ordering::Relaxed);
+        let a=take_allocation(2<<20,2<<20).expect("retired pair");
+        assert_eq!(REUSED.load(Ordering::Relaxed)-before,1);
+        assert!(addresses.contains(&unsafe { a.source.GetGPUVirtualAddress() }));
+        return_allocation(a);
+        let idle=std::mem::take(&mut *IDLE.lock().unwrap());drop(idle);
+        assert_eq!(STAGING_LIVE.load(Ordering::Acquire),0);
+        // Oversized idle pairs must be freed even though production budget admits them.
+        let large=take_allocation(20<<20,20<<20).expect("large allocation");
+        assert!(large.budget.bytes>IDLE_LIMIT);
+        return_allocation(large);
+        assert!(IDLE.lock().unwrap().is_empty());
+        assert_eq!(STAGING_LIVE.load(Ordering::Acquire),0);
+        println!("GPU_DETILE_POOL_CONCURRENT live_unique=4 retained={count} oracle=exact");
     }
 
     #[test]

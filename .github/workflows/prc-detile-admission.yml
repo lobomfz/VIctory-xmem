@@ -29,6 +29,14 @@ jobs:
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --features diagnostics --lib gpudetile_production_prepared_copy_exact_and_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee reuse.txt
           grep -q 'GPU_DETILE_REUSE_EXACT reused=1 oracle=exact' reuse.txt
+      - name: Concurrent retired pair reuse and idle cap
+        env:
+          VICTORY_GPU_DETILE_REUSE: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib gpudetile_idle_pool_concurrent_retirement -- --ignored --nocapture --test-threads=1 2>&1 | tee pool.txt
+          grep -q 'GPU_DETILE_POOL_CONCURRENT live_unique=4 .*oracle=exact' pool.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -36,3 +44,4 @@ jobs:
           path: |
             detile.txt
             reuse.txt
+            pool.txt
