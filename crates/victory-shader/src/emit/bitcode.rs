@@ -676,27 +676,24 @@ impl Module {
     /// Adapted from cool_fox 1e316adbe, CNF/Larp #247.
     pub fn skip_empty_edges(&mut self) {
         let n = self.blocks.len();
-        let mut reached = {
-            let mut seen = vec![false; n];
-            let mut stack = Vec::new();
-            if n > 0 {
-                seen[0] = true;
-                stack.push(0usize);
-            }
-            while let Some(b) = stack.pop() {
-                for &s in self.successors(b).iter() {
-                    if !seen[s] {
-                        seen[s] = true;
-                        stack.push(s);
-                    }
-                }
-            }
-            seen
-        };
+        let candidate = |b: &Block| b.phis.is_empty() && b.body.is_empty()
+            && matches!(b.term, Some(Term::Br(_)));
+        // A shader with no empty non-entry blocks needs no graph analysis.
+        if !self.blocks.iter().skip(1).any(candidate) {
+            return;
+        }
+        let mut reached = vec![false; n];
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for b in (0..n).filter(|&b| reached[b]) {
-            for &s in self.successors(b).iter() {
-                preds[s].push(b);
+        let mut stack = vec![0usize];
+        reached[0] = true;
+        // Discover reachability and predecessor edges in one traversal.
+        while let Some(b) = stack.pop() {
+            for &next in self.successors(b).iter() {
+                preds[next].push(b);
+                if !reached[next] {
+                    reached[next] = true;
+                    stack.push(next);
+                }
             }
         }
         // Revisit only candidates affected by a contraction. A former
@@ -719,7 +716,7 @@ impl Module {
             let Some(Term::Br(target)) = self.blocks[t].term else {
                 continue;
             };
-            let sources = preds[t].clone();
+            let sources = &preds[t];
             if sources.is_empty() || target == t { continue; }
             // Shared empty joins may be bypassed without expanding phis.
             // Restrict to a small fan-in of unconditional predecessors so
@@ -732,6 +729,7 @@ impl Module {
             if sources.iter().any(|&p| p == t || self.successors(p).contains(&target)) {
                 continue;
             }
+            let sources = std::mem::take(&mut preds[t]);
             let to = |x: usize| if x == t { target } else { x };
             for &p in &sources {
                 self.blocks[p].term = match self.blocks[p].term {
@@ -750,7 +748,6 @@ impl Module {
                 }
             }
             reached[t] = false;
-            preds[t].clear();
             if let Some(k) = preds[target].iter().position(|&q| q == t) {
                 preds[target].remove(k);
                 preds[target].extend(sources.iter().copied());
