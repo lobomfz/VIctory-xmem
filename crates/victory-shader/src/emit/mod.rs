@@ -224,6 +224,19 @@ pub fn uniform_guest_loads() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_GUEST_LOADS").is_some_and(|v| v == "1"))
     }
 
+/// Fold literal full-half masks in guest Wave64 mesh shaders.
+pub fn mesh_lane_count64() -> bool {
+    #[cfg(test)]
+    if let Some(on)=TEST_MESH_LANE_COUNT64.get(){return on;}
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(||crate::envs::var_os("VICTORY_MESH_LANE_COUNT64").is_some_and(|v|v=="1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MESH_LANE_COUNT64:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};
+}
+
 /// Group consecutive guest loads only where their page and guard are proven.
 pub fn cluster_guest_loads() -> bool {
     #[cfg(test)]
@@ -2665,9 +2678,13 @@ mod tests {
 
     /// The triangle with its far corners at `reach` - 1.
     fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
+        triangle_mesh_variant(prim, reach, false, false)
+    }
+
+    fn triangle_mesh_variant(prim: u32, reach: f32, wave64: bool, masked: bool) -> Result<HostShader, ShaderError> {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
-        let words = [
+        let mut words = vec![
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
             0x0001_00C1,
             0x3604_0281, // v_and_b32 v2, 1, v1
@@ -2690,18 +2707,20 @@ mod tests {
             0x0706_0504,
             0xBF81_0000, // s_endpgm
         ];
+        if masked { words[1] = (words[1] & !0x1ff) | 159; } // inline 31, not all ones
+        if wave64 { words.splice(2..2,[0xD766_0001,0x0202_02C1]); }
         let native = NativeProgram {
             stage: HwStage::Ms,
-            wave64: false,
+            wave64,
             vgprs: 10,
             layout: vec![],
             used: vec![],
             io: StageIo::Ms(crate::native::MeshIo {
                 outputs: vec![],
                 clip_cntl: 0,
-                threads: 32,
-                max_vertices: 32,
-                max_primitives: 32,
+                threads: if wave64 {64}else{32},
+                max_vertices: if wave64 {64}else{32},
+                max_primitives: if wave64 {64}else{32},
                 topology: 2,
                 lds_bytes: 0,
             }),
@@ -2727,6 +2746,44 @@ mod tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
         let io = io::raise(&p, &native)?;
         emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "strict guest Wave64 mesh render and export"]
+    fn mesh_lane_count64_exact() {
+        use super::host::{Draw,Host,Root};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_MESH;
+        let out=std::path::PathBuf::from(std::env::var_os("VICTORY_NGG_EXPORT").unwrap());
+        std::fs::create_dir_all(&out).unwrap();
+        let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let mut validator=super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).unwrap();
+        let mut ps=constant_color();
+        validator.validate(&mut ps).unwrap();
+        std::fs::write(out.join("pixel.dxil"),&ps).unwrap();
+        let host=Host::new(true).expect("WARP");
+        // Upper-half indices ensure the high count contributes to vertex positions.
+        let high=32 | (33<<10) | (34<<20);
+        for (case,prim) in [("low",TRIANGLE),("high",high),("edge",high|EDGE_FLAGS),("cull",high|CULL)] {
+            let mut images=Vec::new();
+            for enabled in [false,true] {
+                let old=super::TEST_MESH_LANE_COUNT64.replace(Some(enabled));
+                let mut ms=triangle_mesh_variant(prim,4.0,true,false).unwrap();
+                super::TEST_MESH_LANE_COUNT64.set(old);
+                validator.validate(&mut ms.dxil).unwrap();
+                std::fs::write(out.join(format!("{case}-{}.dxil",u8::from(enabled))),&ms.dxil).unwrap();
+                let root=host.root_signature_for(&[(&ms,D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                let pso=host.mesh_pipeline_with(&root,&ms.dxil,&ps).unwrap();
+                let pixels=host.draw(&root,&pso,&Draw{roots:vec![(0,Root::Constants(vec![0]))],
+                    textures:&[],samplers:&[],vertices:&[],stride:0,size:(16,16),mesh_groups:1}).unwrap();
+                if case=="cull"{assert!(pixels.iter().all(|t|t[3]==0.0));}
+                else{assert!(pixels.iter().all(|t|*t==[1.0,0.5,0.25,1.0]));}
+                images.push(pixels);
+            }
+            assert_eq!(images[0],images[1]);
+            assert_ne!(std::fs::read(out.join(format!("{case}-0.dxil"))).unwrap(),std::fs::read(out.join(format!("{case}-1.dxil"))).unwrap());
+            println!("MESH_W64_RENDER_EXACT case={case}");
+        }
     }
 
     /// A primitive export's corners are 9-bit indices: the edge flag above
