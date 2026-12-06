@@ -905,7 +905,7 @@ impl Host {
             let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
             dev.CreateRenderTargetView(&target, None, rtv);
             let depth = if let Some((z, stencil)) = clear {
-                list.ClearRenderTargetView(rtv, &[0.0;4], &[]);
+                list.ClearRenderTargetView(rtv, &[0.0;4], None);
                 let mut desc = tex_desc(w,h,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
                 desc.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
                 let image = make(D3D12_HEAP_TYPE_DEFAULT, &desc,
@@ -919,7 +919,7 @@ impl Host {
                 }).map_err(err)?;
                 let write=heap.GetCPUDescriptorHandleForHeapStart();
                 dev.CreateDepthStencilView(&image,None,write);
-                list.ClearDepthStencilView(write,D3D12_CLEAR_FLAG_DEPTH|D3D12_CLEAR_FLAG_STENCIL,z,stencil,&[]);
+                list.ClearDepthStencilView(write,D3D12_CLEAR_FLAG_DEPTH|D3D12_CLEAR_FLAG_STENCIL,z,stencil,None);
                 let mut read=write;
                 read.ptr+=dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize;
                 let dsv=D3D12_DEPTH_STENCIL_VIEW_DESC {
