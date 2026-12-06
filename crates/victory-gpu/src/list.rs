@@ -2613,7 +2613,9 @@ mod tests {
         let mut allocator = null;
         assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
         let mut list = null;
-        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        // The title frontend is thin when a host exists. Exercise its host-side
+        // handler on a real non-thin recording, not on the frontend packet list.
+        assert_eq!(object::hand_out(LIST, boxed(0, null, false), &LIST_IIDS[1], &mut list), S_OK);
         let rec = &host_list(list).expect("host recording").list;
         assert!(rec.group_precise().is_some(), "enhanced barriers required");
         let (root, pso) = crate::indirect::tests::coverage_worker(&host.device);
