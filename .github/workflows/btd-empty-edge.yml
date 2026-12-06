@@ -30,7 +30,42 @@ jobs:
           set -euo pipefail
           cargo test --locked --release -p victory-shader --lib empty_edge_full_translation_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee full.txt
           test "$(grep -c 'EMPTY_EDGE_FULL wave64=.*oracle=exact' full.txt)" -eq 192
+      - if: runner.os == 'Linux' && matrix.enabled == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-shader --lib empty_edge_incremental_paired_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee incremental.txt
+          test "$(grep -c '^EMPTY_EDGE_INCREMENTAL shape=' incremental.txt)" -eq 256
+          python - <<'PY'
+          import re, statistics, os
+          rows={}
+          for line in open('incremental.txt'):
+              m=re.search(r'EMPTY_EDGE_INCREMENTAL shape=(\S+) n=(\d+) block=(\d+) arm=(\d+) enabled=(true|false) ns=(\d+)',line)
+              if m:
+                  shape,n,b,arm,enabled,ns=m.groups()
+                  rows.setdefault((shape,int(n),int(b),enabled),[]).append(int(ns))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('| Shape | Blocks | Previous µs | Candidate µs | Paired time change | Wins |\n|---|---:|---:|---:|---:|---:|\n')
+              for shape,n in sorted({k[:2] for k in rows}):
+                  pairs=[]
+                  for b in range(8):
+                      a,z=rows[shape,n,b,'false'],rows[shape,n,b,'true']
+                      assert len(a)==len(z)==2
+                      pairs.append((statistics.median(a)/16,statistics.median(z)/16))
+                  changes=[100*(z/a-1) for a,z in pairs]
+                  f.write(f'| {shape} | {n} | {statistics.median(a for a,z in pairs)/1000:.3f} | {statistics.median(z for a,z in pairs)/1000:.3f} | {statistics.median(changes):+.2f}% | {sum(c<0 for c in changes)}/8 |\n')
+              f.write('\nNegative paired time change means improvement. Incremental CPU pass only, not GPU timing.\n')
+          PY
       - if: runner.os == 'Linux'
         run: cargo test --locked -p victory-shader --lib
       - if: always() && runner.os == 'Windows'
         run: cargo check --locked -p victory-gpu
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.enabled == '1'
+        with:
+          name: empty-edge-${{ matrix.os }}
+          path: |
+            incremental.txt
+            exact.log
+            full.txt
+          if-no-files-found: warn
