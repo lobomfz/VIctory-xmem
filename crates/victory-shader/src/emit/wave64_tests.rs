@@ -2218,3 +2218,60 @@ fn loop_abort_join_native_exact() {
         }
     }
 }
+
+#[test]
+#[ignore = "nested translated safety exits and divergent output oracle"]
+fn loop_abort_join_nested_native_exact() {
+    let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    let host=Host::new(true).expect("WARP");
+    let host_wave=host.translation_caps().expect("wave caps").0;
+    for wave64 in [false,true] {
+        let lanes=if wave64 {64} else {32};
+        let words=[
+            0xBE91_0380, // s17 = outer counter
+            0xBF06_0111, // outer header: compare s17, s1
+            0xBF85_0007, // outer exit at index 10
+            0xBE90_0380, // reset inner counter
+            0xBF06_0010, // inner header: compare s16, s0
+            0xBF85_0002, // inner exit at index 8
+            0x8110_8110, // s16++
+            0xBF82_FFFC, // inner backedge
+            0x8111_8111, // s17++
+            0xBF82_FFF7, // outer backedge to index 1
+            0x8111_8111, // outer normal exit: s17++
+            0x7E02_0281, // v1 = 1
+            0x7D88_0400, // v_cmp_gt_u32 vcc, s2, v0
+            if wave64 {0xBE8C_246A} else {0xBE8D_3C6A},
+            0x7E02_0211, // active lanes: v1 = s17
+            if wave64 {0xBEFE_040C} else {0xBEFE_030D},
+            0x340C_0082,0xE070_1000,0x8002_0106,
+        ];
+        let native=native_of(&words,wave64,lanes);
+        let p=ir::build(&native.code,wave64,native.vgprs).expect("IR");
+        let shaders=[false,true].map(|enabled| {
+            let old=super::TEST_JOIN_LOOP_ABORTS.replace(Some(enabled));
+            super::TEST_LOOP_ABORT_JOINS.set(0);
+            let (_,mut shader)=lowered_sized(&native,&p,&HashSet::new(),host_wave,false).expect("lower");
+            let joins=super::TEST_LOOP_ABORT_JOINS.get();
+            super::TEST_JOIN_LOOP_ABORTS.set(old);
+            assert_eq!(joins>0,enabled,"nested pass activation");
+            validator::Validator::load(validator::Validator::default_path().as_deref()).expect("DXIL validator").validate(&mut shader.dxil).expect("DXIL");
+            shader
+        });
+        let pipelines=shaders.each_ref().map(|shader|host.compute_pipeline(shader).expect("PSO"));
+        for (inner,outer,cutoff) in [(0u32,0u32,0u32),(1,2,17),(7,3,64),(4095,1,31),(4096,1,17),(4097,2,64),(0,4096,17)] {
+            for arm in [0usize,1] {
+                let shader=&shaders[arm];
+                let mut ud=vec![0;shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {if u.root==RootType::Constants {ud[u.index as usize]=[inner,outer,cutoff,0][u.dword as usize];}}
+                let (root,pso)=&pipelines[arm];
+                let out=host.dispatch(root,pso,&Dispatch {roots:vec![(0,Root::Constants(ud))],views:&[View::RawUav(lanes)],samplers:&[],groups:[1,1,1]}).expect("dispatch");
+                for lane in 0..lanes {
+                    let expected=if outer>=4096 || (outer>0 && inner>=4096) {0} else if lane<cutoff {outer+1} else {1};
+                    assert_eq!(out[0][lane as usize],expected,"inner={inner} outer={outer} cutoff={cutoff} lane={lane} arm={arm}");
+                }
+                println!("LOOP_NESTED_EXACT wave64={wave64} inner={inner} outer={outer} cutoff={cutoff} arm={arm}");
+            }
+        }
+    }
+}

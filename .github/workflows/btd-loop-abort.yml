@@ -24,6 +24,12 @@ jobs:
           set -o pipefail
           cargo test --locked -p victory-shader --lib loop_abort_join_native_exact -- --ignored --nocapture --test-threads=1 | tee loop-exact.log
           test "$(grep -c 'LOOP_ABORT_JOIN_EXACT wave64=' loop-exact.log)" -eq 28
+      - if: runner.os == 'Windows' && matrix.enabled == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib loop_abort_join_nested_native_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee nested.txt
+          test "$(grep -c 'LOOP_NESTED_EXACT wave64=' nested.txt)" -eq 28
       - if: runner.os == 'Linux'
         run: cargo test --locked -p victory-shader --lib
       - if: always() && runner.os == 'Windows'
