@@ -414,6 +414,56 @@ fn native_packed_fp16_multiply_exceptional_and_join() {
     }
 }
 
+#[test]
+fn native_packed_fp16_scale_roundtrip_exact() {
+    // eight repetitions of multiply-by-two then multiply-by-half;
+    // every intermediate is normal for the independent input oracle.
+    let mut body = Vec::new();
+    for step in 0..16 {
+        let src = if step == 0 {257} else {256};
+        let literal = if step%2==0 {244} else {240};
+        body.extend([0xcc104000, (0x1a020501 & !0x3ffff) | (src<<9) | literal]);
+    }
+    let physical = std::env::var("VICTORY_FP16_TEST_AMD").as_deref()==Ok("1");
+    let device=Host::new(!physical).expect("selected D3D12 device");
+    if physical { assert!(device.physical_amd_native16()); }
+    let mut cases=Vec::new();
+    for exponent in [1u32,2,7,15,23,29] {
+        for mantissa in [0u32,1,511,1023] {
+            let lo=(exponent<<10)|mantissa;
+            let hi=0x8000|((30-exponent)<<10)|(1023-mantissa);
+            cases.push([lo|(hi<<16),0,0,0]);
+        }
+    }
+    let build=|enabled,capable| {
+        let old=super::TEST_NATIVE_FP16.replace(Some(enabled));
+        let cap=super::TEST_NATIVE_FP16_CAPABLE.replace(Some(capable));
+        let rdna=lower::TEST_RDNA.replace(Some(1));
+        let shader=build_valu_cs(&body);
+        lower::TEST_RDNA.set(rdna);
+        super::TEST_NATIVE_FP16_CAPABLE.set(cap);
+        super::TEST_NATIVE_FP16.set(old);
+        shader
+    };
+    let pair=[build(false,true),build(true,true)];
+    assert_ne!(pair[0].dxil,pair[1].dxil);
+    assert_eq!(pair[0].dxil,build(true,false).dxil);
+    for (arm,shader) in pair.iter().enumerate() {
+        if let Some(dir)=std::env::var_os("VICTORY_FP16_EXPORT") {
+            let dir=std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("scale-chain-{arm}.dxil")),&shader.dxil).unwrap();
+        }
+        let mut count=0;
+        run_cases_on(shader,&cases,&[(if physical {"amd"} else {"warp"},!physical)],|_,_,input,got| {
+            assert_eq!(got,input[0],"normal exact scale roundtrip");
+            count+=1;
+        });
+        assert_eq!(count,cases.len());
+        println!("PACKED_SCALE_CHAIN_EXACT arm={arm} cases={count} physical={physical}");
+    }
+}
+
 fn is_f16_nan(bits: u16) -> bool {
     (bits & 0x7FFF) > 0x7C00
 }
