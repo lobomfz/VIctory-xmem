@@ -2224,6 +2224,7 @@ fn phase12_lane_batch_large_admission() {
 fn phase12_lane_batch_hardware_exact() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let host = Host::new(false).expect("physical D3D12 device required");
+    host.require_physical_amd_wave32_and64();
     assert!(host.runs_wave32(), "Wave32 required");
     let native = phase12_lane_batch_large([40; 27], 64);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
