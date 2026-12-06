@@ -1,0 +1,20 @@
+name: Native clean guard paired
+on:
+  push:
+    branches: ['codex/watch-clean-bitmap']
+jobs:
+  guard:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib clean_guard_production_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee guard.log
+          test "$(grep -c 'CLEAN_GUARD_PAIRED .*oracle=exact' guard.log)" -eq 96
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: clean-guard-paired
+          path: guard.log

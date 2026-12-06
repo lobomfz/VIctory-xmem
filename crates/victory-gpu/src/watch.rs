@@ -2079,6 +2079,24 @@ impl std::hash::Hasher for PageHash {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static CLEAN_SCAN_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CLEAN_SCAN_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn guard_clean_covered(clean: &Blocks, first: usize, last: usize) -> bool {
+    #[cfg(test)]
+    {
+        CLEAN_SCAN_CALLS.set(CLEAN_SCAN_CALLS.get()+1);
+        if CLEAN_SCAN_BASELINE.get() {
+            return clean.range(first..last).count()==last-first;
+        }
+    }
+    clean.covers_or_empty(first,last)
+}
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
@@ -2105,7 +2123,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
-            if g.clean.covers_or_empty(first, last) && !BESIDE.any(first, last) {
+            if guard_clean_covered(&g.clean, first, last) && !BESIDE.any(first, last) {
                 return None;
             }
             Some(
@@ -4003,6 +4021,43 @@ mod tests {
         assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(1)]));
         assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
         drop_views(section, &[guarded, other], SIZE);
+    }
+
+    #[test]
+    #[ignore = "native Windows paired production guard path"]
+    fn clean_guard_production_paired() {
+        use std::{hint::black_box,time::Instant};
+        for blocks in [2usize,64,256] {
+            let size=blocks*BLOCK;
+            let (section,view,other)=two_views(size);
+            let all=(0..blocks).map(|i|(view+i*BLOCK)/PAGE).collect::<Vec<_>>();
+            assert_eq!(guard(view,view+size),Some(all.clone()));
+            for block in 0..8 {
+                let order=if block%2==0 {[true,false,false,true]} else {[false,true,true,false]};
+                for (pos,baseline) in order.into_iter().enumerate() {
+                    CLEAN_SCAN_BASELINE.set(baseline);
+                    // Exact dirty and remapped-alias controls traverse the
+                    // same guard() as the hot clean path.
+                    unsafe { ((other+(blocks-1)*BLOCK+8) as *mut u8).write((block+pos) as u8); }
+                    assert_eq!(guard(view,view+size),Some(vec![all[blocks-1]]));
+                    assert_eq!(guard(view,view+size),Some(Vec::new()));
+                    CLEAN_SCAN_CALLS.set(0);
+                    let start=Instant::now();
+                    for _ in 0..2048 {
+                        assert_eq!(black_box(guard(black_box(view),black_box(view+size))),Some(Vec::new()));
+                    }
+                    let ns=start.elapsed().as_nanos();
+                    assert_eq!(CLEAN_SCAN_CALLS.get(),2048);
+                    println!("CLEAN_GUARD_PAIRED blocks={blocks} block={block} pos={pos} baseline={baseline} rounds=2048 ns={ns} oracle=exact");
+                }
+            }
+            CLEAN_SCAN_BASELINE.set(false);
+            title_memory_remapped(other,size);
+            crate::inplace::title_memory_view(other,size,section,0);
+            assert_eq!(guard(view,view+size),Some(all));
+            assert_eq!(guard(view,view+size),Some(Vec::new()));
+            drop_views(section,&[view,other],size);
+        }
     }
 
     /// A view of guarded pages is mapped anew: it is writable, so the
