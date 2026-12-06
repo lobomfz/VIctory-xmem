@@ -290,17 +290,44 @@ fn recycle_lock() -> std::sync::MutexGuard<'static, (Vec<Idle>, u64)> {
     IDLE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// Only large overlapping retirements justify batching; uncontended work
+// retains the original path. Small/disabled retirements never touch this counter.
+#[cfg(windows)]
+static ACTIVE_LARGE_RECYCLES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+struct RecycleActivity {
+    overlapping: bool,
+}
+#[cfg(windows)]
+impl RecycleActivity {
+    fn enter() -> Self {
+        let previous = ACTIVE_LARGE_RECYCLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { overlapping: previous != 0 }
+    }
+}
+#[cfg(windows)]
+impl Drop for RecycleActivity {
+    fn drop(&mut self) {
+        ACTIVE_LARGE_RECYCLES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
 /// kept for [`fresh_list`].
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    if lists.len() >= 16 && ran.len() >= 16 && batch_recycle_enabled()
-    {
+    let activity = (lists.len() >= 16 && ran.len() >= 16 && batch_recycle_enabled())
+        .then(RecycleActivity::enter);
+    if activity.as_ref().is_some_and(|active| active.overlapping) {
         recycle_batch(lists, ran);
         return;
     }
+    // Keep activity alive through the original path so overlapping callers
+    // can observe it even while the first retirement is resetting lists.
     for (
         i,
         Detached {
@@ -374,13 +401,14 @@ fn recycle_batch(lists: Vec<Detached>, ran: &[usize]) {
     } else { None };
     let large = small.is_none().then(|| recycle_mask(lists.len(), ran));
     let initial = recycle_lock().0.len();
-    let mut pending = Vec::with_capacity(lists.len().min(IDLE_MOST.0.saturating_sub(initial)));
+    let room = IDLE_MOST.0.saturating_sub(initial);
+    let mut pending = Vec::with_capacity(ran.len().min(room));
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // Release exactly as in the original path, including unsubmitted
         // lists. Never reset a list not confirmed as executed.
         drop(_state);
         drop(_uploads);
-        if !small.map_or_else(|| large.as_ref().unwrap()[i], |mask| mask & (1u64 << i) != 0) || pending.len() >= IDLE_MOST.0.saturating_sub(initial) {
+        if !small.map_or_else(|| large.as_ref().unwrap()[i], |mask| mask & (1u64 << i) != 0) || pending.len() >= room {
             continue;
         }
         // Host work and resource destruction stay outside the pool lock.
@@ -2700,6 +2728,17 @@ mod tests {
         assert!(!recycle_room(4, 80, 0, (4,100)));
         assert!(!recycle_room(3, 80, 21, (4,100)));
         assert!(!recycle_room(0, u64::MAX, 1, (4,u64::MAX)));
+        #[cfg(windows)]
+        {
+            let first = RecycleActivity::enter();
+            assert!(!first.overlapping);
+            let second = RecycleActivity::enter();
+            assert!(second.overlapping);
+            drop(first);
+            assert!(RecycleActivity::enter().overlapping);
+            drop(second);
+            assert!(!RecycleActivity::enter().overlapping);
+        }
     }
 
     #[cfg(windows)]
@@ -2734,7 +2773,11 @@ mod tests {
         drop(runs);
         unsafe { host.device.GetDeviceRemovedReason().expect("device alive"); }
         TEST_RECYCLE_LOCKS.set(0);
+        // Hold an explicit active-retirement marker to test the admitted
+        // production branch deterministically, even on a single-core runner.
+        let other = batch_recycle_enabled().then(RecycleActivity::enter);
         recycle(lists, &ran);
+        drop(other);
         assert_eq!(TEST_RECYCLE_LOCKS.get(), if batch_recycle_enabled() {2} else {32});
         assert_eq!(idle_pool().0, ran.len() as u64);
         for (i, (_, p)) in targets.iter().enumerate() {
@@ -2802,7 +2845,7 @@ mod tests {
             recycle(lists,&ran);
             let recycle_ns=started.elapsed().as_nanos();
             let locks=TEST_RECYCLE_LOCKS.get();
-            assert_eq!(locks, if enabled && n>=16 {2} else {2*n});
+            assert_eq!(locks, 2*n, "uncontended retirement must retain original path");
             assert_eq!(idle_pool().0,n as u64);
             for (i,(_,p)) in targets.iter().enumerate() {
                 assert_eq!(unsafe {p.cast::<u32>().read_volatile()},i as u32+1);
@@ -2876,17 +2919,18 @@ mod tests {
                         recycle(lists,&ran);
                         let ns=begin.elapsed().as_nanos();
                         let locks=TEST_RECYCLE_LOCKS.get();
-                        assert_eq!(locks, if enabled && n>=16 {2} else {2*n});
+                        assert!(locks == 2*n || (enabled && n>=16 && locks==2));
+                        let batched = enabled && n>=16 && locks==2;
                         for (_,out,expected) in targets {
                             assert_eq!(unsafe {out.cast::<u32>().read_volatile()},expected);
                         }
-                        (ns,ids)
+                        (ns,ids,batched)
                     })
                 }).collect();
                 jobs.into_iter().map(|j|j.join().unwrap()).collect::<Vec<_>>()
             });
             assert_eq!(idle_pool().0, sizes.iter().sum::<usize>() as u64);
-            let mut expected:Vec<_>=rows.iter_mut().flat_map(|(_,ids)|std::mem::take(ids)).collect();
+            let mut expected:Vec<_>=rows.iter_mut().flat_map(|(_,ids,_)|std::mem::take(ids)).collect();
             expected.sort_unstable();
             let reused:Vec<_>=(0..expected.len()).map(|_|fresh_list().expect("reused")).collect();
             let mut actual:Vec<_>=reused.iter().map(|l|l.list.as_raw() as usize).collect();
@@ -2894,17 +2938,23 @@ mod tests {
             assert_eq!(actual,expected);
             assert_eq!(idle_pool().0,0);
             unsafe {host.device.GetDeviceRemovedReason().expect("device alive");}
-            rows.into_iter().map(|(ns,_)|ns).collect::<Vec<_>>()
+            let batched = rows.iter().filter(|(_,_,batched)| *batched).count();
+            (rows.into_iter().map(|(ns,_,_)|ns).collect::<Vec<_>>(), batched)
         };
         for (shape,sizes) in [("small",vec![4,4,4,4]),("mixed",vec![1,4,16,32]),("wide",vec![16,16,16,16])] {
             run(&sizes,false); run(&sizes,true);
+            let mut active = 0;
             for block in 0..8 {
                 let order=if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
                 for enabled in order {
-                    let ns=run(&sizes,enabled);
+                    let (ns, batched)=run(&sizes,enabled);
+                    if !enabled || shape=="small" { assert_eq!(batched,0); }
+                    active += batched;
                     println!("RECYCLE_CONCURRENT shape={shape} block={block} enabled={enabled} ns={ns:?} oracle=exact");
+                    println!("RECYCLE_CONCURRENT_ACTIVATION shape={shape} block={block} enabled={enabled} batched={batched}");
                 }
             }
+            if shape=="wide" { assert!(active>0, "wide comparison never activated"); }
         }
     }
 
