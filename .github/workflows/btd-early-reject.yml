@@ -21,3 +21,15 @@ jobs:
           set -euo pipefail
           cargo test --locked -p victory-shader --lib early_reject_texture_exact -- --ignored --nocapture --test-threads=1 | tee exact.log
           test "$(grep -c 'EARLY_REJECT_TEXTURE_EXACT z=' exact.log)"  = 6
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib early_reject_buffer_profile_exact -- --ignored --nocapture --test-threads=1 | tee buffer.log
+          test "$(grep -c 'EARLY_REJECT_BUFFER_EXACT split=' buffer.log)" = 12
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: early-reject-buffer-profile
+          path: |
+            exact.log
+            buffer.log

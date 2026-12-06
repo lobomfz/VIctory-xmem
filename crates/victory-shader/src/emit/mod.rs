@@ -3015,6 +3015,93 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "independent raw SRV Early-Z oracle and actual pipeline statistics"]
+    fn early_reject_buffer_profile_exact() {
+        use super::host::{Draw,Host,Root};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP");
+        let mut validator=super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).unwrap();
+        let mut ms=triangle_mesh(TRIANGLE).unwrap();
+        validator.validate(&mut ms.dxil).unwrap();
+        let mut words=vec![0xBE82_0300u32,0xBE83_0380,0xF408_0201,0xFA00_0000,
+            0x7E00_0280,0xE038_1000,0x8002_0200];
+        words.extend(std::iter::repeat_n(0x0604_04F2,32));
+        words.extend([0xF800_180F,0x0504_0302,0xBF81_0000]);
+        let mut native=emit_native(&words,0);
+        native.vgprs=8;
+        native.layout=vec![crate::RootParam {root:crate::RootType::Table,
+            table_offset_dwords:0,sgprs:1,base_register:0,user_data:0,slot:0}];
+        native.used=vec![crate::UsedResource {kind:crate::ResourceType::Srv,root:crate::RootType::Table,
+            table_offset_dwords:0,lower_bound:0,stride:4,dwords:4,user_data:0,slot:0}];
+        let crate::native::StageIo::Ps {db_shader_control,..}=&mut native.io else{unreachable!()};
+        *db_shader_control=1<<12;
+        let target=SigElement{name:"SV_Target".into(),index:0,kind:16,comp:9,interp:0,
+            row:Some(0),col:0,cols:4,usage:15,half:false};
+        let osg1=container::signature(&[target.clone()],false);
+        let bytes=crate::dxbc::build(&[(FourCC::OSG1,&osg1)]);
+        let c=Container::parse(&bytes).unwrap();
+        let p=ir::build(&native.patched_code(),native.wave64,native.vgprs).unwrap();
+        let st=structure::structure(&p).unwrap();
+        let res=resource::track(&p,&native.layout,native.stage,Some(&st)).unwrap();
+        let io=io::raise(&p,&native).unwrap();
+        assert!(super::early_reject_eligible(&native,&p,&res,&[target.clone()]));
+        let mut unsafe_native=native.clone();
+        unsafe_native.used[0].kind=crate::ResourceType::Uav;
+        assert!(!super::early_reject_eligible(&unsafe_native,&p,&res,&[target.clone()]));
+        assert!(!super::early_reject_eligible(&native,&p,&resource::Resources::default(),&[target]));
+        let shaders=[false,true].map(|on|{
+            let old=super::EARLY_REJECT_SCOPE.replace((on,false));
+            let mut ps=emit(&c,&native,&p,&st,&io,&res).unwrap();
+            let selected=super::EARLY_REJECT_SCOPE.replace(old).1;
+            assert_eq!(selected,on,"production flag activation");
+            validator.validate(&mut ps.dxil).unwrap();
+            ps
+        });
+        assert_ne!(shaders[0].dxil,shaders[1].dxil);
+        let mut comparable=shaders[1].clone();
+        comparable.dxil.clone_from(&shaders[0].dxil);
+        assert_eq!(comparable,shaders[0]);
+        let depth=D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable:true.into(),DepthWriteMask:D3D12_DEPTH_WRITE_MASK_ZERO,
+            DepthFunc:D3D12_COMPARISON_FUNC_LESS,StencilEnable:false.into(),..Default::default()
+        };
+        let pipes=shaders.iter().map(|ps|{
+            let root=host.root_signature_for(&[(&ms,D3D12_SHADER_VISIBILITY_MESH),(ps,D3D12_SHADER_VISIBILITY_PIXEL)]).unwrap();
+            let pso=host.mesh_pipeline_depth(&root,&ms.dxil,&ps.dxil,Some((depth,DXGI_FORMAT_D32_FLOAT_S8X24_UINT))).unwrap();
+            (root,pso)
+        }).collect::<Vec<_>>();
+        let mut visible_counts=[0;2];
+        for color in [[0.125f32,0.5,0.875,1.0],[0.75,0.25,0.5,0.625]] {
+            let raw=color.map(f32::to_bits);
+            let mut expected=color;expected[0]+=32.0;
+            for split in [0u32,10,20,30,36,40] {
+                let mut invocations=[0;2];
+                for (i,(root,pso)) in pipes.iter().enumerate() {
+                    let ps=&shaders[i];
+                    let result=host.draw_depth_profile(root,pso,&Draw {
+                        roots:vec![(0,Root::Constants(vec![0])),(1,Root::Constants(vec![0;ps.user_data_dwords().max(1) as usize]))],
+                        textures:&[],samplers:&[],vertices:&[],stride:0,size:(40,16),mesh_groups:1,
+                    },(0.25,0xa7),&[&raw],split).unwrap();
+                    for y in 0..16 { for x in 0..40 {
+                        let at=y*40+x;
+                        let hidden=(x as u32)<split;
+                        assert_eq!(result.0[at],if hidden {[0.0;4]} else {expected});
+                        assert_eq!(result.1[at],if hidden {0.25f32.to_bits()} else {0.75f32.to_bits()});
+                        assert_eq!(result.2[at],0xa7);
+                    }}
+                    invocations[i]=result.3;
+                    if split==0 {visible_counts[i]=result.3;}
+                }
+                println!("EARLY_REJECT_BUFFER_EXACT split={split} baseline_ps={} candidate_ps={} color={color:?}",invocations[0],invocations[1]);
+            }
+        }
+        assert!(visible_counts.iter().all(|&n|n>0),"pipeline statistics unavailable");
+    }
+
     /// A primitive export's corners are 9-bit indices: the edge flag above
     /// each (bits 9, 19, 29) is no part of it. Masking ten bits made a
     /// flagged corner index 512 or more, past any mesh program's vertices

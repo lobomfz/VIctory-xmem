@@ -808,20 +808,27 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Draw,
     ) -> Result<Vec<[f32; 4]>, String> {
-        self.draw_inner(root, pso, d, None).map(|r| r.0)
+        self.draw_inner(root,pso,d,None,&[],None,false).map(|r| r.0)
     }
 
     pub(crate) fn draw_readonly_depth(
         &self, root: &ID3D12RootSignature, pso: &ID3D12PipelineState, d: &Draw,
         clear: (f32,u8),
     ) -> Result<(Vec<[f32;4]>, Vec<u32>, Vec<u8>), String> {
-        self.draw_inner(root,pso,d,Some(clear))
+        self.draw_inner(root,pso,d,Some(clear),&[],None,false).map(|(c,d,s,_)|(c,d,s))
+    }
+
+    pub(crate) fn draw_depth_profile(
+        &self, root: &ID3D12RootSignature, pso: &ID3D12PipelineState, d: &Draw,
+        clear: (f32,u8), raw: &[&[u32]], occluded: u32,
+    ) -> Result<(Vec<[f32;4]>,Vec<u32>,Vec<u8>,u64),String> {
+        self.draw_inner(root,pso,d,Some(clear),raw,Some(occluded),true)
     }
 
     fn draw_inner(
         &self, root: &ID3D12RootSignature, pso: &ID3D12PipelineState, d: &Draw,
-        clear: Option<(f32,u8)>,
-    ) -> Result<(Vec<[f32;4]>, Vec<u32>, Vec<u8>), String> {
+        clear: Option<(f32,u8)>, raw: &[&[u32]], occluded: Option<u32>, profile: bool,
+    ) -> Result<(Vec<[f32;4]>, Vec<u32>, Vec<u8>,u64), String> {
         let dev = &self.device;
         let (w, h) = d.size;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
@@ -920,6 +927,13 @@ impl Host {
                 let write=heap.GetCPUDescriptorHandleForHeapStart();
                 dev.CreateDepthStencilView(&image,None,write);
                 list.ClearDepthStencilView(write,D3D12_CLEAR_FLAG_DEPTH|D3D12_CLEAR_FLAG_STENCIL,z,stencil,None);
+                if let Some(split)=occluded {
+                    assert!(split<=w);
+                    if split<w {
+                        let rect=windows::Win32::Foundation::RECT {left:split as i32,top:0,right:w as i32,bottom:h as i32};
+                        list.ClearDepthStencilView(write,D3D12_CLEAR_FLAG_DEPTH,0.75,stencil,Some(&[rect]));
+                    }
+                }
                 let mut read=write;
                 read.ptr+=dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize;
                 let dsv=D3D12_DEPTH_STENCIL_VIEW_DESC {
@@ -934,7 +948,7 @@ impl Host {
             let views: ID3D12DescriptorHeap = dev
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: d.textures.len().max(1) as u32,
+                    NumDescriptors: (d.textures.len()+raw.len()).max(1) as u32,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     ..Default::default()
                 })
@@ -1014,6 +1028,26 @@ impl Host {
                 keep.push(tex);
                 keep.push(upload);
             }
+            for (i, data) in raw.iter().enumerate() {
+                let b=make(D3D12_HEAP_TYPE_UPLOAD,&buf_desc((data.len()*4) as u64),
+                    D3D12_RESOURCE_STATE_GENERIC_READ,None)?;
+                let mut p=std::ptr::null_mut();
+                b.Map(0,None,Some(&mut p)).map_err(err)?;
+                std::ptr::copy_nonoverlapping(data.as_ptr(),p.cast::<u32>(),data.len());
+                b.Unmap(0,None);
+                let mut at=views.GetCPUDescriptorHandleForHeapStart();
+                at.ptr+=(d.textures.len()+i)*view_size;
+                let desc=D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format:DXGI_FORMAT_R32_TYPELESS,ViewDimension:D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping:D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous:D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer:D3D12_BUFFER_SRV {FirstElement:0,NumElements:data.len() as u32,
+                            StructureByteStride:0,Flags:D3D12_BUFFER_SRV_FLAG_RAW},
+                    },
+                };
+                dev.CreateShaderResourceView(&b,Some(&desc),at);
+                keep.push(b);
+            }
             for (i, s) in d.samplers.iter().enumerate() {
                 let mut at = sampler_heap.GetCPUDescriptorHandleForHeapStart();
                 at.ptr += i * sampler_size;
@@ -1085,12 +1119,25 @@ impl Host {
                     }]),
                 );
             }
+            let statistics=if profile {
+                let query:ID3D12QueryHeap=dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                    Type:D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,Count:1,NodeMask:0,
+                }).map_err(err)?;
+                let bytes=std::mem::size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64;
+                let buffer=make(D3D12_HEAP_TYPE_READBACK,&buf_desc(bytes),D3D12_RESOURCE_STATE_COPY_DEST,None)?;
+                list.BeginQuery(&query,D3D12_QUERY_TYPE_PIPELINE_STATISTICS,0);
+                Some((query,buffer))
+            } else {None};
             if d.mesh_groups > 0 {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
                 list6.DispatchMesh(d.mesh_groups, 1, 1);
                 if clear.is_some() { list6.DispatchMesh(d.mesh_groups,1,1); }
             } else {
                 list.DrawInstanced(3, 1, 0, 0);
+            }
+            if let Some((query,buffer))=&statistics {
+                list.EndQuery(query,D3D12_QUERY_TYPE_PIPELINE_STATISTICS,0);
+                list.ResolveQueryData(query,D3D12_QUERY_TYPE_PIPELINE_STATISTICS,0,1,buffer,0);
             }
             list.ResourceBarrier(&[transition(
                 &target,
@@ -1202,8 +1249,15 @@ impl Host {
                 }
                 buffer.Unmap(0,None);
             }
+            let invocations=if let Some((_,buffer))=statistics {
+                let mut p=std::ptr::null_mut();
+                buffer.Map(0,None,Some(&mut p)).map_err(err)?;
+                let stats=p.cast::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>().read_unaligned();
+                buffer.Unmap(0,None);
+                stats.PSInvocations
+            } else {0};
             drop(keep);
-            Ok((out,depths,stencils))
+            Ok((out,depths,stencils,invocations))
         }
     }
 }
