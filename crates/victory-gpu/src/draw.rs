@@ -487,6 +487,14 @@ struct PreparedRecordReuse {
 }
 
 impl PreparedRecordReuse {
+    fn replace_storage(mut previous: Option<Box<Self>>, count: u32, slots: Few<(u32,u32),4>) -> Box<Self> {
+        let next = Self { count, slots };
+        match previous.take() {
+            Some(mut saved) => { *saved = next; saved }
+            None => Box::new(next),
+        }
+    }
+
     fn matches(&self, count: u32, capture: &[u32]) -> bool {
         self.count == count && self.slots.len() == capture.len()
             && self.slots.iter().zip(capture).all(|(&(k, slot), &want)| k == want && slot != 0)
@@ -2847,9 +2855,9 @@ impl State {
             }
         }
         // A newly prepared table must not resolve against a cached scan of a different copy.
-        if !capture.is_empty() {
-            self.scanned.remove(&key);
-        }
+        let previous = if !capture.is_empty() {
+            self.scanned.remove(&key).and_then(|(_, _, _, saved)| saved)
+        } else { None };
         let (copy, snapshot) = self.beside_snapshot(list, table, n, &[], capture)?;
         let offset = self.scan(list, c, group, table, copy, false, compute);
         let mut slots = Few::default();
@@ -2862,7 +2870,7 @@ impl State {
             && let Some((epoch, scanned_offset, _, saved)) = self.scanned.get_mut(&key)
             && *epoch == list.epoch() && *scanned_offset == copy
         {
-            *saved = Some(Box::new(PreparedRecordReuse { count: n, slots: slots.clone() }));
+            *saved = Some(PreparedRecordReuse::replace_storage(previous, n, slots.clone()));
         }
         Some((offset, slots))
     }
@@ -6681,6 +6689,14 @@ mod tests {
         assert!(!saved.matches(3, &[2, 0]));
         assert!(!saved.matches(2, &[0, 2]));
         assert!(!saved.matches(3, &[0]));
+        let old = Box::new(saved);
+        let address = std::ptr::from_ref(&*old);
+        let mut replacement = super::Few::default();
+        replacement.push((1, 21));
+        let new = PreparedRecordReuse::replace_storage(Some(old), 2, replacement);
+        assert_eq!(std::ptr::from_ref(&*new), address);
+        assert!(new.matches(2, &[1]));
+        assert!(!new.matches(3, &[0,2]));
         let pinned = [[1u32; 8], [2u32; 8], [3u32; 8]];
         let mut current = pinned;
         let compare = |a: &[[u32; 8]; 3]| unsafe {
