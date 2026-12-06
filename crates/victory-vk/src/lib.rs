@@ -81,7 +81,7 @@ impl Context {
             let &(physical, family) = candidates.get(index).ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
             let props = s.instance.get_physical_device_properties(physical);
             let name = std::ffi::CStr::from_ptr(props.device_name.as_ptr());
-            eprintln!("VICTORY_VK_DEVICE {:?} vendor={:#x} type={:?}", name, props.vendor_id, props.device_type);
+            eprintln!("VICTORY_VK_DEVICE {:?} vendor={:#x} device={:#x} type={:?}", name, props.vendor_id, props.device_id, props.device_type);
             s.family = family;
             s.memory = s.instance.get_physical_device_memory_properties(physical);
             let priority = [1.0];
