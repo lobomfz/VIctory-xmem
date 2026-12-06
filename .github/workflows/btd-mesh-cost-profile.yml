@@ -1,0 +1,18 @@
+name: BTD mesh cost profile
+on:
+  push:
+    branches: ['btd/dr7-mesh-cost-profile-20261206']
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib --features diagnostics bounded_slot_pool_reuses_only_released_pairs -- --nocapture
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
