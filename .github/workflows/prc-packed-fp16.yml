@@ -11,4 +11,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo test --locked --release -p victory-shader --lib exact_half_scale_ -- --nocapture
-      - run: cargo test --locked --release -p victory-shader --lib native_packed_fp16 -- --nocapture --test-threads=1
+      - name: Packed native16 exactness and scale-chain export
+        shell: bash
+        run: |
+          set -euo pipefail
+          export VICTORY_FP16_EXPORT="$(cygpath -w "$PWD/fp16-export")"
+          cargo test --locked --release -p victory-shader --lib native_packed_fp16 -- --nocapture --test-threads=1 2>&1 | tee fp16.log
+          test "$(grep -c 'PACKED_SCALE_CHAIN_EXACT arm=' fp16.log)" = 2
+          test -s fp16-export/scale-chain-0.dxil
+          test -s fp16-export/scale-chain-1.dxil
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fp16-scale-exact
+          path: |
+            fp16-export/
+            fp16.log
