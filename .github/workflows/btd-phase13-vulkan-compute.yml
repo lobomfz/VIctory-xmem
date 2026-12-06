@@ -37,3 +37,4 @@ jobs:
         run: |
           $env:VICTORY_VK_SPIRV = Join-Path $PWD detile.spv
           cargo check --locked -p victory --features direct-vulkan
+          cargo check --locked -p victory-gpu --all-targets --features direct-vulkan,diagnostics
