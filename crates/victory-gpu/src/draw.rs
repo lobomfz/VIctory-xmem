@@ -6795,3 +6795,42 @@ fn resolved_slots_inline_and_overflow_exact() {
         assert_eq!(slots.many.is_empty(),n<=4);
     }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "paired release CPU descriptor accumulator benchmark"]
+fn resolved_slots_inline_paired_cost() {
+    use std::{hint::black_box,time::Instant};
+    const ROUNDS: usize = 32768;
+    for n in [1u32,2,4,8] {
+        let run = |inline: bool| {
+            let start=Instant::now();
+            let mut checksum=0u64;
+            for k in 0..ROUNDS as u32 {
+                if inline {
+                    let mut slots: Few<(u32,u32),4>=Few::default();
+                    for i in 0..black_box(n) { slots.push((i,k+i+1)); }
+                    let copy=black_box(&slots).clone();
+                    for &(i,v) in black_box(&*copy) { checksum+=u64::from(i)+u64::from(v); }
+                } else {
+                    let mut slots=Vec::new();
+                    for i in 0..black_box(n) { slots.push((i,k+i+1)); }
+                    let copy=black_box(&slots).clone();
+                    for &(i,v) in black_box(&*copy) { checksum+=u64::from(i)+u64::from(v); }
+                }
+            }
+            let ns=start.elapsed().as_nanos();
+            let expected=(0..ROUNDS as u64).map(|k|u64::from(n)*(k+u64::from(n))).sum::<u64>();
+            assert_eq!(checksum,expected);
+            ns
+        };
+        run(false); run(true);
+        for block in 0..8 {
+            let order=if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+            for (position,inline) in order.into_iter().enumerate() {
+                let ns=run(inline);
+                println!("RESOLVED_INLINE_CPU count={n} block={block} position={position} inline={inline} rounds={ROUNDS} ns={ns} oracle=exact");
+            }
+        }
+    }
+}
