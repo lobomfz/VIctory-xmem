@@ -1,0 +1,36 @@
+name: Committed texture prelude regression
+on:
+  push:
+    branches: ['fix/committed-texture-prelude-alias-20261206']
+jobs:
+  exact:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: fixed-baseline, linear: '0', bc: '0' }
+    env:
+      VICTORY_D3D12_WARP: '1'
+      VICTORY_D3D12_DEBUG: '1'
+      VICTORY_LINEAR_TEXTURE_STREAM: ${{ matrix.linear }}
+      VICTORY_BC_BAND_STREAM: ${{ matrix.bc }}
+      RUST_BACKTRACE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Async prelude with debug layer
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --features diagnostics --lib stream_prelude_flight_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee flight.log
+          status=${PIPESTATUS[0]}
+          test "$status" -eq 0 || exit "$status"
+          test "$(grep -c 'STREAM_FLIGHT_EXACT width=' flight.log)" -eq 4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stream-${{ matrix.variant }}-${{ matrix.linear }}-${{ matrix.bc }}
+          path: flight.log
