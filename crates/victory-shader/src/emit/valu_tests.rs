@@ -422,7 +422,7 @@ fn native_packed_fp16_scale_roundtrip_exact() {
     for step in 0..16 {
         let src = if step == 0 {257} else {256};
         let literal = if step%2==0 {244} else {240};
-        body.extend([0xcc104000, (0x1a020501 & !0x3ffff) | (src<<9) | literal]);
+        body.extend([0xcc104000, (0x12020501 & !0x3ffff) | (src<<9) | literal]);
     }
     let physical = std::env::var("VICTORY_FP16_TEST_AMD").as_deref()==Ok("1");
     let device=Host::new(!physical).expect("selected D3D12 device");
