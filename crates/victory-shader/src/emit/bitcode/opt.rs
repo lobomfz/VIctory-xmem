@@ -70,9 +70,9 @@ pub(crate) const DOM_LOADS: u32 = 128;
 /// across branches. Experimental; the backend may still merge them.
 pub(crate) const LOCAL_DESCRIPTOR_REUSE: u32 = 512;
 /// The passes over the module.
-pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
-/// Every pass.
-pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
+pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | LOCAL_DESCRIPTOR_REUSE;
+/// Every established pass; experimental descriptor rematerialization stays opt-in.
+pub(crate) const ALL: u32 = (MODULE & !LOCAL_DESCRIPTOR_REUSE) | FIRST | WIDE;
 /// The established passes. WIDE and DOM_LOADS can be compared separately.
 pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS);
 
@@ -2005,7 +2005,11 @@ mod tests {
                 m.call(block, writes, vec![first, second]);
                 m.call(block, writes, vec![ordinary, ordinary]);
             }
-            m.optimise(REUSE | LOADS | if local { LOCAL_DESCRIPTOR_REUSE } else { 0 });
+            // Apply the same module mask as Shader::finish; the experimental bit must survive.
+            let requested = REUSE | LOADS | if local { LOCAL_DESCRIPTOR_REUSE } else { 0 };
+            assert_eq!(requested & MODULE, requested);
+            assert_eq!(DEFAULT & LOCAL_DESCRIPTOR_REUSE, 0);
+            m.optimise(requested & MODULE);
             for block in [then, other, join] {
                 let out = stores(&m, block);
                 assert_eq!(out[0][0], out[0][1]);
