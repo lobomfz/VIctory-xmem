@@ -1477,3 +1477,33 @@ fn gpu_detile_budget_rejects_overcommit_and_recovers() {
     drop((second, third));
     assert_eq!(used.load(Ordering::Acquire), 0);
 }
+
+#[cfg(test)]
+#[test]
+fn gpu_detile_budget_concurrent_admission_and_abandonment() {
+    use std::sync::Barrier;
+    let used = AtomicU64::new(0);
+    let admitted = AtomicU64::new(0);
+    let enter = Barrier::new(16);
+    let held = Barrier::new(16);
+    let release = Barrier::new(16);
+    std::thread::scope(|scope| {
+        for _ in 0..16 {
+            let (used, admitted, enter, held, release) = (&used,&admitted,&enter,&held,&release);
+            scope.spawn(move || {
+                enter.wait();
+                let lease = BudgetLease::reserve(used, 64, 256);
+                if lease.is_some() { admitted.fetch_add(1, Ordering::AcqRel); }
+                held.wait();
+                assert_eq!(used.load(Ordering::Acquire), 256);
+                assert_eq!(admitted.load(Ordering::Acquire), 4);
+                assert!(BudgetLease::reserve(used, 1, 256).is_none());
+                release.wait();
+                drop(lease);
+            });
+        }
+    });
+    assert_eq!(used.load(Ordering::Acquire), 0);
+    assert!(BudgetLease::reserve(&used, 256, 256).is_some());
+    assert_eq!(used.load(Ordering::Acquire), 0);
+}

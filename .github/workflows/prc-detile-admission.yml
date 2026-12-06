@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked --release -p victory-gpu --features diagnostics --lib gpu_detile_admission_bounds_transfer_and_dispatch
-      - run: cargo test --locked --release -p victory-gpu --features diagnostics --lib gpu_detile_budget_rejects_overcommit_and_recovers
+      - run: cargo test --locked --release -p victory-gpu --features diagnostics --lib gpu_detile_budget_ -- --test-threads=1
       - name: Paired actual production fallback, exact output and lifetime
         shell: bash
         run: |
