@@ -1048,6 +1048,71 @@ const MINE: [(usize, *const ()); 50] = [
 mod tests {
     use super::*;
 
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "requires enhanced barriers and WARP"]
+    fn thin_compute_wait_replay_exact() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let host = crate::host::host().expect("WARP host");
+        let enabled = crate::switch::on("VICTORY_COMPUTE_WAIT_COVERAGE");
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(super::create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(super::create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        assert!(super::host_list(list).is_none(), "must use thin frontend");
+        let (root, pso) = crate::indirect::tests::coverage_worker(&host.device);
+        let (buffer, ptr) = host.shared_buffer(2048).expect("shared UAV");
+        #[repr(C)]
+        struct Group { kind: u32, count: u32, barriers: *const u8 }
+        let scope = [0x80u32, 0x1000, 0x10, 0x10];
+        let group = Group { kind: 0, count: 1, barriers: scope.as_ptr().cast() };
+        for round in 0..2 {
+            if round != 0 {
+                assert_eq!(list_reset(list, allocator, null), S_OK);
+            }
+            // Flush preceding frontend packets before recording external commands.
+            let back = for_external(list).expect("translated back list");
+            let rec = &super::host_list(back).unwrap().list;
+            assert!(rec.group_precise().is_some(), "enhanced barriers required");
+            let before = rec.coverage_counts();
+            unsafe {
+                std::ptr::write_bytes(ptr, 0xA5, 2048);
+                rec.SetComputeRootSignature(&root);
+                rec.SetPipelineState(&pso);
+                rec.SetComputeRootUnorderedAccessView(1, buffer.GetGPUVirtualAddress());
+                for phase in 0..4 {
+                    rec.SetComputeRoot32BitConstant(0, phase, 0);
+                    rec.Dispatch(4, 1, 1);
+                    if phase < 3 {
+                        barrier_groups(list, 1, (&raw const group).cast());
+                        barrier_groups(list, 1, (&raw const group).cast());
+                        assert_eq!(for_external(list), Some(back));
+                    }
+                }
+            }
+            let recordings = submitted(&[list]);
+            assert_eq!(recordings.len(), 1);
+            recordings[0].wait();
+            assert_eq!(recordings[0].back(), back);
+            let after = rec.coverage_counts();
+            let expected = if enabled { (3,3) } else { (6,0) };
+            assert_eq!((after.0 - before.0, after.1 - before.1), expected);
+            host.execute(&[super::host_list(back).unwrap()]);
+            for i in 0..256 {
+                let v = (((255-i) as u32*17+3)*3+5)^0x12345678;
+                unsafe {
+                    assert_eq!(ptr.cast::<u32>().add(i).read(),v);
+                    assert_eq!(ptr.cast::<u32>().add(256+i).read(),v+7);
+                }
+            }
+            println!("THIN_COMPUTE_WAIT_EXACT round={round} enabled={enabled} issued={} words=512",expected.0);
+        }
+        let release = |o: This| object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list),0);
+        assert_eq!(release(allocator),0);
+    }
+
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
     #[test]

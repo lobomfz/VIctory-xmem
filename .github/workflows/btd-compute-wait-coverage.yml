@@ -28,3 +28,15 @@ jobs:
           done
           grep -q 'GUEST_COMPUTE_WAIT_EXACT enabled=false issued=6 words=512 boundaries=3' guest-0.log
           grep -q 'GUEST_COMPUTE_WAIT_EXACT enabled=true issued=3 words=512 boundaries=3' guest-1.log
+      - shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -euo pipefail
+          for enabled in 0 1; do
+            VICTORY_COMPUTE_WAIT_COVERAGE=$enabled cargo test --locked -p victory-gpu --features diagnostics --lib thin_compute_wait_replay_exact -- --ignored --nocapture --test-threads=1 | tee thin-$enabled.log
+          done
+          for round in 0 1; do
+            grep -q "THIN_COMPUTE_WAIT_EXACT round=$round enabled=false issued=6 words=512" thin-0.log
+            grep -q "THIN_COMPUTE_WAIT_EXACT round=$round enabled=true issued=3 words=512" thin-1.log
+          done
