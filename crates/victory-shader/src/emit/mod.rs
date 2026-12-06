@@ -224,6 +224,23 @@ pub fn uniform_guest_loads() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_GUEST_LOADS").is_some_and(|v| v == "1"))
     }
 
+/// Count translated Wave64 mesh lane-count opportunities, not runtime lanes.
+#[cfg(feature = "diagnostics")]
+fn note_mesh_lane_count64(eligible: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::envs::var_os("VICTORY_MESH_LANE_CENSUS").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    static ELIGIBLE: AtomicU64 = AtomicU64::new(0);
+    if eligible { ELIGIBLE.fetch_add(1, Relaxed); }
+    let total = TOTAL.fetch_add(1, Relaxed) + 1;
+    if total.is_power_of_two() {
+        eprintln!("MESH_LANE_CENSUS guest_wave=64 translated={total} eligible={} enabled={}", ELIGIBLE.load(Relaxed), mesh_lane_count64());
+    }
+}
+
 /// Fold literal full-half masks in guest Wave64 mesh shaders.
 pub fn mesh_lane_count64() -> bool {
     #[cfg(test)]
