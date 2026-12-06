@@ -909,3 +909,36 @@ fn page_run_paired_registration_cost() {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn page_run_concurrent_alias_partial_unmap() {
+    let at=0x7ff2_2000_0000usize;
+    let section=0x7ff2_2000usize;
+    let mapped=std::sync::Barrier::new(4);
+    let unmapped=std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let mapped=&mapped; let unmapped=&unmapped;
+            scope.spawn(move || {
+                let base=at+worker*32*K64;
+                title_memory_page_run(base,16,section,0);
+                mapped.wait();
+                for k in 0..16 {
+                    let mut shown=page_shown_at(section,(k*K64) as u64);
+                    shown.sort_unstable();
+                    // The other threads may begin removing their own aliases
+                    // only after the next synchronization.
+                    assert_eq!(shown,(0..4).map(|w|at+(w*32+k)*K64).collect::<Vec<_>>());
+                }
+                unmapped.wait();
+                views_gone(base+K64, K64);
+                assert_eq!(shown_bytes(base,16*K64),Some((15*K64) as u64));
+            });
+        }
+    });
+    assert!(page_shown_at(section,K64 as u64).is_empty());
+    assert_eq!(page_shown_at(section,0).len(),4);
+    for worker in 0..4 {views_gone(at+worker*32*K64,16*K64);}
+    title_memory_section_gone(section);
+}

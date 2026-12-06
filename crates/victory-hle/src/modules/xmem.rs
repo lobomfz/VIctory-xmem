@@ -1433,6 +1433,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires actual patched unified-memory driver"]
+    fn xmem_page_run_production_binding_exact() {
+        let batch=std::env::var("VICTORY_BATCH_MAPPING_VIEWS").as_deref()==Ok("1");
+        let before=bind::TEST_BATCHED_RUNS.load(Ordering::Relaxed);
+        for n in [1usize,4,16,64,256] {
+            let mut count=n;
+            let mut numbers=vec![0usize;n];
+            assert_eq!(XMemAllocatePhysicalPages(0,&mut count,numbers.as_mut_ptr()),1,"patched UM driver required");
+            assert_eq!(count,n);
+            let len=n*PAGE;
+            let reserve=|| XMemVirtualAlloc(std::ptr::null_mut(),len,PAGES_64K|MEM_RESERVE,GRAPHICS,PAGE_NOACCESS);
+            let first=reserve(); let alias=reserve();
+            assert!(!first.is_null() && !alias.is_null());
+            for k in 0..n {
+                assert!(write_physical(&numbers[k..k+1],0,&((k as u32)^0x1234).to_le_bytes()));
+            }
+            let start=std::time::Instant::now();
+            assert_eq!(XMemMapPhysicalPages(first,n,numbers.as_ptr()),first);
+            let ns=start.elapsed().as_nanos();
+            assert_eq!(XMemMapPhysicalPages(alias,n,numbers.as_ptr()),alias);
+            for k in 0..n {
+                for base in [first as usize,alias as usize] {
+                    let window=victory_gpu::um::lazy::linear(base+k*PAGE,4).expect("actual mapped physical backing");
+                    assert_eq!(unsafe {(window as *const u32).read_volatile()},(k as u32)^0x1234);
+                }
+            }
+            let last=(first as usize+(n-1)*PAGE) as *mut c_void;
+            assert_eq!(XMemMapPhysicalPages(last,1,std::ptr::null()),last);
+            assert!(!victory_gpu::um::lazy::bound(last as usize,PAGE));
+            assert!(victory_gpu::um::lazy::bound(alias as usize,len));
+            if n>1 {assert_eq!(XMemMapPhysicalPages(first,n-1,std::ptr::null()),first);}
+            assert_eq!(XMemMapPhysicalPages(alias,n,std::ptr::null()),alias);
+            assert_eq!(XMemFreePhysicalPages(n,numbers.as_ptr()),1);
+            assert_ne!(title_virtual_free(first,0,MEM_RELEASE),0);
+            assert_ne!(title_virtual_free(alias,0,MEM_RELEASE),0);
+            println!("XMEM_BIND_EXACT pages={n} batch={batch} ns={ns}");
+        }
+        let runs=bind::TEST_BATCHED_RUNS.load(Ordering::Relaxed)-before;
+        assert_eq!(runs,if batch {8} else {0});
+        println!("XMEM_BIND_ACTIVATION batch={batch} runs={runs}");
+    }
+
+    #[test]
     fn alloc_honours_alignment_and_frees() {
         for (field, align) in [(0, 16), (4, 16), (0xc, 4096), (0x10, 64 * 1024)] {
             let attributes = field << ALIGNMENT_SHIFT | 1 << 29; // a graphics type

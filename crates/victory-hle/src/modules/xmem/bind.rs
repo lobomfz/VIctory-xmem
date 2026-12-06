@@ -28,6 +28,9 @@ fn compatible(first: &Op, next: &Op, n: usize) -> bool {
         }
 }
 
+#[cfg(test)]
+pub(super) static TEST_BATCHED_RUNS: AtomicU64 = AtomicU64::new(0);
+
 fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
     if mode == Mode::Empty {
         return true;
@@ -60,6 +63,8 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
     if ops.len() > 1 && *BATCH_VIEWS.get_or_init(|| {
         std::env::var("VICTORY_BATCH_MAPPING_VIEWS").as_deref() == Ok("1")
     }) {
+        #[cfg(test)]
+        TEST_BATCHED_RUNS.fetch_add(1, Ordering::Relaxed);
         victory_gpu::title_memory_page_run(
             base, ops.len(), first.section.handle as usize, (first.index * PAGE) as u64,
         );
