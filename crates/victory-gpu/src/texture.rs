@@ -3531,6 +3531,13 @@ fn direct_twin_copy_exact() {
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_BC1_UNORM,DXGI_SAMPLE_DESC};
     use std::time::Instant;
     let host=host().expect("selected D3D12 host");
+    if std::env::var("PRC_AMD_TEXTURE_PHYSICAL").as_deref() == Ok("1") {
+        let id = host.adapter_id();
+        let vendor = u32::from_le_bytes(id[0..4].try_into().unwrap());
+        let device = u32::from_le_bytes(id[4..8].try_into().unwrap());
+        assert_eq!(vendor, 0x1002, "physical AMD adapter required");
+        println!("PRC_TEXTURE_ADAPTER vendor={vendor:#x} device={device:#x} driver={}", host.driver());
+    }
     for format in [DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_BC1_UNORM] {
         for width in [256u32,1024,2048] {
             let desc=D3D12_RESOURCE_DESC {
@@ -3622,6 +3629,13 @@ fn direct_twin_production_exact() {
     use crate::resource::HostTexture;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_BC1_UNORM, DXGI_SAMPLE_DESC};
     let host = host().expect("selected D3D12 host");
+    if std::env::var("PRC_AMD_TEXTURE_PHYSICAL").as_deref() == Ok("1") {
+        let id = host.adapter_id();
+        let vendor = u32::from_le_bytes(id[0..4].try_into().unwrap());
+        let device = u32::from_le_bytes(id[4..8].try_into().unwrap());
+        assert_eq!(vendor, 0x1002, "physical AMD adapter required");
+        println!("PRC_TEXTURE_ADAPTER vendor={vendor:#x} device={device:#x} driver={}", host.driver());
+    }
     let enabled = std::env::var("VICTORY_DIRECT_TWIN_COPY").as_deref() == Ok("1");
     for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_BC1_UNORM] {
         let desc = D3D12_RESOURCE_DESC {
