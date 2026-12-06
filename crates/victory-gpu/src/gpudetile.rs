@@ -1375,14 +1375,21 @@ mod tests {
             assert!(!production_enabled(), "software path must refuse production");
         }
         println!("GPU_DETILE_ADAPTER id={:?} physical={physical}", host.adapter_id());
+        let (width,height) = match std::env::var("VICTORY_GPU_DETILE_TEST_SHAPE").as_deref() {
+            Ok("2m") | Err(_) => (1024u32,512u32),
+            Ok("8m") => (2048,1024),
+            Ok("16m") => (2048,2048),
+            Ok(other) => panic!("unsupported test shape {other}"),
+        };
+        println!("GPU_DETILE_SHAPE width={width} height={height} payload={}", u64::from(width)*u64::from(height)*4);
         let layout = Layout::new(&Desc {
-            dimension: Dimension::Tex2d, width: 1024, height: 512, depth: 1,
+            dimension: Dimension::Tex2d, width, height, depth: 1,
             mips: 1, element_bytes: 4, block: 1, samples: 1,
             swizzle: Swizzle::SW_64KB_S,
         }).expect("layout");
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 1024, Height: 512, DepthOrArraySize: 1, MipLevels: 1,
+            Width: u64::from(width), Height: height, DepthOrArraySize: 1, MipLevels: 1,
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, Flags: D3D12_RESOURCE_FLAG_NONE,
@@ -1485,7 +1492,7 @@ mod tests {
                 let result = std::slice::from_raw_parts(ptr.cast::<u8>(), total as usize);
                 for y in 0..rows as usize {
                     let off = y * pitch;
-                    assert_eq!(&result[off..off+4096], &changed_expected[off..off+4096]);
+                    assert_eq!(&result[off..off+width as usize*4], &changed_expected[off..off+width as usize*4]);
                 }
                 readback.Unmap(0,None);
             }
