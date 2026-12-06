@@ -2765,6 +2765,10 @@ mod tests {
     }
 
     fn position_first_fixture_with_texture(prim: u32, work: usize, wave64: bool, texture: bool) -> HostShader {
+        position_first_fixture_depth(prim,work,wave64,texture,0)
+    }
+
+    fn position_first_fixture_depth(prim: u32, work: usize, wave64: bool, texture: bool, depth_case: u32) -> HostShader {
         let mut words = Vec::new();
         if texture {
             words.extend([0xBE82_0308u32,0xBE83_0380,0xF40C_0201,0xFA00_0000,
@@ -2782,7 +2786,22 @@ mod tests {
             0x0608_08F3,
             0x100A_06FF, 2.0f32.to_bits(),
             0x060A_0AF3,
-            0x7E0C_02F0, 0x7E0E_02F2,
+        ]);
+        if depth_case == 0 {
+            words.push(0x7E0C_02F0);
+        } else if depth_case == 3 {
+            // z = x bit - 0.5: partly visible triangle crosses the near plane.
+            words.extend([0x060C_04FF,(-0.5f32).to_bits()]);
+        } else {
+            let z = match depth_case {
+                1 => -0.5f32, 2 => 1.5, 4 => 0.0, 5 => 1.0,
+                6 => f32::NAN, 7 => f32::INFINITY, _ => 0.5,
+            };
+            words.extend([0x7E0C_02FF,z.to_bits()]);
+        }
+        if depth_case == 8 { words.extend([0x7E0E_02FF,(-1.0f32).to_bits()]); }
+        else { words.push(0x7E0E_02F2); }
+        words.extend([
             0x7E12_02FF, prim,
             0xF800_0941, 0x0000_0009, // primitive
             0xF800_08CF, 0x0706_0504, // position
@@ -2903,6 +2922,68 @@ mod tests {
                 assert_ne!(dxil[0],dxil[1]);
                 assert_eq!(images[0],images[1]);
                 println!("POSITION_FIRST_RENDER_EXACT wave64={wave64} case={case}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "strict homogeneous depth clip position-first oracle"]
+    fn position_first_clip_exact() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_MESH;
+        use super::bitcode::{Attr, Term};
+        let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP");
+        let mut validator=super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref()).unwrap();
+        // Independently consume the real varying, not a constant pixel stub.
+        let mut s = Shader::new(true);
+        s.inputs.push(SigElement {name:"TEXCOORD".into(),index:0,kind:0,comp:9,
+            interp:2,row:Some(0),col:0,cols:4,usage:15,half:false});
+        s.outputs.push(SigElement {name:"SV_Target".into(),index:0,kind:16,comp:9,
+            interp:0,row:Some(0),col:0,cols:4,usage:15,half:false});
+        for col in 0..4 {
+            let args = [s.m.i32(0),s.m.i32(0),s.m.i8(col),s.m.undef(s.t.i32)];
+            let v = s.op(s.entry,"loadInput.f32",Attr::ReadNone,s.t.f32,4,&args);
+            let args = [s.m.i32(0),s.m.i32(0),s.m.i8(col),v];
+            s.op(s.entry,"storeOutput.f32",Attr::NoUnwind,s.t.void,5,&args);
+        }
+        s.m.terminate(s.entry,Term::Ret);
+        let mut ps=s.finish();
+        validator.validate(&mut ps).unwrap();
+
+        for wave64 in [false,true] {
+            for depth_case in 0..=8 {
+                let mut images=Vec::new();
+                let mut shaders=Vec::new();
+                for on in [false,true] {
+                    let old=super::TEST_MESH_POSITION_FIRST.replace(Some(true));
+                    let scope=super::MESH_CLIP_SCOPE.replace((on,false));
+                    let mut ms=position_first_fixture_depth(TRIANGLE,48,wave64,false,depth_case);
+                    assert_eq!(super::MESH_CLIP_SCOPE.replace(scope).1,on);
+                    super::TEST_MESH_POSITION_FIRST.set(old);
+                    validator.validate(&mut ms.dxil).unwrap();
+                    let root=host.root_signature_for(&[(&ms,D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                    let pso=host.mesh_pipeline_with(&root,&ms.dxil,&ps).unwrap();
+                    let image=host.draw(&root,&pso,&Draw {
+                        roots:vec![(0,Root::Constants(vec![0]))], textures:&[],samplers:&[],
+                        vertices:&[],stride:0,size:(16,16),mesh_groups:1,
+                    }).unwrap();
+                    if matches!(depth_case,1|2) {
+                        assert!(image.iter().all(|p| *p==[0.0;4]),"outside plane");
+                    } else if matches!(depth_case,0|4|5) {
+                        assert!(image.iter().all(|p| p[0]>=48.0),"fully visible");
+                    } else if depth_case==3 {
+                        let lit=image.iter().filter(|p| p[0]>=48.0).count();
+                        assert!(lit>0 && lit<256,"crossing triangle must be partly visible: {lit}");
+                    }
+                    images.push(image.into_iter().map(|p|p.map(f32::to_bits)).collect::<Vec<_>>());
+                    shaders.push(ms.dxil);
+                }
+                assert_ne!(shaders[0],shaders[1]);
+                assert_eq!(images[0],images[1],"depth_case={depth_case} wave64={wave64}");
+                println!("POSITION_FIRST_CLIP_EXACT wave64={wave64} case={depth_case}");
             }
         }
     }
