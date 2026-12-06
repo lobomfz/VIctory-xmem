@@ -224,6 +224,19 @@ pub fn uniform_guest_loads() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_GUEST_LOADS").is_some_and(|v| v == "1"))
     }
 
+/// Fold the literal all-ones Wave32 mesh lane count.
+pub fn mesh_lane_count() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_LANE_COUNT.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_MESH_LANE_COUNT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MESH_LANE_COUNT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Group consecutive guest loads only where their page and guard are proven.
 pub fn cluster_guest_loads() -> bool {
     #[cfg(test)]
@@ -2727,6 +2740,59 @@ mod tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
         let io = io::raise(&p, &native)?;
         emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "strict mesh lane count export and rendering"]
+    fn mesh_lane_count_exact() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+            D3D12_MESH_SHADER_TIER_NOT_SUPPORTED, D3D12_SHADER_VISIBILITY_MESH,
+        };
+        let out = std::path::PathBuf::from(std::env::var_os("VICTORY_NGG_EXPORT").expect("export path"));
+        std::fs::create_dir_all(&out).unwrap();
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ).expect("strict DXIL validator");
+        let mut ps = constant_color();
+        validator.validate(&mut ps).unwrap();
+        std::fs::write(out.join("pixel.dxil"), &ps).unwrap();
+        let host = Host::new(true).expect("WARP adapter");
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let capable = unsafe { host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut options).cast(), size_of_val(&options) as u32
+        ) }.is_ok() && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+        for (case, prim) in [("plain", TRIANGLE), ("edge", TRIANGLE | EDGE_FLAGS), ("cull", TRIANGLE | CULL)] {
+            let shaders = [false,true].map(|enabled| {
+                let old = super::TEST_MESH_LANE_COUNT.replace(Some(enabled));
+                let mut ms = triangle_mesh(prim).unwrap();
+                super::TEST_MESH_LANE_COUNT.set(old);
+                validator.validate(&mut ms.dxil).unwrap();
+                std::fs::write(out.join(format!("{case}-{}.dxil", u8::from(enabled))), &ms.dxil).unwrap();
+                ms
+            });
+            assert_ne!(shaders[0].dxil, shaders[1].dxil, "optimization must activate");
+            println!("MESH_LANE_COUNT_DISTINCT case={case}");
+            if !capable { continue; }
+            let mut images = Vec::new();
+            for ms in &shaders {
+                let root = host.root_signature_for(&[(ms, D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                let pso = host.mesh_pipeline_with(&root, &ms.dxil, &ps).unwrap();
+                let texels = host.draw(&root,&pso,&Draw {
+                    roots:vec![(0,Root::Constants(vec![0]))],textures:&[],samplers:&[],
+                    vertices:&[],stride:0,size:(16,16),mesh_groups:1,
+                }).unwrap();
+                if case == "cull" { assert!(texels.iter().all(|t|t[3]==0.0)); }
+                else { assert!(texels.iter().all(|t| *t==[1.0,0.5,0.25,1.0])); }
+                images.push(texels);
+            }
+            assert_eq!(images[0],images[1]);
+            println!("MESH_LANE_COUNT_RENDER_EXACT case={case}");
+        }
+        println!("MESH_LANE_COUNT_RENDER_CAPABLE {capable}");
     }
 
     /// A primitive export's corners are 9-bit indices: the edge flag above
