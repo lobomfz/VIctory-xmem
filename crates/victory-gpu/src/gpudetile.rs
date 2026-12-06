@@ -418,12 +418,64 @@ fn staging_charge(source: u64, linear: u64) -> Option<u64> {
     aligned(source)?.checked_add(aligned(linear)?)
 }
 
-pub(crate) struct Prepared {
+// The idle pool is part of the existing 256 MiB budget. Only the last
+// Prepared owner can return a pair, after all recorded executions retire.
+struct Allocation {
     source: ID3D12Resource,
+    mapped: usize,
     linear: ID3D12Resource,
+    source_bytes: u64,
+    linear_bytes: u64,
+    budget: BudgetLease<'static>,
+}
+static IDLE: std::sync::Mutex<Vec<Allocation>> = std::sync::Mutex::new(Vec::new());
+static REUSED: AtomicU64 = AtomicU64::new(0);
+
+fn reuse_allocations() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_DETILE_REUSE").is_some_and(|v| v=="1"))
+}
+
+fn take_allocation(source_bytes:u64, linear_bytes:u64) -> Option<Allocation> {
+    if reuse_allocations() {
+        if let Ok(mut pool)=IDLE.try_lock() {
+            if let Some(i)=pool.iter().position(|a|a.source_bytes==source_bytes && a.linear_bytes==linear_bytes) {
+                REUSED.fetch_add(1,Ordering::Relaxed);
+                return Some(pool.swap_remove(i));
+            }
+        }
+    }
+    let charge=staging_charge(source_bytes,linear_bytes)?;
+    let budget=BudgetLease::reserve(&STAGING_LIVE,charge,STAGING_BUDGET).or_else(|| {
+        // Evict only idle owners on budget pressure; never wait for a live flight.
+        if reuse_allocations() {
+            let retired=IDLE.try_lock().ok().map(|mut p|std::mem::take(&mut *p));
+            drop(retired);
+        }
+        BudgetLease::reserve(&STAGING_LIVE,charge,STAGING_BUDGET)
+    })?;
+    let host=crate::host::host()?;
+    let (source,ptr)=host.upload_buffer(source_bytes)?;
+    let linear=host.uav_buffer(linear_bytes)?;
+    Some(Allocation{source,mapped:ptr as usize,linear,source_bytes,linear_bytes,budget})
+}
+
+pub(crate) struct Prepared {
+    allocation: Option<Allocation>,
     constants: DispatchConsts,
     pipeline: &'static DetilerPipeline,
-    _budget: BudgetLease<'static>,
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        let Some(a)=self.allocation.take() else {return;};
+        if reuse_allocations() && let Ok(mut pool)=IDLE.try_lock() {
+            let retained:u64=pool.iter().map(|a|a.budget.bytes).sum();
+            if pool.len()<2 && retained.saturating_add(a.budget.bytes)<=32<<20 {
+                pool.push(a);
+            }
+        }
+    }
 }
 
 pub(crate) fn enabled() -> bool {
@@ -497,12 +549,10 @@ impl Prepared {
         let host = crate::host::host()?;
         static PIPELINE: OnceLock<Option<DetilerPipeline>> = OnceLock::new();
         let pipeline = PIPELINE.get_or_init(|| DetilerPipeline::new(&host.device).ok()).as_ref()?;
-        let budget = BudgetLease::reserve(&STAGING_LIVE, staging_charge(layout.size, bytes)?, STAGING_BUDGET)?;
-        let (source, ptr) = host.upload_buffer(layout.size)?;
-        let linear = host.uav_buffer(bytes)?;
-        // SAFETY: immutable source copy, checked length, private upload allocation.
-        unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), ptr, layout.size as usize) };
-        Some(Self { source, linear, constants, pipeline, _budget: budget })
+        let allocation=take_allocation(layout.size,bytes)?;
+        // SAFETY: exclusively owned allocation, all previous GPU users retired.
+        unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), allocation.mapped as *mut u8, layout.size as usize) };
+        Some(Self { allocation:Some(allocation), constants, pipeline })
     }
 
     pub(crate) fn keep(self: &Arc<Self>, list: &crate::host::HostList) {
@@ -512,25 +562,27 @@ impl Prepared {
     /// The prelude owns this compute state. Return the linear buffer in
     /// COPY_SOURCE; the caller copies the texture and restores COMMON.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) -> &ID3D12Resource {
+        let allocation=self.allocation.as_ref().unwrap();
         let c = &self.constants;
         let (x,y,z) = c.groups();
         // SAFETY: prelude is open, snapshot and UAV retained through its flight.
         unsafe {
-            list.ResourceBarrier(&[transition(&self.linear, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.ResourceBarrier(&[transition(&allocation.linear, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             list.SetComputeRootSignature(&self.pipeline.root);
             list.SetPipelineState(&self.pipeline.pso);
             list.SetComputeRoot32BitConstants(0, 16, std::ptr::from_ref(c).cast(), 0);
-            list.SetComputeRootShaderResourceView(1, self.source.GetGPUVirtualAddress());
-            list.SetComputeRootUnorderedAccessView(2, self.linear.GetGPUVirtualAddress());
+            list.SetComputeRootShaderResourceView(1, allocation.source.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, allocation.linear.GetGPUVirtualAddress());
             list.Dispatch(x,y,z);
-            list.ResourceBarrier(&[transition(&self.linear, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.ResourceBarrier(&[transition(&allocation.linear, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         }
-        &self.linear
+        &allocation.linear
     }
 
     pub(crate) fn finish(&self, list: &ID3D12GraphicsCommandList) {
+        let allocation=self.allocation.as_ref().unwrap();
         // SAFETY: matching record and copy, before any future reuse.
-        unsafe { list.ResourceBarrier(&[transition(&self.linear, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]) };
+        unsafe { list.ResourceBarrier(&[transition(&allocation.linear, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]) };
     }
 }
 
@@ -1424,11 +1476,23 @@ mod tests {
                 readback.Unmap(0,None);
             }
             list.reset();
-            assert_eq!(STAGING_LIVE.load(Ordering::Acquire), 0, "reset releases snapshot budget");
+            if !reuse_allocations() { assert_eq!(STAGING_LIVE.load(Ordering::Acquire), 0, "reset releases snapshot budget"); }
             (prep_ns, elapsed_ns)
         };
         // WARP diagnostic correctness only; do not re-time the known slow GPU route.
         if !physical { run(1); }
+        if !physical && reuse_allocations() {
+            let before=REUSED.load(Ordering::Relaxed);
+            run(1);
+            assert_eq!(REUSED.load(Ordering::Relaxed)-before,1);
+            let idle=std::mem::take(&mut *IDLE.lock().unwrap());
+            assert_eq!(idle.len(),1);
+            assert!(STAGING_LIVE.load(Ordering::Acquire)>0);
+            drop(idle);
+            assert_eq!(STAGING_LIVE.load(Ordering::Acquire),0);
+            println!("GPU_DETILE_REUSE_EXACT reused=1 oracle=exact");
+            return;
+        }
         run(0); run(2);
         for block in 0..8 {
             let order = if block % 2 == 0 { [0,2,2,0] } else { [2,0,0,2] };
