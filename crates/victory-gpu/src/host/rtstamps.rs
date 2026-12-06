@@ -329,3 +329,181 @@ pub(crate) fn line(frames: f64) {
     sums.kinds.clear();
     sums.lost = 0;
 }
+
+
+// Mesh timestamps use a separate pool. A slot belongs to a recording until
+// its final fence/reset, not to an arbitrary number of elapsed frames.
+static MESH_RING: std::sync::OnceLock<Option<Ring>> = std::sync::OnceLock::new();
+const MESH_PAIRS: usize = 8192;
+const MESH_KEYS: usize = 4096;
+
+#[derive(Default)]
+struct MeshCosts {
+    next: usize,
+    free: Vec<usize>,
+    totals: HashMap<String, (u64, u64, u64, u64)>,
+    full: u64,
+    repeated: u64,
+    abandoned: u64,
+    invalid: u64,
+    key_overflow: u64,
+}
+
+static MESH_COSTS: std::sync::OnceLock<Mutex<MeshCosts>> = std::sync::OnceLock::new();
+
+fn mesh_costs() -> &'static Mutex<MeshCosts> {
+    MESH_COSTS.get_or_init(|| Mutex::new(MeshCosts::default()))
+}
+
+impl MeshCosts {
+    fn reserve(&mut self) -> Option<usize> {
+        if let Some(pair) = self.free.pop() {
+            return Some(pair);
+        }
+        if self.next == MESH_PAIRS {
+            self.full += 1;
+            return None;
+        }
+        let pair = self.next;
+        self.next += 1;
+        Some(pair)
+    }
+}
+
+pub(crate) fn mesh_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_COSTS").is_some_and(|v| v == "1"))
+}
+
+pub(crate) struct MeshStamp {
+    ring: &'static Ring,
+    pair: usize,
+    key: String,
+    indirect: bool,
+    requested: u32,
+    completed: AtomicU64,
+}
+
+impl MeshStamp {
+    fn complete(&self) { self.completed.fetch_add(1, Relaxed); }
+}
+
+impl Drop for MeshStamp {
+    fn drop(&mut self) {
+        let mut costs = mesh_costs().lock().unwrap_or_else(|e| e.into_inner());
+        match self.completed.load(Relaxed) {
+            0 => costs.abandoned += 1,
+            1 => {
+                // The callback owns this lease through the last execution.
+                // Read only when the recording is retired, never by frame age.
+                let (start, end) = unsafe {
+                    let at = (self.ring.data as *const u64).add(2 * self.pair);
+                    (at.read_volatile(), at.add(1).read_volatile())
+                };
+                if start == 0 || end < start {
+                    costs.invalid += 1;
+                } else if costs.totals.len() < MESH_KEYS || costs.totals.contains_key(&self.key) {
+                    let entry = costs.totals.entry(std::mem::take(&mut self.key)).or_default();
+                    entry.0 += 1;
+                    entry.1 = entry.1.saturating_add(end - start);
+                    entry.2 += u64::from(self.indirect);
+                    entry.3 = entry.3.saturating_add(u64::from(self.requested));
+                } else {
+                    costs.key_overflow += 1;
+                }
+            }
+            // Multiple executions reuse the same query destinations. Their
+            // individual intervals cannot be recovered from this recording.
+            _ => costs.repeated += 1,
+        }
+        costs.free.push(self.pair);
+    }
+}
+
+pub(crate) fn mesh_before(
+    list: &super::HostList,
+    pipeline: &str,
+    shaders: &str,
+    indirect: bool,
+    requested: u32,
+) -> Option<MeshStamp> {
+    if !mesh_on() {
+        return None;
+    }
+    let ring = MESH_RING.get_or_init(|| super::host()?.make_rt_ring().ok()).as_ref()?;
+    let pair = mesh_costs().lock().unwrap_or_else(|e| e.into_inner()).reserve()?;
+    // The pair is not reused until its old recording has been released.
+    unsafe {
+        let at = (ring.data as *mut u64).add(2 * pair);
+        at.write_volatile(0);
+        at.add(1).write_volatile(0);
+        list.list.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * pair as u32);
+    }
+    Some(MeshStamp {
+        ring,
+        pair,
+        key: format!("{pipeline} {shaders}"),
+        indirect,
+        requested,
+        completed: AtomicU64::new(0),
+    })
+}
+
+pub(crate) fn mesh_after(list: &super::HostList, stamp: Option<MeshStamp>) {
+    let Some(stamp) = stamp else { return };
+    unsafe {
+        list.list.EndQuery(&stamp.ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * stamp.pair as u32 + 1);
+        list.list.ResolveQueryData(
+            &stamp.ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * stamp.pair as u32,
+            2, &stamp.ring.back, 16 * stamp.pair as u64,
+        );
+    }
+    // The list keeps the closure (and therefore the slot) until reset/drop.
+    list.after_gpu(move || stamp.complete());
+}
+
+pub(crate) fn mesh_line() {
+    let Some(ring) = MESH_RING.get().and_then(Option::as_ref) else { return };
+    let mut costs = mesh_costs().lock().unwrap_or_else(|e| e.into_inner());
+    let mut top: Vec<_> = costs.totals.drain().collect();
+    if top.is_empty() && costs.full == 0 && costs.repeated == 0 && costs.abandoned == 0 && costs.invalid == 0 {
+        return;
+    }
+    let total: u64 = top.iter().map(|(_, (_, ticks, _, _))| *ticks).sum();
+    top.sort_unstable_by_key(|(_, (_, ticks, _, _))| std::cmp::Reverse(*ticks));
+    tracing::info!(
+        retired_gpu_ms = total as f64 / ring.ticks_per_ms,
+        pipelines = top.len(), pool_full = costs.full, repeated = costs.repeated,
+        abandoned = costs.abandoned, invalid = costs.invalid, key_overflow = costs.key_overflow,
+        "mesh cost profile: retired single-execution recordings; aggregate GPU intervals, not frame time"
+    );
+    for (rank, (key, (calls, ticks, indirect, requested))) in top.into_iter().take(50).enumerate() {
+        tracing::info!(
+            rank = rank + 1, pipeline = %key, calls, indirect, requested,
+            gpu_ms = ticks as f64 / ring.ticks_per_ms,
+            "mesh cost profile"
+        );
+    }
+    costs.full = 0;
+    costs.repeated = 0;
+    costs.abandoned = 0;
+    costs.invalid = 0;
+    costs.key_overflow = 0;
+}
+
+#[cfg(test)]
+mod mesh_cost_tests {
+    use super::*;
+    #[test]
+    fn bounded_slot_pool_reuses_only_released_pairs() {
+        let mut costs = MeshCosts::default();
+        for pair in 0..MESH_PAIRS {
+            assert_eq!(costs.reserve(), Some(pair));
+        }
+        assert_eq!(costs.reserve(), None);
+        costs.free.push(23);
+        assert_eq!(costs.reserve(), Some(23));
+        assert_eq!(costs.reserve(), None);
+        assert_eq!(costs.full, 2);
+    }
+}
