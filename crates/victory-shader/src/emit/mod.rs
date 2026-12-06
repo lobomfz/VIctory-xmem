@@ -2751,7 +2751,7 @@ mod tests {
     fn position_first_fixture_with_texture(prim: u32, work: usize, wave64: bool, texture: bool) -> HostShader {
         let mut words = Vec::new();
         if texture {
-            words.extend([0xBE82_0300u32,0xBE83_0380,0xF40C_0201,0xFA00_0000,
+            words.extend([0xBE82_0308u32,0xBE83_0380,0xF40C_0201,0xFA00_0000,
                 0x7E00_0280,0x7E02_0280,0xF000_1F08,0x0002_0B00]);
         }
         words.extend([
