@@ -3065,6 +3065,13 @@ mod tests {
         let mut comparable=shaders[1].clone();
         comparable.dxil.clone_from(&shaders[0].dxil);
         assert_eq!(comparable,shaders[0]);
+        if let Some(dir)=std::env::var_os("VICTORY_EARLY_EXPORT").map(std::path::PathBuf::from) {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("mesh.dxil"),&ms.dxil).unwrap();
+            for (i,ps) in shaders.iter().enumerate() {
+                std::fs::write(dir.join(format!("buffer-{i}.dxil")),&ps.dxil).unwrap();
+            }
+        }
         let depth=D3D12_DEPTH_STENCIL_DESC {
             DepthEnable:true.into(),DepthWriteMask:D3D12_DEPTH_WRITE_MASK_ZERO,
             DepthFunc:D3D12_COMPARISON_FUNC_LESS,StencilEnable:false.into(),..Default::default()

@@ -827,15 +827,7 @@ impl HostPipeline {
             // Read-only depth, no stencil or coverage changes: early rejection,
             // not early depth/stencil writes.
             static EARLY_REJECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let early = if *EARLY_REJECT.get_or_init(|| std::env::var_os("VICTORY_EARLY_REJECT").is_some_and(|v| v == "1"))
-                && g.depth.DepthEnable.as_bool()
-                && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
-                && !g.depth.StencilEnable.as_bool()
-                && !g.depth_bounds
-                && g.depth_format != DXGI_FORMAT_UNKNOWN
-                && g.samples.Count == 1
-                && g.sample_mask == u32::MAX
-                && !g.blend.AlphaToCoverageEnable.as_bool()
+            let early = if early_reject_pso(*EARLY_REJECT.get_or_init(|| std::env::var_os("VICTORY_EARLY_REJECT").is_some_and(|v| v == "1")), g)
             {
                 stages.get(1).and_then(|(s, _)| s.early_reject_variant())
             } else {
@@ -1204,6 +1196,21 @@ fn graphics_depth_bounds_pipeline(
 /// "already exists"). The translation makes triangle mesh shaders only
 /// (`mesh_prologue` refuses others), and the debug layer wants the two to
 /// agree (1323).
+// Keep the gate shared with the production PSO refusal tests.
+fn early_reject_pso(enabled: bool, g: &GraphicsState) -> bool {
+    enabled
+        && g.depth.DepthEnable.as_bool()
+        && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
+        && g.depth.DepthFunc != D3D12_COMPARISON_FUNC_ALWAYS
+        && !g.depth.StencilEnable.as_bool()
+        && !g.depth_bounds
+        && matches!(g.depth_format, DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_D24_UNORM_S8_UINT |
+            DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+        && g.samples.Count == 1
+        && g.sample_mask == u32::MAX
+        && !g.blend.AlphaToCoverageEnable.as_bool()
+}
+
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -1448,6 +1455,72 @@ mod tests {
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"
         );
+    }
+
+    #[test]
+    fn early_reject_production_pso_controls() {
+        let admitted = || {
+            let mut g = GraphicsState::default();
+            g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            g.depth_format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+            g
+        };
+        let g=admitted();
+        assert!(early_reject_pso(true,&g));
+        assert!(!early_reject_pso(false,&g));
+        let controls: [fn(&mut GraphicsState);10] = [
+            |g| g.depth.DepthEnable=false.into(),
+            |g| g.depth.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ALL,
+            |g| g.depth.StencilEnable=true.into(),
+            |g| g.depth_bounds=true,
+            |g| g.depth_format=DXGI_FORMAT_UNKNOWN,
+            |g| g.depth_format=DXGI_FORMAT_R8G8B8A8_UNORM,
+            |g| g.samples.Count=4,
+            |g| g.sample_mask=0x1,
+            |g| g.blend.AlphaToCoverageEnable=true.into(),
+            |g| g.depth.DepthFunc=D3D12_COMPARISON_FUNC_ALWAYS,
+        ];
+        for (i,control) in controls.into_iter().enumerate() {
+            let mut g=admitted();
+            control(&mut g);
+            assert!(!early_reject_pso(true,&g),"unsafe or redundant PSO {i}");
+        }
+        let state=g.describe();
+        let base=super::super::library::name("mesh triangles",b"root",&[b"mesh",b"base"],&state);
+        let variant=super::super::library::name("mesh triangles",b"root",&[b"mesh",b"early"],&state);
+        assert_ne!(base,variant);
+        assert_eq!(base,super::super::library::name("mesh triangles",b"root",&[b"mesh",b"base"],&state));
+        println!("EARLY_REJECT_PSO_GATE admitted=1 refused=11 distinct_cache=1 oracle=exact");
+    }
+
+    #[test]
+    #[ignore = "requires WARP and SDK dxc"]
+    fn early_reject_native_pso_identity() {
+        let host=host().expect("native host");
+        assert!(host.mesh_shaders());
+        let dxc=dxc().expect("SDK dxc");
+        let dir=tempfile::tempdir().unwrap();
+        let ms=compile(&dxc,dir.path(),MS,"ms_6_5");
+        let base=compile(&dxc,dir.path(),PS,"ps_6_5");
+        let early=compile(&dxc,dir.path(),"[earlydepthstencil] float4 main() : SV_Target { return 1; }","ps_6_5");
+        assert_ne!(base,early);
+        let (root,root_blob)=root_signature(&host.device,&[],&[],false).unwrap();
+        let mut g=GraphicsState::default();
+        g.depth.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
+        g.depth_format=DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        g.targets.NumRenderTargets=1;
+        g.targets.RTFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert!(early_reject_pso(true,&g));
+        let name=|ps:&[u8]| super::super::library::name("mesh triangles",&root_blob,&[&ms,ps],&g.describe());
+        let a=name(&base);let b=name(&early);
+        assert_ne!(a,b);
+        mesh_pipeline(&host.device,&root,code(&ms),code(&base),&g,false,&a).expect("baseline");
+        mesh_pipeline(&host.device,&root,code(&ms),code(&early),&g,false,&b).expect("early");
+        let loaded=super::super::library::LOADED.load(Ordering::Relaxed);
+        mesh_pipeline(&host.device,&root,code(&ms),code(&base),&g,false,&a).expect("baseline reload");
+        mesh_pipeline(&host.device,&root,code(&ms),code(&early),&g,false,&b).expect("early reload");
+        assert!(super::super::library::LOADED.load(Ordering::Relaxed)>=loaded+2);
+        println!("EARLY_REJECT_NATIVE_PSO distinct=2 reload=2 oracle=exact");
     }
 
     fn targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {

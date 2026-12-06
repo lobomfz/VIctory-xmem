@@ -1,7 +1,7 @@
-name: BTD conservative early rejection
+name: Conservative early rejection
 on:
   push:
-    branches: ['btd/dr9-early-reject-20261206']
+    branches: ['up/btd-early-reject-20261206']
 jobs:
   shader:
     runs-on: ubuntu-latest
@@ -16,6 +16,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked -p victory-gpu --lib early_reject_production_pso_controls -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib early_reject_native_pso_identity -- --ignored --nocapture --test-threads=1
+        env:
+          VICTORY_D3D12_WARP: '1'
       - shell: bash
         run: |
           set -euo pipefail
@@ -24,6 +28,7 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
+          export VICTORY_EARLY_EXPORT="$(cygpath -w "$PWD/offline-export")"
           cargo test --locked -p victory-shader --lib early_reject_buffer_profile_exact -- --ignored --nocapture --test-threads=1 | tee buffer.log
           test "$(grep -c 'EARLY_REJECT_BUFFER_EXACT split=' buffer.log)" = 12
       - uses: actions/upload-artifact@v4
@@ -33,3 +38,4 @@ jobs:
           path: |
             exact.log
             buffer.log
+            offline-export/
