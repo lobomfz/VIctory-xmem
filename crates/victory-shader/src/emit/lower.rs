@@ -757,6 +757,8 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Separate live-vertex flags for the admitted position-first family.
     mesh_live: bool,
+    /// A wave-reduced live mask for groups exporting at most 32 vertices.
+    mesh_live_mask: bool,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
@@ -2827,6 +2829,7 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             mesh_live: false,
+            mesh_live_mask: false,
             no_barrier,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -3532,7 +3535,10 @@ impl<'a> Lower<'a> {
         } else { None };
         if position_plan.is_some() {
             self.mesh_live = true;
-            self.s.lds_dwords = self.s.threads.expect("mesh")[0];
+            self.mesh_live_mask = self.s.mesh.is_some_and(|m| m.max_vertices <= 32);
+            self.s.lds_dwords = if self.mesh_live_mask { 1 } else {
+                self.s.threads.expect("mesh")[0]
+            };
         }
         self.cur = self.s.entry;
         self.inputs()?;
@@ -3547,13 +3553,22 @@ impl<'a> Lower<'a> {
                 let flat = self.mesh_thread();
                 let c = self.cur;
                 let lds = self.s.lds();
-                let ptr = self.s.m.element(c, lds, flat);
                 let zero = self.s.m.i32(0);
                 let one = self.s.m.i32(1);
                 let first = self.s.m.cmp(c, pred::EQ, flat, zero);
-                let value = self.s.m.select(c, first, one, zero);
-                self.s.m.store(c, ptr, value);
-                self.group_sync(c);
+                if self.mesh_live_mask {
+                    // Only one thread initializes the shared bitset.
+                    let init = self.begin_guarded(Some(first));
+                    let c = self.cur;
+                    let ptr = self.s.m.element(c, lds, zero);
+                    self.s.m.store(c, ptr, one);
+                    self.end_guarded(init, &[]);
+                } else {
+                    let ptr = self.s.m.element(c, lds, flat);
+                    let value = self.s.m.select(c, first, one, zero);
+                    self.s.m.store(c, ptr, value);
+                }
+                self.group_sync(self.cur);
             }
             self.block[order[0]] = Some(self.cur);
         }
@@ -3593,10 +3608,24 @@ impl<'a> Lower<'a> {
                 let c = self.cur;
                 let flat = self.mesh_thread();
                 let lds = self.s.lds();
-                let ptr = self.s.m.element(c, lds, flat);
-                let live = self.s.m.load(c, ptr);
                 let zero = self.s.m.i32(0);
-                let live = self.s.m.cmp(c, pred::NE, live, zero);
+                let live = if self.mesh_live_mask {
+                    let ptr = self.s.m.element(c, lds, zero);
+                    let bits = self.s.m.load(c, ptr);
+                    let mask = self.s.m.i32(31);
+                    let bit = self.s.m.bin(c, Bin::And, flat, mask);
+                    let one = self.s.m.i32(1);
+                    let bit = self.s.m.bin(c, Bin::Shl, one, bit);
+                    let hit = self.s.m.bin(c, Bin::And, bits, bit);
+                    let hit = self.s.m.cmp(c, pred::NE, hit, zero);
+                    let count = self.s.m.i32(self.s.mesh.expect("mesh").max_vertices);
+                    let inside = self.s.m.cmp(c, pred::IULT, flat, count);
+                    self.s.m.bin(c, Bin::And, hit, inside)
+                } else {
+                    let ptr = self.s.m.element(c, lds, flat);
+                    let live = self.s.m.load(c, ptr);
+                    self.s.m.cmp(c, pred::NE, live, zero)
+                };
                 let guard = self.begin_guarded(Some(live));
                 for &i in &plan.late { self.inst(b, i)?; }
                 self.end_guarded(guard, &[]);
@@ -18817,9 +18846,29 @@ impl<'a> Lower<'a> {
             let c = self.cur;
             let lds = self.s.lds();
             let one = self.s.m.i32(1);
-            for index in indices {
-                let ptr = self.s.m.element(c, lds, index);
-                self.s.m.atomic(c, Rmw::Or, ptr, one);
+            if self.mesh_live_mask {
+                // All admitted indices are below 32. Combine corners and
+                // active lanes before touching shared memory. One atomic per
+                // participating host wave, including split guest waves.
+                let mut bits = z;
+                for index in indices {
+                    let bit = self.s.m.bin(c, Bin::Shl, one, index);
+                    bits = self.s.m.bin(c, Bin::Or, bits, bit);
+                }
+                self.s.flags |= flags::WAVE_OPS;
+                let op = self.s.m.i8(1);
+                let bits = self.s.op(c, "waveActiveBit.i32", Attr::NoUnwind, self.s.t.i32, 120, &[bits, op]);
+                let leader = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
+                let leader_guard = self.begin_guarded(Some(leader));
+                let c = self.cur;
+                let ptr = self.s.m.element(c, lds, z);
+                self.s.m.atomic(c, Rmw::Or, ptr, bits);
+                self.end_guarded(leader_guard, &[]);
+            } else {
+                for index in indices {
+                    let ptr = self.s.m.element(c, lds, index);
+                    self.s.m.atomic(c, Rmw::Or, ptr, one);
+                }
             }
             self.end_guarded(mark, &[]);
         }
