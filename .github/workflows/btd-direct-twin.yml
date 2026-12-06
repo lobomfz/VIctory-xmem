@@ -1,0 +1,27 @@
+name: BTD direct twin texture graph
+on:
+  push:
+    branches: ['btd/phase13-direct-twin-copy-20261206']
+jobs:
+  exact:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p victory-gpu --features diagnostics --lib direct_twin_copy_exact -- --ignored --nocapture --test-threads=1 | tee twin.log
+          test "$(grep -c 'DIRECT_TWIN_EXACT format=' twin.log)" = 192
+          echo 'format,width,block,arm,mode,copy_ns,bytes,intermediate_bytes' > twin.csv
+          grep 'DIRECT_TWIN_EXACT format=' twin.log | sed -E 's/.*format=([0-9]+) width=([0-9]+) block=([0-9]+) arm=([0-9]+) mode=([0-9]+) copy_ns=([0-9]+) bytes=([0-9]+) intermediate_bytes=([0-9]+).*/\1,\2,\3,\4,\5,\6,\7,\8/' >> twin.csv
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: direct-twin-evidence
+          path: |
+            twin.log
+            twin.csv
