@@ -2682,6 +2682,10 @@ mod tests {
     }
 
     fn triangle_mesh_variant(prim: u32, reach: f32, wave64: bool, masked: bool) -> Result<HostShader, ShaderError> {
+        triangle_mesh_extended(prim, reach, wave64, masked, 32, 0)
+    }
+
+    fn triangle_mesh_extended(prim: u32, reach: f32, wave64: bool, masked: bool, threads: u32, extra: u8) -> Result<HostShader, ShaderError> {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
         let mut words = [
@@ -2708,16 +2712,28 @@ mod tests {
             0xBF81_0000, // s_endpgm
         ];
         if masked { words[1] = (words[1] & !0x1ff) | 159; } // inline 31, not all ones
+        let mut words = words.to_vec();
+        if extra == 1 {
+            // nonzero constant src1, low two lane bits are unchanged
+            words[1] = (words[1] & !(0x1ff << 9)) | (132 << 9);
+        } else if extra == 2 {
+            // lane-varying src1: add lane bit 2 to the lane count
+            words.splice(2..2, [0x3614_0284, 0xD765_0001, 0x0000_00C1 | (266 << 9)]);
+        } else if extra == 3 {
+            // execute a second count only on the first lane; restore EXEC
+            // before exports so the independently expected image is unchanged
+            words.splice(2..2, [0xBE97_037E, 0x7D84_0280, 0xBE95_3C6A, 0xD765_0001, 0x0001_00C1, 0xBEFE_0317]);
+        }
         let native = NativeProgram {
             stage: HwStage::Ms,
             wave64,
-            vgprs: 10,
+            vgprs: 11,
             layout: vec![],
             used: vec![],
             io: StageIo::Ms(crate::native::MeshIo {
                 outputs: vec![],
                 clip_cntl: 0,
-                threads: 32,
+                threads,
                 max_vertices: 32,
                 max_primitives: 32,
                 topology: 2,
@@ -2796,6 +2812,29 @@ mod tests {
             }
             assert_eq!(images[0],images[1]);
             println!("MESH_LANE_COUNT_RENDER_EXACT case={case}");
+        }
+        // Distinct live src1 values and EXEC masking, including a second
+        // guest wave. Every visible corner retains its original low lane bits.
+        for (case,threads,extra) in [("constant-add",32,1),("lane-add",32,2),("masked-exec",32,3),("two-guest-waves",64,2)] {
+            let pair = [false,true].map(|enabled| {
+                let old=super::TEST_MESH_LANE_COUNT.replace(Some(enabled));
+                let mut ms=triangle_mesh_extended(TRIANGLE,4.0,false,false,threads,extra).unwrap();
+                super::TEST_MESH_LANE_COUNT.set(old);
+                validator.validate(&mut ms.dxil).unwrap();
+                std::fs::write(out.join(format!("{case}-{}.dxil",u8::from(enabled))),&ms.dxil).unwrap();
+                ms
+            });
+            assert_ne!(pair[0].dxil,pair[1].dxil);
+            assert!(capable,"mesh execution required");
+            let images=pair.iter().map(|ms| {
+                let root=host.root_signature_for(&[(ms,D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                let pso=host.mesh_pipeline_with(&root,&ms.dxil,&ps).unwrap();
+                let image=host.draw(&root,&pso,&Draw{roots:vec![(0,Root::Constants(vec![0]))],textures:&[],samplers:&[],vertices:&[],stride:0,size:(16,16),mesh_groups:1}).unwrap();
+                assert!(image.iter().all(|t| *t==[1.0,0.5,0.25,1.0]));
+                image
+            }).collect::<Vec<_>>();
+            assert_eq!(images[0],images[1]);
+            println!("MESH_LANE_COUNT_EXTENDED_EXACT case={case}");
         }
         // Rejected guest-wave and non-all-ones mask cases must be byte-identical.
         for (wave64, masked) in [(true, false), (false, true)] {
