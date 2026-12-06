@@ -21,3 +21,18 @@ jobs:
           cargo test --locked --release -p victory-gpu --features diagnostics --lib gpudetile_production_prepared_copy_exact_and_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee detile.txt
           test "$(grep -c 'GPU_DETILE_PRODUCTION block=.*oracle=exact physical=false' detile.txt)" -eq 8
           grep -q 'test result: ok. 1 passed' detile.txt
+      - name: Retired allocation reuse, fresh snapshot exactness
+        shell: bash
+        env:
+          VICTORY_GPU_DETILE_REUSE: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib gpudetile_production_prepared_copy_exact_and_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee reuse.txt
+          grep -q 'GPU_DETILE_REUSE_EXACT reused=1 oracle=exact' reuse.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: detile-reuse
+          path: |
+            detile.txt
+            reuse.txt
