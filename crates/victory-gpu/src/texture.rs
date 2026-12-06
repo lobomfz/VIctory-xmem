@@ -371,7 +371,7 @@ type TwinPart = (
 struct Twin {
     from: u64,
     to: u64,
-    buffer: ID3D12Resource,
+    buffer: Option<ID3D12Resource>,
     parts: Vec<TwinPart>,
 }
 
@@ -473,7 +473,7 @@ impl LateView {
         for &i in &copy.parts {
             list.note_gpu_written(self.view.this(), Some(copy.twin.parts[i].2));
         }
-        list.keep(&copy.twin.buffer);
+        if let Some(buffer)=&copy.twin.buffer {list.keep(buffer);}
         host_written_view(self.view.this());
     }
 
@@ -556,7 +556,7 @@ pub(crate) fn twin_copy(
     for part in parts {
         list.note_gpu_written(placed, Some(part.2));
     }
-    list.keep(&twin.buffer);
+    if let Some(buffer)=&twin.buffer {list.keep(buffer);}
     host_written_view(placed);
     true
 }
@@ -595,9 +595,18 @@ fn record_twin_parts(
             SubresourceIndex: index,
         },
     };
+    // The title views intentionally alias in guest address space; they
+    // have separately committed host storage. Preserve the existing
+    // dependency/state transitions and written-subresource bookkeeping.
+    let Some(buffer)=&twin.buffer else {
+        for &&(from_sub,_,to_sub,_) in parts {
+            unsafe {list.CopyTextureRegion(&part(to,to_sub),0,0,0,&part(from,from_sub),None);}
+        }
+        return;
+    };
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&twin.buffer) },
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: *row,
@@ -612,16 +621,35 @@ fn record_twin_parts(
     // buffer holds every part's rows and rests in the common state between
     // copies, as in `alias`.
     unsafe {
-        list.ResourceBarrier(&[crate::host::transition(&twin.buffer, common, written)]);
+        list.ResourceBarrier(&[crate::host::transition(buffer, common, written)]);
         for &&(from_sub, ref of_written, _, _) in parts {
             list.CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, from_sub), None);
         }
-        list.ResourceBarrier(&[crate::host::transition(&twin.buffer, written, read)]);
+        list.ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
         for &&(_, _, to_sub, ref of_read) in parts {
             list.CopyTextureRegion(&part(to, to_sub), 0, 0, 0, &rows(of_read), None);
         }
-        list.ResourceBarrier(&[crate::host::transition(&twin.buffer, read, common)]);
+        list.ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }
+}
+
+/// Only identical single-plane typed 2D images with independently
+/// committed host memory. No typeless, depth/stencil, reserved, or pooled
+/// allocations; no format reinterpretation or mip-base differences.
+fn direct_twin_eligible(
+    from:&D3D12_RESOURCE_DESC,to:&D3D12_RESOURCE_DESC,
+    from_committed:bool,to_committed:bool,from_base:u32,to_base:u32,distinct:bool,
+)->bool {
+    from_committed && to_committed && distinct && from_base==to_base
+        && from.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && to.Dimension==from.Dimension && from.Format==to.Format
+        && matches!(from.Format.0,28|29|71|72|74|75|77|78|80|81|83|84|95|96|98|99)
+        && from.Width==to.Width && from.Height==to.Height
+        && from.DepthOrArraySize==to.DepthOrArraySize && from.MipLevels==to.MipLevels
+        && from.SampleDesc.Count==1 && to.SampleDesc.Count==1
+        && from.SampleDesc.Quality==0 && to.SampleDesc.Quality==0
+        && from.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0==0
+        && to.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0==0
 }
 
 /// The parts and the buffer of [`twin_copy`] for host copies `from` (of
@@ -709,13 +737,17 @@ fn twin_parts(
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
         }
     }
-    let buffer = host.uav_buffer(offset)?;
-    crate::host::name(&buffer, || {
-        format!(
-            "twin copy {}x{} f{} to f{}",
-            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-        )
-    });
+    static DIRECT:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    let direct=*DIRECT.get_or_init(||std::env::var_os("VICTORY_DIRECT_TWIN_COPY").is_some_and(|v|v=="1"))
+        && direct_twin_eligible(&of_from,&of_to,from.independently_committed,to.independently_committed,
+            from.base,to.base,from.texture.as_raw()!=to.texture.as_raw());
+    let buffer=if direct {None} else {
+        let buffer=host.uav_buffer(offset)?;
+        crate::host::name(&buffer, || {
+            format!("twin copy {}x{} f{} to f{}",of_from.Width,of_from.Height,of_from.Format.0,of_to.Format.0)
+        });
+        Some(buffer)
+    };
     tracing::info!(
         view = to.serial,
         texture = from.serial,
@@ -723,6 +755,7 @@ fn twin_parts(
         height = of_from.Height,
         parts,
         written_levels = from_levels,
+        direct,
         written_as = of_from.Format.0,
         read_as = of_to.Format.0,
         "a view placed over a texture the host copies into: the copies go into its texture too (VICTORY_PLACED_COPIED)"
