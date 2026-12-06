@@ -3568,6 +3568,25 @@ fn linear_texture_stream_exact() {
         let source:Vec<u8> = (0..size).map(|i| (i.wrapping_mul(73) ^ (i>>8)) as u8).collect();
         let (staging, data) = host.texture_staging(size as u64).unwrap();
         let (readback, out) = host.shared_buffer(size as u64).unwrap();
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width:u64::from(width), Height:height,
+            DepthOrArraySize:1, MipLevels:1, Format:DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc:windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count:1, Quality:0 },
+            Layout:D3D12_TEXTURE_LAYOUT_UNKNOWN, ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type:D3D12_HEAP_TYPE_DEFAULT, CreationNodeMask:1, VisibleNodeMask:1, ..Default::default() };
+        let mut texture:Option<ID3D12Resource>=None;
+        unsafe { host.device.CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,None,&mut texture).unwrap(); }
+        let texture=texture.unwrap();
+        let placed=|b:&ID3D12Resource|D3D12_TEXTURE_COPY_LOCATION{
+            pResource:unsafe{std::mem::transmute_copy(b)},Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:footprint},
+        };
+        let sub=D3D12_TEXTURE_COPY_LOCATION{
+            pResource:unsafe{std::mem::transmute_copy(&texture)},Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0},
+        };
         let mut scratch = vec![0u8;size];
         for block in 0..8 {
             let order = if block%2==0 {[0,1,1,0]} else {[1,0,0,1]};
@@ -3582,7 +3601,12 @@ fn linear_texture_stream_exact() {
                 }
                 let prep_ns = began.elapsed().as_nanos();
                 let list = host.new_list().unwrap();
-                unsafe { list.list.CopyBufferRegion(&readback,0,&staging,0,size as u64); }
+                unsafe {
+                    list.list.CopyTextureRegion(&sub,0,0,0,&placed(&staging),None);
+                    list.list.ResourceBarrier(&[crate::host::transition(&texture,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.list.CopyTextureRegion(&placed(&readback),0,0,0,&sub,None);
+                    list.list.ResourceBarrier(&[crate::host::transition(&texture,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST)]);
+                }
                 list.close();
                 host.execute(&[&list]);
                 drop(list);
