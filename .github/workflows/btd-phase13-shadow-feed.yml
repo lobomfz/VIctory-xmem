@@ -1,7 +1,7 @@
-name: BTD Phase 13 announced shadow copies
+name: Announced shadow copy validation
 on:
   push:
-    branches: ['btd/phase13-announced-shadow-feed-20261206']
+    branches: ['perf/phase13-announced-shadow-feed-20261206']
 jobs:
   exact:
     strategy:
@@ -21,4 +21,24 @@ jobs:
           set -o pipefail
           cargo test --locked -p victory-gpu --features diagnostics --lib announced_copy_production_readback -- --ignored --nocapture --test-threads=1 | tee exact.log
           grep -q 'ANNOUNCED_SHADOW_EXACT' exact.log
-      - run: cargo check -p victory-gpu --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --features diagnostics --lib announced_copy_overlapping_readback -- --ignored --nocapture --test-threads=1 2>&1 | tee overlap.log
+          test "$(grep -c 'ANNOUNCED_OVERLAP enabled=.*oracle=exact' overlap.log)" -eq 2
+      - if: matrix.enabled == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib announced_copy_paired_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee paired.log
+          test "$(grep -c 'ANNOUNCED_PAIRED shape=.*oracle=exact' paired.log)" -eq 96
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: announced-shadow-${{ matrix.enabled }}
+          path: |
+            exact.log
+            overlap.log
+            paired.log
+          if-no-files-found: warn
