@@ -88,7 +88,7 @@ impl Context {
             Ok(s)
         }
     }
-    fn run(&self, source: &[u8], plan: &[[u32;3]], bytes: usize) -> Result<Vec<u8>> {
+    fn run(&self, source: &[u8], plan: &[[u32;3]], bytes: usize, linear: &mut [u8], row: usize, pitch: usize) -> Result<()> {
         let d = self.device.as_ref().unwrap();
         unsafe {
             let src = Buffer::new(d,&self.memory,source.len())?;
@@ -122,7 +122,11 @@ impl Context {
             submission.sent=true;
             d.wait_for_fences(&[submission.fence],true,u64::MAX)?;
             submission.sent=false;
-            Ok(std::slice::from_raw_parts(dst.ptr,bytes).to_vec())
+            // publish only after successful completion, without a second output allocation
+            for (y,r) in std::slice::from_raw_parts(dst.ptr,bytes).chunks_exact(row).enumerate() {
+                linear[y*pitch..y*pitch+row].copy_from_slice(r);
+            }
+            Ok(())
         }
     }
 }
@@ -167,17 +171,23 @@ impl Drop for Submission<'_>{
     }
 }
 
-fn plan(layout:&Layout,mip:u32,slice:u32,tiled_len:usize,linear_len:usize,pitch:usize)->Option<(Vec<[u32;3]>,usize,usize)> {
+fn shape(layout:&Layout,mip:u32,slice:u32,tiled_len:usize,linear_len:usize,pitch:usize)->Option<(usize,usize)> {
     let d=&layout.desc;
+    let m=layout.mips.get(mip as usize)?;
     if d.dimension!=Dimension::Tex2d || d.samples!=1 || d.swizzle==Swizzle::LINEAR || d.swizzle.xor()
-        || d.element_bytes<4 || tiled_len>MAX_BYTES || tiled_len%4!=0 || tiled_len<layout.bytes_from(mip) as usize {
+        || d.element_bytes<4 || d.element_bytes%4!=0 || tiled_len>MAX_BYTES || tiled_len%4!=0 || tiled_len<layout.bytes_from(mip) as usize {
         return None;
     }
-    let m=layout.mips.get(mip as usize)?;
     if m.tail.is_some() || m.depth!=1 || slice>=layout.slices {return None;}
     let row=(m.width as usize).checked_mul(d.element_bytes as usize)?;
     let bytes=row.checked_mul(m.height as usize)?;
     if bytes==0 || bytes>MAX_BYTES || pitch<row || (m.height as usize-1).checked_mul(pitch)?.checked_add(row)?>linear_len {return None;}
+    Some((row,bytes))
+}
+
+fn plan(layout:&Layout,mip:u32,slice:u32,tiled_len:usize,row:usize)->Option<Vec<[u32;3]>> {
+    let d=&layout.desc;
+    let m=layout.mips.get(mip as usize)?;
     let mut runs=Vec::<[u32;3]>::new();
     for y in 0..m.height {
         for x in 0..m.width {
@@ -193,19 +203,18 @@ fn plan(layout:&Layout,mip:u32,slice:u32,tiled_len:usize,linear_len:usize,pitch:
             }
         }
     }
-    Some((runs,row,bytes))
+    Some(runs)
 }
 /// Production staging conversion. Only publish a complete private result;
 /// the D3D12 caller owns the final image and all unsupported work.
 pub fn detile(layout:&Layout,tiled:&[u8],mip:u32,slice:u32,linear:&mut[u8],pitch:usize)->bool{
     static ON:OnceLock<bool>=OnceLock::new();
     if !*ON.get_or_init(||std::env::var("VICTORY_VK_COMPUTE").as_deref()==Ok("1")){return false;}
-    let Some((runs,row,bytes))=plan(layout,mip,slice,tiled.len(),linear.len(),pitch) else{return false;};
+    let Some((row,bytes))=shape(layout,mip,slice,tiled.len(),linear.len(),pitch) else{return false;};
     static CTX:OnceLock<Option<Mutex<Context>>>=OnceLock::new();
     let Some(ctx)=CTX.get_or_init(||Context::new().ok().map(Mutex::new)) else{return false;};
-    let Ok(result)=ctx.lock().unwrap_or_else(|e|e.into_inner()).run(tiled,&runs,bytes) else{return false;};
-    for (y,r) in result.chunks_exact(row).enumerate(){linear[y*pitch..y*pitch+row].copy_from_slice(r);}
-    true
+    let Some(runs)=plan(layout,mip,slice,tiled.len(),row) else{return false;};
+    ctx.lock().unwrap_or_else(|e|e.into_inner()).run(tiled,&runs,bytes,linear,row,pitch).is_ok()
 }
 
 #[cfg(test)]
@@ -225,6 +234,50 @@ mod tests{
             assert!(detile(&layout,&tiled,0,0,&mut actual,pitch),"actual Vulkan dispatch required");
             assert_eq!(actual,expected);
             println!("DIRECT_VK_DETILE_EXACT {width} {height} {element_bytes}");
+        }
+    }
+
+    #[test]
+    fn unsupported_shape_preserves_output(){
+        let layout=Layout::new(&Desc{dimension:Dimension::Tex2d,width:128,height:128,depth:1,mips:1,element_bytes:4,block:1,samples:1,swizzle:Swizzle(5)}).unwrap();
+        let tiled=vec![0u8;layout.size as usize];
+        let mut output=vec![0xA5;65536];
+        for (mip,slice,pitch) in [(1,0,512),(0,1,512),(0,0,256)] {
+            assert!(!detile(&layout,&tiled,mip,slice,&mut output,pitch));
+            assert!(output.iter().all(|&x|x==0xA5));
+        }
+    }
+
+    #[test]
+    #[ignore = "paired benchmark; run explicitly with Vulkan enabled"]
+    fn paired_conversion_cost(){
+        assert_eq!(std::env::var("VICTORY_VK_COMPUTE").as_deref(),Ok("1"));
+        for (width,height,element_bytes) in [(128,128,4),(257,129,8),(128,64,16)]{
+            let layout=Layout::new(&Desc{dimension:Dimension::Tex2d,width,height,depth:1,mips:1,element_bytes,block:1,samples:1,swizzle:Swizzle(5)}).unwrap();
+            let tiled:Vec<u8>=(0..layout.size).map(|i|(i.wrapping_mul(73)^(i>>8)) as u8).collect();
+            let pitch=(width as usize*element_bytes as usize).next_multiple_of(256);
+            let mut expected=vec![0xA5;pitch*height as usize];
+            layout.detile(&tiled,0,0,&mut expected,pitch,pitch*height as usize).unwrap();
+            let mut actual=vec![0xA5;expected.len()];
+            let start=std::time::Instant::now();
+            assert!(detile(&layout,&tiled,0,0,&mut actual,pitch));
+            println!("DIRECT_VK_WARMUP {width} {height} {element_bytes} {}",start.elapsed().as_nanos());
+            assert_eq!(actual,expected);
+            for block in 0..8 {
+                let order=if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+                for (arm,vulkan) in order.into_iter().enumerate(){
+                    actual.fill(0xA5);
+                    let start=std::time::Instant::now();
+                    if vulkan {
+                        assert!(detile(&layout,&tiled,0,0,&mut actual,pitch));
+                    } else {
+                        layout.detile(&tiled,0,0,&mut actual,pitch,pitch*height as usize).unwrap();
+                    }
+                    let ns=start.elapsed().as_nanos();
+                    assert_eq!(actual,expected);
+                    println!("DIRECT_VK_PAIRED {width} {height} {element_bytes} {block} {arm} {vulkan} {ns}");
+                }
+            }
         }
     }
 }
