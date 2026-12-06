@@ -483,7 +483,7 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 // Fence-held prepared table cache; only read-only fully covered groups qualify.
 struct PreparedRecordReuse {
     count: u32,
-    slots: Vec<(u32, u32)>,
+    slots: Few<(u32, u32), 4>,
 }
 
 impl PreparedRecordReuse {
@@ -2744,11 +2744,11 @@ impl State {
         plan: &TablePlan,
         compute: bool,
         request: &[(u8, u32)],
-    ) -> (Few<(u8, u32), 16>, Vec<(u8, u32, u32)>) {
+    ) -> (Few<(u8, u32), 16>, Few<(u8, u32, u32), 4>) {
         const REACH: u64 = 0xE000_0000;
         let space = u64::from(victory_shader::emit::RECORDS_SPACE);
         let mut made = Few::default();
-        let mut resolved = Vec::new();
+        let mut resolved = Few::default();
         for group in &plan.groups {
             let mut capture: Few<u32, 4> = Few::default();
             for &(slot, dword) in request {
@@ -2774,7 +2774,7 @@ impl State {
             }
             if crate::um::cpu_ask(table, u64::from(group.max_dword) * 4 + 32, "record table") {
                 if let Some((offset, slot)) = self.copy_record_table(list, c, group, table, group.max_dword / 8 + 1, compute, &capture) {
-                    resolved.extend(slot.into_iter().map(|(k, slot)| (group.slot, k * 8, slot)));
+                    for &(k, slot) in slot.iter() { resolved.push((group.slot, k * 8, slot)); }
                     made.push((group.slot, offset));
                     continue;
                 }
@@ -2796,7 +2796,7 @@ impl State {
                         .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
                 }) && let Some((offset, slot)) = self.copy_record_table(list, c, group, table, n, compute, &capture)
                 {
-                    resolved.extend(slot.into_iter().map(|(k, slot)| (group.slot, k * 8, slot)));
+                    for &(k, slot) in slot.iter() { resolved.push((group.slot, k * 8, slot)); }
                     made.push((group.slot, offset));
                     continue;
                 }
@@ -2821,7 +2821,7 @@ impl State {
     fn copy_record_table(
         &mut self, list: &HostList, c: &'static crate::records::Canon,
         group: &TableGroup, table: u64, n: u32, compute: bool, capture: &[u32],
-    ) -> Option<(u32, Vec<(u32, u32)>)> {
+    ) -> Option<(u32, Few<(u32, u32), 4>)> {
         let tested = TESTED_DEPTH.get();
         let key = (table, std::ptr::from_ref(group) as usize, STORES.get(), tested.0);
         // Bound comparison cost and admit only fully covered read-only groups.
@@ -2852,9 +2852,12 @@ impl State {
         }
         let (copy, snapshot) = self.beside_snapshot(list, table, n, &[], capture)?;
         let offset = self.scan(list, c, group, table, copy, false, compute);
-        let slots: Vec<_> = if offset == copy {
-            snapshot.into_iter().map(|(k, words)| (k, self.resolve_snapshot(list, c, table, Some(k), Some(words)))).collect()
-        } else { Vec::new() };
+        let mut slots = Few::default();
+        if offset == copy {
+            for &(k, words) in snapshot.iter() {
+                slots.push((k, self.resolve_snapshot(list, c, table, Some(k), Some(words))));
+            }
+        }
         if reusable && slots.len() == capture.len() && slots.iter().all(|&(_, slot)| slot != 0)
             && let Some((epoch, scanned_offset, _, saved)) = self.scanned.get_mut(&key)
             && *epoch == list.epoch() && *scanned_offset == copy
@@ -3067,7 +3070,7 @@ impl State {
 
     fn beside_snapshot(
         &mut self, list: &HostList, table: u64, n: u32, uncovered: &[u32], capture: &[u32],
-    ) -> Option<(u32, Vec<(u32, [u32; 8])>)> {
+    ) -> Option<(u32, Few<(u32, [u32; 8]), 4>)> {
         let bytes = n as usize * 32;
         // Only a fence-tracked table can bypass runtime descriptor lookup.
         // On pool exhaustion, preserve the existing copying path without resolving.
@@ -3077,8 +3080,10 @@ impl State {
             None => crate::records::aside(bytes)?,
         };
         unsafe { std::ptr::copy_nonoverlapping(table as *const u8, to as *mut u8, bytes) };
-        let snapshot = capture.iter().copied().filter(|k| pinned.is_some() && *k < n && !uncovered.contains(k))
-            .map(|k| (k, unsafe { ((to + k as usize * 32) as *const [u32; 8]).read_unaligned() })).collect();
+        let mut snapshot = Few::default();
+        for k in capture.iter().copied().filter(|k| pinned.is_some() && *k < n && !uncovered.contains(k)) {
+            snapshot.push((k, unsafe { ((to + k as usize * 32) as *const [u32; 8]).read_unaligned() }));
+        }
         for &k in uncovered {
             let record = (to + k as usize * 32) as *mut [u32; 4];
             let moved = crate::records::place(table + u64::from(k) * 32).and_then(|(from, len)| {
@@ -6269,6 +6274,7 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 
 /// A few things, up to `N` of them without memory of the heap: what a draw's
 /// tables are gone through with, some six lists a stage.
+#[derive(Clone)]
 pub(crate) struct Few<T, const N: usize> {
     few: [T; N],
     len: usize,
@@ -6668,7 +6674,9 @@ mod tests {
     #[test]
     fn prepared_record_reuse_requires_full_table_and_exact_capture() {
         use super::{PreparedRecordReuse, same_prepared_table};
-        let saved = PreparedRecordReuse { count: 3, slots: vec![(0, 7), (2, 9)] };
+        let mut slots = super::Few::default();
+        slots.push((0, 7)); slots.push((2, 9));
+        let saved = PreparedRecordReuse { count: 3, slots };
         assert!(saved.matches(3, &[0, 2]));
         assert!(!saved.matches(3, &[2, 0]));
         assert!(!saved.matches(2, &[0, 2]));
@@ -6771,4 +6779,19 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+fn resolved_slots_inline_and_overflow_exact() {
+    // The production accumulator is inline for the admitted four records.
+    for n in 0..=9 {
+        let mut slots: Few<(u32,u32),4> = Few::default();
+        for k in 0..n { slots.push((k,k+100)); }
+        let copy = slots.clone();
+        let want: Vec<_> = (0..n).map(|k|(k,k+100)).collect();
+        assert_eq!(&*slots,want.as_slice());
+        assert_eq!(&*copy,want.as_slice());
+        assert_eq!(slots.many.is_empty(),n<=4);
+    }
 }
