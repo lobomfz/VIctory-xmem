@@ -1120,9 +1120,11 @@ impl Host {
                 );
             }
             let statistics=if profile {
-                let query:ID3D12QueryHeap=dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                let mut query=None;
+                dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
                     Type:D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,Count:1,NodeMask:0,
-                }).map_err(err)?;
+                },&mut query).map_err(err)?;
+                let query:ID3D12QueryHeap=query.ok_or("missing pipeline statistics query heap")?;
                 let bytes=std::mem::size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64;
                 let buffer=make(D3D12_HEAP_TYPE_READBACK,&buf_desc(bytes),D3D12_RESOURCE_STATE_COPY_DEST,None)?;
                 list.BeginQuery(&query,D3D12_QUERY_TYPE_PIPELINE_STATISTICS,0);
