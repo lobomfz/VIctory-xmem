@@ -710,6 +710,85 @@ impl Layout {
         self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
     }
 
+    /// Stream one non-XOR BC subresource through bounded contiguous tile-row
+    /// bands. The reader fills each requested byte (including zeros for holes).
+    /// The caller must provide a stable source for the duration of the read.
+    /// No intermediate whole-texture snapshot is needed.
+    pub fn detile_bc_bands(
+        &self, mip: u32, slice: u32, linear: &mut [u8], row_pitch: usize,
+        scratch: &mut Vec<u8>, mut read: impl FnMut(u64, &mut [u8]),
+    ) -> Result<usize, Error> {
+        const LIMIT: usize = 1 << 20;
+        let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        let d = &self.desc;
+        if d.dimension != Dimension::Tex2d || d.samples != 1 || d.block != 4
+            || !matches!(d.swizzle, Swizzle::SW_4KB_S | Swizzle::SW_64KB_D)
+            || slice >= self.slices || m.depth != 1 || m.tail.is_some()
+        { return Err(Error::Unsupported); }
+        let flips = self.flips.as_ref().ok_or(Error::Unsupported)?;
+        let n = d.element_bytes as usize;
+        let bytes = m.width as usize * n;
+        let need = (m.height as usize - 1).checked_mul(row_pitch)
+            .and_then(|v| v.checked_add(bytes)).ok_or(Error::TooSmall)?;
+        if row_pitch < bytes || linear.len() < need { return Err(Error::TooSmall); }
+        let [bw,bh,_] = self.block;
+        let band = (m.pitch as usize / bw as usize).checked_mul(self.alignment as usize)
+            .filter(|&v| v != 0 && v <= LIMIT).ok_or(Error::Unsupported)?;
+        let base = u64::from(slice) * self.slice_size + m.offset;
+        let bands = m.height.div_ceil(bh) as usize;
+        let span = band.checked_mul(bands).ok_or(Error::TooSmall)?;
+        if base.checked_add(span as u64).is_none_or(|end| end > self.size) {
+            return Err(Error::TooSmall);
+        }
+        let columns = flips[0].iter().fold(0, |a, &f| a | f);
+        // Non-XOR patterns have disjoint column and row bits. Verify this
+        // before any output is written rather than assuming it.
+        for y in 0..m.height {
+            let (row,xor) = self.row(flips,m,y,slice);
+            if row != (y / bh) as u64 * band as u64 || xor & columns != 0 {
+                return Err(Error::Unsupported);
+            }
+        }
+        let mut runs = Vec::new();
+        let mut first_linear = 0;
+        let mut first_tiled = self.column(flips,m,0) as usize;
+        for x in 1..m.width {
+            let at = x as usize * n;
+            let offset = self.column(flips,m,x) as usize;
+            if offset != first_tiled + at - first_linear {
+                runs.push((first_tiled,first_linear,at-first_linear));
+                first_tiled=offset;
+                first_linear=at;
+            }
+        }
+        runs.push((first_tiled,first_linear,bytes-first_linear));
+        let (body,last) = runs.split_at(runs.len()-1);
+        let chunk = body.first().map(|r|r.2).filter(|&size|
+            body.iter().all(|&(at,_,len)| len==size && at.is_multiple_of(size)));
+        let group = LIMIT / band;
+        scratch.resize(group.min(bands)*band,0);
+        let mut read_bytes=0;
+        for start in (0..bands).step_by(group) {
+            let count=group.min(bands-start);
+            let block=&mut scratch[..count*band];
+            read(base+(start*band) as u64,block);
+            read_bytes+=block.len();
+            for y in start*bh as usize..((start+count)*bh as usize).min(m.height as usize) {
+                let (row,xor)=self.row(flips,m,y as u32,slice);
+                let tiled_row=row as usize-start*band+xor as usize;
+                let dst=y*row_pitch;
+                match chunk {
+                    Some(8) if tiled_row.is_multiple_of(8) => copy_runs::<8,true>(block,linear,body,tiled_row,dst),
+                    Some(16) if tiled_row.is_multiple_of(16) => copy_runs::<16,true>(block,linear,body,tiled_row,dst),
+                    Some(32) if tiled_row.is_multiple_of(32) => copy_runs::<32,true>(block,linear,body,tiled_row,dst),
+                    _ => copy_runs::<0,true>(block,linear,body,tiled_row,dst),
+                }
+                copy_runs::<0,true>(block,linear,last,tiled_row,dst);
+            }
+        }
+        Ok(read_bytes)
+    }
+
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
     pub fn tile(
         &self,
@@ -2133,6 +2212,62 @@ mod tests {
                     "{swizzle:?} {bytes} B: {:.0} MB/s",
                     linear.len() as f64 / secs / 1e6
                 );
+            }
+        }
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn bc_band_stream_exact() {
+    use std::time::Instant;
+    for swizzle in [Swizzle::SW_4KB_S,Swizzle::SW_64KB_D] {
+        for element_bytes in [8,16] {
+            for (width,height) in [(2048,2048),(4093,2045),(8192,4096)] {
+                let layout=Layout::new(&Desc{dimension:Dimension::Tex2d,width,height,depth:1,mips:1,
+                    element_bytes,block:4,samples:1,swizzle}).unwrap();
+                let m=&layout.mips[0];
+                let pitch=(m.width as usize*element_bytes as usize).next_multiple_of(256);
+                let mut src=vec![0u8;layout.size as usize];
+                for (i,b) in src.iter_mut().enumerate(){*b=(i.wrapping_mul(73)^(i>>8)) as u8;}
+                let mut expected=vec![0xA5;pitch*m.height as usize];
+                layout.detile(&src,0,0,&mut expected,pitch,pitch*m.height as usize).unwrap();
+                // Independent coordinate oracle including padded destination rows.
+                for y in 0..m.height {
+                    for x in 0..m.width {
+                        let at=layout.offset(0,x,y,0).unwrap() as usize;
+                        let out=y as usize*pitch+x as usize*element_bytes as usize;
+                        assert_eq!(&expected[out..out+element_bytes as usize],&src[at..at+element_bytes as usize]);
+                    }
+                }
+                let mut scratch=Vec::new();
+                let mut full=vec![0;src.len()];
+                let mut output=vec![0xA5;expected.len()];
+                for block in 0..8 {
+                    let order=if block%2==0 {[0,1,1,0]} else {[1,0,0,1]};
+                    for (arm,mode) in order.into_iter().enumerate() {
+                        output.fill(0xA5);
+                        let start=Instant::now();
+                        let read_bytes=if mode==0 {
+                            full.copy_from_slice(std::hint::black_box(&src));
+                            layout.detile(&full,0,0,&mut output,pitch,pitch*m.height as usize).unwrap();
+                            full.len()
+                        } else {
+                            layout.detile_bc_bands(0,0,&mut output,pitch,&mut scratch,|at,dst| {
+                                dst.copy_from_slice(&src[at as usize..at as usize+dst.len()]);
+                            }).unwrap()
+                        };
+                        let ns=start.elapsed().as_nanos();
+                        assert_eq!(output,expected);
+                        assert!(scratch.len()<=1<<20);
+                        println!("BC_BAND_EXACT swizzle={} bpe={element_bytes} width={width} height={height} block={block} arm={arm} mode={mode} ns={ns} read_bytes={read_bytes} scratch_bytes={}",swizzle.0,if mode==0 {full.len()}else{scratch.len()});
+                    }
+                }
+                // Refuse malformed destination without changing it.
+                let mut tiny=[0xA5;4];
+                assert!(layout.detile_bc_bands(0,0,&mut tiny,pitch,&mut scratch,|_,_|panic!("rejected read")).is_err());
+                assert_eq!(tiny,[0xA5;4]);
             }
         }
     }
