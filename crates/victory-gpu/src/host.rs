@@ -3724,6 +3724,7 @@ fn late_line(frames: f64) {
     crate::port_journal::line(frames);
     #[cfg(feature = "diagnostics")]
     rtstamps::line(frames);
+    #[cfg(feature = "diagnostics")]
     rtstamps::mesh_line();
     #[cfg(feature = "diagnostics")]
     tiles::line();
