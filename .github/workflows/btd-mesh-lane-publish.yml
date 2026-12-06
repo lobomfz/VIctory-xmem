@@ -17,6 +17,7 @@ jobs:
           test "$(grep -c 'MESH_LANE_COUNT_REJECT_EXACT wave64=' export.log)" = 2
           grep -q 'MESH_LANE_COUNT_RENDER_CAPABLE true' export.log
           test "$(grep -c 'MESH_LANE_COUNT_RENDER_EXACT case=' export.log)" = 3
+          test "$(grep -c 'MESH_LANE_COUNT_EXTENDED_EXACT case=' export.log)" = 4
       - run: cargo check --locked -p victory-gpu --all-targets
       - uses: actions/upload-artifact@v4
         if: always()
