@@ -188,6 +188,11 @@ pub(crate) struct Detached {
 
 #[cfg(windows)]
 impl Detached {
+    #[cfg(test)]
+    pub(crate) fn test_from_host(host: crate::host::HostList) -> Self {
+        Self { host, _uploads: Vec::new(), _state: crate::draw::State::default() }
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
