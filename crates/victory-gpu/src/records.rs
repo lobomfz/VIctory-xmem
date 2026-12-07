@@ -687,8 +687,10 @@ pub(crate) struct NativeRawKey {
     len: u32,
 }
 
+pub(crate) const NATIVE_RAW_MAX:usize = 24;
+
 pub(crate) fn native_raw_key(prepared: &[NativeRawPrepared]) -> Option<Vec<NativeRawKey>> {
-    if prepared.is_empty() || prepared.len() > 8 { return None; }
+    if prepared.is_empty() || prepared.len() > NATIVE_RAW_MAX { return None; }
     prepared.iter().map(|p| {
         if read_native_record(p.handle) != Some(p.words)
             || crate::descriptor::view_of(p.words[1], p.words[2]).as_ref() != Some(&p.view)
@@ -705,7 +707,7 @@ pub(crate) fn native_raw_publish(prepared: &[NativeRawPrepared]) -> Option<Nativ
 
 pub(crate) fn native_raw_publish_selected(prepared: &[&NativeRawPrepared]) -> Option<NativeRawLease> {
     let count = u32::try_from(prepared.len()).ok()?;
-    if count == 0 || count > 8 { return None; }
+    if count == 0 || count as usize > NATIVE_RAW_MAX { return None; }
     let heap = canon().host;
     #[cfg(feature = "diagnostics")]
     let started = native_profile_start();
@@ -720,6 +722,9 @@ pub(crate) fn native_raw_publish_selected(prepared: &[&NativeRawPrepared]) -> Op
     }
     let lease = NativeRawLease { heap, slot, count,
         _buffers: prepared.iter().map(|p| p.buffer.clone()).collect() };
+    // Wide allocations publish one complete lease or roll back all slots.
+    if count > 8 && prepared.iter().any(|p| read_native_record(p.handle) != Some(p.words)
+        || crate::descriptor::view_of(p.words[1],p.words[2]).as_ref()!=Some(&p.view)) { return None; }
     #[cfg(feature = "diagnostics")]
     native_profile_end(started,"descriptor_publication",count as usize,true);
     Some(lease)
