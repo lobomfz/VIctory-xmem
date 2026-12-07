@@ -1667,6 +1667,26 @@ extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
 #[cfg(all(test,windows))]
 static DR42_QUERY_LEGACY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(windows)]
+fn query_batch_enabled()->bool {
+    #[cfg(test)]
+    { !DR42_QUERY_LEGACY.load(std::sync::atomic::Ordering::Acquire) }
+    #[cfg(not(test))]
+    { true }
+}
+
+// Validate only the conservative eight-byte query forms. No invalid
+// range or different query kind may enter the adjacent-recording path.
+#[cfg(windows)]
+fn query_range(kind:u32,count:u32,buffer:This,offset:u64)->Option<(*mut u8,Written,u32)> {
+    let what=match kind {0=>Written::Value(1<<20),1=>Written::Value(1),_=>return None};
+    if count==0 {return None;}
+    let (data,size)=crate::resource::buffer_bytes(buffer)?;
+    if offset.checked_add(u64::from(count)*8)?>size {return None;}
+    let dst=unsafe {data.add(offset as usize)};
+    (!dst.is_null()).then_some((dst,what,count))
+}
+
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
 /// (type 2) are the GPU clock then; occlusion counts (0) say a million
@@ -1707,11 +1727,7 @@ extern "system" fn resolve_queries(
     // deferred entries; only avoid acquiring the list lock per result.
     #[cfg(windows)]
     if count!=0 && matches!(kind,OCCLUSION|BINARY) {
-        #[cfg(test)]
-        let legacy=DR42_QUERY_LEGACY.load(std::sync::atomic::Ordering::Acquire);
-        #[cfg(not(test))]
-        let legacy=false;
-        if !legacy && let Some(list)=host_list(this) {
+        if query_batch_enabled() && let Some(list)=host_list(this) {
             // SAFETY: the complete range was checked above.
             let dst=unsafe {data.add(offset as usize)};
             if !dst.is_null() {
