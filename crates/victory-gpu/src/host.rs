@@ -6460,7 +6460,7 @@ impl HostList {
             let keys=requests.iter().map(|&(at,kind)|records::native_raw_proof(at,kind)).collect::<Option<Vec<_>>>()?;
             return self.prepare_native_raw_keys(keys,Self::native_raw_cache_enabled(),|missing,keys| {
                 let prepared=missing.iter().map(|&i|records::native_raw_materialize(&keys[i],requests[i].1)).collect::<Option<Vec<_>>>()?;
-                let lease=records::native_raw_publish(&prepared)?;
+                let lease=records::native_raw_publish_reserved(&prepared)?;
                 // Check the entire selection, including retained entries,
                 // before committing the newly allocated lease/cache entries.
                 if !requests.iter().zip(keys).all(|(&(at,kind),key)|records::native_raw_proof(at,kind).as_ref()==Some(key)) {
@@ -6481,7 +6481,7 @@ impl HostList {
                         // reconstruction and their temporary key Vec.
                         records::native_raw_materialize(&keys[i], kind)
                     }).collect::<Option<Vec<_>>>()?;
-                    records::native_raw_publish(&prepared)
+                    records::native_raw_publish_reserved(&prepared)
                 });
             }
         }
@@ -6502,7 +6502,7 @@ impl HostList {
             // Avoid an allocation just to carry references to this batch.
             let mut selected=[prepared.first()?;crate::records::NATIVE_RAW_MAX];
             for (dst,&i) in selected.iter_mut().zip(missing) { *dst=&prepared[i]; }
-            let lease=crate::records::native_raw_publish_selected(&selected[..missing.len()])?;
+            let lease=crate::records::native_raw_publish_reserved_selected(&selected[..missing.len()])?;
             // Publication already revalidates every selected record for a
             // full wide batch. Revalidate retained entries for partial reuse.
             if prepared.len()>8 && missing.len()!=prepared.len()
