@@ -144,7 +144,14 @@ impl<T> DirtyQueue<T> {
     /// dense=true has already set touched before the drain changes mode,
     /// so the ensuing full scan must see it under that same dirty lock.
     fn publish(&self, touched: &std::sync::atomic::AtomicBool, owner: &std::sync::Weak<T>) {
-        if touched.swap(true, Ordering::SeqCst) || self.dense.load(Ordering::SeqCst) {
+        // The dirty lock serializes publishers and drain_dirty. Repeated
+        // writes to this generation need no locked atomic exchange.
+        if touched.load(Ordering::Relaxed) {
+            return;
+        }
+        // Keep the first-publication/scan transition sequentially consistent.
+        touched.store(true, Ordering::SeqCst);
+        if self.dense.load(Ordering::SeqCst) {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -231,6 +238,11 @@ pub(crate) static CARD_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// [`CARD_STATS`], taken; then the copies in the card's memory and their
 /// bytes.
 pub(crate) fn card_stats() -> [u64; 4] {
+    #[cfg(feature = "diagnostics")]
+    if event_dirty_census_on() {
+        let [sparse,scans,visited,dirty,registered,ns,empty,empty_scan] = EVENT_DIRTY_CENSUS.each_ref().map(|c| c.swap(0,Ordering::Relaxed));
+        tracing::info!(enabled=event_dirty_on(),sparse,scans,visited,dirty,registered,ns,empty,empty_scan,"event dirty census");
+    }
     let mut out = [0u64; 4];
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
@@ -242,6 +254,24 @@ pub(crate) fn card_stats() -> [u64; 4] {
     out
 }
 
+#[cfg(feature = "diagnostics")]
+static EVENT_DIRTY_CENSUS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+#[cfg(feature = "diagnostics")]
+fn event_dirty_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_EVENT_DIRTY_CENSUS"))
+}
+
+#[cfg(feature = "diagnostics")]
+fn event_dirty_census_record(sparse: bool, visited: usize, dirty: usize, registered: usize, started: std::time::Instant) {
+    for (index,value) in [(usize::from(!sparse),1),(2,visited as u64),(3,dirty as u64),
+        (4,registered as u64),(5,started.elapsed().as_nanos() as u64),(6,u64::from(visited==0)),
+        (7,u64::from(!sparse && dirty==0))] {
+        EVENT_DIRTY_CENSUS[index].fetch_add(value, Ordering::Relaxed);
+    }
+}
+
 /// The copies in the card's memory whose CPU side changed since they were
 /// last asked: each with the changed offsets, in order and joined where
 /// they touch. The ranges are taken: the caller copies them to the card's
@@ -249,10 +279,14 @@ pub(crate) fn card_stats() -> [u64; 4] {
 pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
     let event = event_dirty_on();
+    #[cfg(feature = "diagnostics")]
+    let census = event_dirty_census_on().then(std::time::Instant::now);
     if event {
         if let Some(mut pending) = DIRTY_CARDED.begin_drain() {
             // A publisher racing a dense scan can leave a stale pending
             // entry; deduplicate identities before taking their ranges.
+            #[cfg(feature = "diagnostics")]
+            let visited = pending.len();
             pending.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
             pending.dedup_by(|a,b| a.ptr_eq(b));
             for weak in pending {
@@ -266,10 +300,16 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
             out.sort_unstable_by_key(|(shadow, _)| {
                 shadow.card.as_ref().unwrap().registry_order.load(Ordering::Relaxed)
             });
+            #[cfg(feature = "diagnostics")]
+            if let Some(started) = census {
+                event_dirty_census_record(true,visited,out.len(),DIRTY_CARDED.registered.load(Ordering::Relaxed),started);
+            }
             return out;
         }
     }
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    let visited = carded.len();
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
             return false;
@@ -299,6 +339,8 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     if event {
         DIRTY_CARDED.after_scan(out.len(), count);
     }
+    #[cfg(feature = "diagnostics")]
+    if let Some(started) = census {event_dirty_census_record(false,visited,out.len(),count,started);}
     out
 }
 
