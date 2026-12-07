@@ -878,12 +878,21 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             && calls%64!=63 && stream.get(i)==Some(&QUERY_HEADER)
             && super::query_batch_enabled()
             && let Some(host)=super::host_list(list)
-            && let Some(first)=super::query_range(w[1] as u32,w[3] as u32,w[4] as This,w[5])
+            && let Some(bytes)=crate::resource::buffer_bytes(w[4] as This)
+            && let Some(first)=super::query_range_from(w[1] as u32,w[3] as u32,bytes,w[5])
         {
+            let mut last_buffer=w[4];
+            let mut last_bytes=bytes;
             let ranges=std::iter::once(first).chain(std::iter::from_fn(||{
                 if calls%64==63 || stream.get(i)!=Some(&QUERY_HEADER) {return None;}
                 let w=stream.get(i+1..i+7)?;
-                let range=super::query_range(w[1] as u32,w[3] as u32,w[4] as This,w[5])?;
+                // No intervening command can mutate this buffer's mapping.
+                // Recheck identity before using the validated range metadata.
+                if w[4]!=last_buffer {
+                    last_bytes=crate::resource::buffer_bytes(w[4] as This)?;
+                    last_buffer=w[4];
+                }
+                let range=super::query_range_from(w[1] as u32,w[3] as u32,last_bytes,w[5])?;
                 i+=7;
                 calls+=1;
                 Some(range)
