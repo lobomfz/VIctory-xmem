@@ -3399,9 +3399,10 @@ impl HostHeap {
                 .CreateShaderResourceView(buffer, Some(&desc), if RESERVED{self.cpu(index)}else{self.at(index)})
         };
         if !RESERVED {self.put(index);}
-        // (Bound by its handle, not read by index.)
+        // Reserved slots are owned by NativeRawLease, not the generic heap.
+        // Keep staged and diagnostic publication tracking unchanged.
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        if !RESERVED {self.keep(index, Some(buffer.clone()));}
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
