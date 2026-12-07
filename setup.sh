@@ -9,6 +9,11 @@ deps=$root/deps
 sys=$WINEPREFIX/drive_c/windows/system32
 
 MESA=(https://gitlab.freedesktop.org/mesa/mesa.git mesa-26.3.1)
+# What RADV keys its pipeline cache on, in place of the id of each build, and
+# the hash of the Mesa version and the patch's parts that reach a compiled
+# shader. step_mesa stops when the hash no longer matches: give a new id (any
+# 40 hex digits) with the hash it prints, and the pipelines are made again.
+RADV_BUILD_ID=(94a2da49204f9423889fc7107d8d604091e2688e b9ff86045cb41bb1)
 VKD3D=(https://github.com/HansKristian-Work/vkd3d-proton 71cae091b06571e51446cf2a937f0b04c237c04d)
 WINE=(https://gitlab.winehq.org/wine/wine.git)
 XWIN=(https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-unknown-linux-musl.tar.gz d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88)
@@ -122,7 +127,14 @@ step_tools() {
   fi
 }
 
-source "$root/tools/sdk.sh"
+step_sdk() {
+  if [ -d "$deps/msvc/VC" ]; then return; fi
+  fetch "${XWIN[@]}" "$deps/xwin.tar.gz"
+  tar -xzf "$deps/xwin.tar.gz" -C "$deps" --strip-components 1 --wildcards '*/xwin'
+  echo "fetching the windows sdk"
+  "$deps/xwin" --accept-license --cache-dir "$deps/xwin-cache" splat --use-winsysroot-style --preserve-ms-arch-notation --output "$deps/msvc"
+  rm -rf "$deps/xwin-cache" "$deps/xwin.tar.gz" "$deps/xwin"
+}
 
 step_dlls() {
   if [ ! -f "$deps/dxc/dxil.dll" ]; then
@@ -138,15 +150,37 @@ step_dlls() {
   fetch "${D3DCOMPILER[@]}" "$deps/d3dcompiler_47.dll"
 }
 
+# The patch outside the winsys, the memory calls and the command buffer: the
+# parts whose change can change a compiled shader. Written the same whatever
+# the user's git is set to and however many objects the checkout holds (the
+# short object names of a plain diff were 7 digits here and 8 elsewhere).
+radv_compiler() {
+  {
+    echo "${MESA[1]}"
+    git -C "$deps/mesa" diff --full-index --no-color --no-ext-diff --no-textconv --no-renames \
+      --src-prefix=a/ --dst-prefix=b/ -U3 --diff-algorithm=myers --indent-heuristic \
+      HEAD -- . ':!src/amd/vulkan/winsys' ':!src/amd/vulkan/radv_device_memory.c' \
+      ':!src/amd/vulkan/radv_radeon_winsys.h' ':!src/amd/vulkan/radv_um.h' \
+      ':!src/amd/vulkan/radv_cmd_buffer.c' ':!src/amd/vulkan/radv_cmd_buffer.h'
+  } | sha256sum | cut -c1-16
+}
+
 step_mesa() {
   source_of mesa "${MESA[@]}"
-  local b=$deps/mesa/build
+  local b=$deps/mesa/build compiler
+  compiler=$(radv_compiler)
+  if [ "$compiler" != "${RADV_BUILD_ID[1]}" ]; then
+    echo "the Mesa version or the compiler part of patches/mesa.patch changed:"
+    echo "set RADV_BUILD_ID in setup.sh to a new id and the hash $compiler"
+    exit 1
+  fi
   if [ ! -f "$b/build.ninja" ]; then
     logged mesa meson setup "$b" "$deps/mesa" --prefix "$deps/mesa-inst" --buildtype release -Db_ndebug=true \
       -Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=x11,wayland -Dllvm=disabled \
       -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled \
       -Dvideo-codecs= -Dvulkan-layers= -Dtools=
   fi
+  logged mesa meson configure "$b" -Dradv-build-id="${RADV_BUILD_ID[0]}"
   echo "building mesa"
   logged mesa meson install -C "$b"
 }
@@ -219,42 +253,21 @@ step_prefix() {
   if [ -d "$deps/fsr4/system32" ]; then install -m 644 "$deps/fsr4/system32"/*.dll "$sys/"; fi
 }
 
-# The driver's ML frame generation checks the version RtlGetVersion reports.
-step_win11() {
-  if [ ! -f "$WINEPREFIX/system.reg" ]; then echo "no prefix: run ./setup.sh prefix first"; exit 1; fi
-  if ! awk '/^\[/ { s = /^\[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\]/ } s && /^"CurrentBuildNumber"="2[2-9][0-9][0-9][0-9]"/ { f = 1 } END { exit !f }' "$WINEPREFIX/system.reg"; then
-    echo "setting the prefix to Windows 11"
-    WINEDLLOVERRIDES='mscoree,mshtml=d;winemenubuilder.exe=d' WINESERVER="$WINESERVER_BIN" "$WINE_BIN" winecfg -v win11
-    "$WINESERVER_BIN" -w
-  fi
-}
-
 step_victory() {
   echo "building victory"
   "$root/build.sh"
 }
 
 step_fsr4() {
-  local bridge="" proton dll
-  local -a protons
-  if [ -n "${PROTON:-}" ]; then
-    protons=("$PROTON")
-  else
-    mapfile -t protons < <(ls -d /usr/share/steam/compatibilitytools.d/*/ "$HOME"/.local/share/Steam/compatibilitytools.d/*/ 2>/dev/null | sort -Vr)
-    protons=("$PROTON_DIR" "${protons[@]}" "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" "$HOME"/.local/share/Steam/steamapps/common/Proton*)
-  fi
-  for proton in "${protons[@]}"; do
-    dll=$proton/files/lib/wine/x86_64-windows/amdxc64.dll
-    [ -f "$dll" ] || continue
-    [ -n "$bridge" ] || bridge=$dll
-    # Only shims with the MLFG patch let amdxcffx64 offer the ML generator.
-    if grep -aq UpdateFfxApiProviderEx "$dll"; then bridge=$dll; break; fi
+  local bridge=
+  if [ -f "${PROTON_DIR:-}/files/lib/wine/x86_64-windows/amdxc64.dll" ]; then bridge=$PROTON_DIR/files/lib/wine/x86_64-windows/amdxc64.dll; fi
+  local proton
+  # The Proton env.sh found first: it may be none of Steam's own.
+  for proton in "$PROTON_DIR" "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" "$HOME"/.local/share/Steam/steamapps/common/Proton*; do
+    if [ -n "$bridge" ]; then break; fi
+    if [ -f "$proton/files/lib/wine/x86_64-windows/amdxc64.dll" ]; then bridge=$proton/files/lib/wine/x86_64-windows/amdxc64.dll; fi
   done
   if [ ! -f "$bridge" ]; then echo "amdxc64.dll comes from proton: point at one with PROTON=/path/to/proton"; exit 1; fi
-  echo "amdxc64.dll from $bridge"
-  if ! grep -aq UpdateFfxApiProviderEx "$bridge"; then
-    echo "warning: this amdxc64.dll can't expose ML frame generation (VICTORY_FIDELITYFX_FRAMEGEN=4 falls back to 3.x); use GE-Proton 11, Proton-EM 10.0-33+ or proton-cachyos (PROTON=/path/to/proton)"
-  fi
   fetch "${FSR4[@]}" "$deps/fsr4/amd_fidelityfx_upscaler_dx12.dll"
   fetch "${FSR4_FG[@]}" "$deps/fsr4/amd_fidelityfx_framegeneration_dx12.dll"
   if ! echo "${FSR4_DRIVER[1]}  $deps/fsr4/system32/amdxcffx64.dll" | sha256sum -c --status 2>/dev/null; then
@@ -274,7 +287,7 @@ if (( $# == 0 )); then set -- sdk dlls mesa vkd3d wine prefix victory; fi
 step_tools "$@"
 for step in "$@"; do
   case "$step" in
-    sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4|win11) "step_$step";;
-    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4|win11]..."; exit 1;;
+    sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4) "step_$step";;
+    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4]..."; exit 1;;
   esac
 done
