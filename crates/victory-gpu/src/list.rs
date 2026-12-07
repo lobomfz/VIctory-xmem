@@ -1679,9 +1679,13 @@ fn query_batch_enabled()->bool {
 // range or different query kind may enter the adjacent-recording path.
 #[cfg(windows)]
 fn query_range(kind:u32,count:u32,buffer:This,offset:u64)->Option<(*mut u8,Written,u32)> {
+    query_range_from(kind,count,crate::resource::buffer_bytes(buffer)?,offset)
+}
+
+#[cfg(windows)]
+fn query_range_from(kind:u32,count:u32,(data,size):(*mut u8,u64),offset:u64)->Option<(*mut u8,Written,u32)> {
     let what=match kind {0=>Written::Value(1<<20),1=>Written::Value(1),_=>return None};
     if count==0 {return None;}
-    let (data,size)=crate::resource::buffer_bytes(buffer)?;
     if offset.checked_add(u64::from(count)*8)?>size {return None;}
     let dst=unsafe {data.add(offset as usize)};
     (!dst.is_null()).then_some((dst,what,count))
