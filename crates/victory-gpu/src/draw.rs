@@ -6141,6 +6141,75 @@ impl State {
         out
     }
 
+    // The thin translator supplies a complete query-free recording proof.
+    // Reuse only the already bound immutable pipeline and exact retained DSV
+    // of an ordinary draw in this epoch. All other states use ordinary draws.
+    pub(crate) fn certified_depth_scissors(&mut self,list:&HostList,
+        rects:&[crate::certified_draw::Rect])->Option<u32> {
+        use crate::certified_draw::{Draw,Rect,runs};
+        if cfg!(feature="diagnostics") || rects.len()<2 || rects.len()>32 ||
+            list.queries().open() || self.quad_mask.is_some() || crate::host::walls_trace() ||
+            self.topology!=4 || !self.topology_set || !self.targets_set ||
+            !self.targets.is_empty() || self.depth==0 || self.depth_state!=DEPTH_WRITE ||
+            !self.target_handles.is_empty() || !self.target_views.is_empty() ||
+            self.viewports.len()!=1 || self.settled!=(list.epoch(),self.depth,DEPTH_WRITE) ||
+            !crate::pipeline::certified_depth_triangle(self.pipeline as This) ||
+            crate::resource::depth_and_unordered(self.depth as This) {
+            return None;
+        }
+        let p=crate::pipeline::host_pipeline(self.pipeline as This)?;
+        if !crate::pipeline::native_bind(self.pipeline as This,||self.bound()) || p.samples!=1 {return None;}
+        if p.compute || p.mesh || p.rects || p.slots!=0 || p.stages.len()!=1 ||
+            self.host_pipeline!=p.pso.as_raw() as usize ||
+            self.host_roots[0]!=p.root.as_raw() as usize || self.host_heaps!=self.heaps {
+            return None;
+        }
+        let stage=&p.stages[0];
+        let t=stage.translated();
+        if t.stores || t.writes_uav || !t.used.is_empty() || !t.tables.groups.is_empty() || !t.host.root_srvs.is_empty() ||
+            !t.host.user_data.is_empty() || stage.user_data.is_some() ||
+            !stage.root_cbvs.is_empty() || !stage.root_srvs.is_empty() ||
+            !stage.root_uavs.is_empty() || stage.page_param.is_some() ||
+            stage.shader.bake || stage.shader.probe.is_some() || stage.shader.ambient.is_some() {
+            return None;
+        }
+        let (colors,Some((owner,_)))=self.host_targets.as_ref()? else {return None;};
+        let view=self.depth_view?;
+        if view.resource as usize!=self.depth || view.key()!=self.host_targets.as_ref()?.1.as_ref()?.1 {return None;}
+        let dsv=view.depth_desc()?;
+        if dsv.Format.0!=40 || dsv.ViewDimension!=D3D12_DSV_DIMENSION_TEXTURE2D || dsv.Flags.0!=0 {return None;}
+        let depth=crate::resource::host_resource(self.depth as This)?;
+        if !colors.is_empty() || *owner!=depth.as_raw() as usize {return None;}
+        let desc=unsafe{depth.GetDesc()};
+        if desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            desc.DepthOrArraySize!=1 || desc.MipLevels!=1 || desc.SampleDesc.Count!=1 || !matches!(desc.Format.0,39|40) ||
+            rects.iter().any(|r|!r.valid() || r.right as u64>desc.Width || r.bottom as u32>desc.Height) {
+            return None;
+        }
+        let viewport=self.viewports[0];
+        if ![viewport.TopLeftX,viewport.TopLeftY,viewport.Width,viewport.Height,
+            viewport.MinDepth,viewport.MaxDepth].iter().all(|v|v.is_finite()) ||
+            viewport.Width<=0.0 || viewport.Height<=0.0 {return None;}
+        const EMPTY:Draw=Draw{rect:Rect{left:0,top:0,right:0,bottom:0},stencil:0,segment:0};
+        let mut logical=[EMPTY;32];
+        for (d,&r) in logical.iter_mut().zip(rects) {d.rect=r;}
+        let mut physical=[EMPTY;32];
+        let mut n=0;
+        runs(&logical[..rects.len()],true,|_,_,d|{physical[n]=d;n+=1;});
+        if n==rects.len() {return None;}
+        // No command or ownership change before all admission checks pass.
+        list.keep(depth);
+        let win_rect=|r:Rect| RECT{left:r.left,top:r.top,right:r.right,bottom:r.bottom};
+        for d in &physical[..n] {
+            self.set_scissors(list,&[win_rect(d.rect)]);
+            // Use the ordinary preparation, draw and resource tracking path.
+            self.draw(list,3,1,0,0);
+        }
+        let last=*rects.last().unwrap();
+        if physical[n-1].rect!=last {self.set_scissors(list,&[win_rect(last)]);}
+        Some(n as u32)
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,

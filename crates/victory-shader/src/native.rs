@@ -1346,6 +1346,66 @@ pub fn graphics_stages(
     Ok((vertex, pixel))
 }
 
+/// Initial exact-code certificate for a native, already supported VS.
+/// This is an ordinary vertex shader, not a primitive/NGG translation.
+/// The 15 words are the reviewed procedural triangle using only v0
+/// (vertex ID), literals, local VGPR arithmetic and one position export.
+/// For IDs 0,1,2 its positions are (-1,-1,.5,1), (3,-1,.5,1),
+/// (-1,3,.5,1). No wave, memory, pixel, primitive-ID or control flow.
+/// Comparing every byte and the decoded layout avoids a hash collision
+/// or accepting a different shader through a shared pipeline key.
+pub fn certified_depth_vertex(stage: &GraphicsStage) -> bool {
+    const WORDS:&[u32]=&[
+        0x36040081,0x36060082,0x7e040d02,0x7e060d03,
+        0x100804ff,0x40800000,0x060808f3,
+        0x100a06ff,0x40000000,0x060a0af3,
+        0x7e0c02f0,0x7e0e02f2,0xf80008cf,0x07060504,0xbf810000,
+    ];
+    let Some(regs)=fspx_graphics_regs(&stage.fspx) else {return false;};
+    if stage.stage!=HwStage::Vs || regs.len()!=7 ||
+        regs[0]!=0 || regs[1]!=64 || regs[3]!=0x80 || regs[4]!=4 || regs[6]!=0 {
+        return false;
+    }
+    let Ok(program)=fspx_program(&stage.fspx) else {return false;};
+    if program.stage!=HwStage::Vs || !program.wave64 || program.vgprs<8 ||
+        !program.used.is_empty() || !matches!(&program.io,StageIo::Vs{inputs,outputs} if inputs.is_empty() && outputs.is_empty()) ||
+        program.layout.iter().any(|r|!matches!(r.root,RootType::VertexBufferTable|RootType::VertexOffset)) ||
+        program.code.len()!=WORDS.len()*4 {
+        return false;
+    }
+    program.code.chunks_exact(4).zip(WORDS).all(|(b,w)|b==w.to_le_bytes()) &&
+        program.patched_code()==program.code
+}
+
+#[cfg(test)]
+#[test]
+fn dr61_exact_depth_vertex_certificate() {
+    let words=[0x36040081u32,0x36060082,0x7e040d02,0x7e060d03,
+        0x100804ff,0x40800000,0x060808f3,0x100a06ff,0x40000000,
+        0x060a0af3,0x7e0c02f0,0x7e0e02f2,0xf80008cf,0x07060504,0xbf810000];
+    let code:Vec<_>=words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let mut meta=[0u32;12];meta[..5].copy_from_slice(&[2,36,words.len() as u32,0x440,0x43]);
+    let meta:Vec<_>=meta.into_iter().flat_map(u32::to_le_bytes).collect();
+    let regs=[0,64,1,0x80,4,0,0];
+    let stage=|code:&[u8],regs:&[u32]|GraphicsStage{stage:HwStage::Vs,
+        fspx:graphics_fspx(code,&meta,regs,None)};
+    assert!(certified_depth_vertex(&stage(&code,&regs)));
+    let mut cases=0;
+    for i in 0..code.len() {
+        for bit in 0..8 {
+            let mut changed=code.clone();changed[i]^=1<<bit;
+            assert!(!certified_depth_vertex(&stage(&changed,&regs)));
+            cases+=1;
+        }
+    }
+    for i in [0,1,3,4,6] {
+        let mut changed=regs;changed[i]^=1;
+        assert!(!certified_depth_vertex(&stage(&code,&changed)));
+        cases+=1;
+    }
+    println!("DR61_SHADER_CERT exact acceptance and {cases} rejected mutations");
+}
+
 /// The render state of a 0x1c8 pipeline, as its header holds it ([`header`]; 0x54 later in a
 /// primitive-shader pipeline, [`primitive_header::STATE_SHIFT`]): the registers a host pipeline
 /// needs besides the shaders and the formats, which come with the targets bound at draw time.

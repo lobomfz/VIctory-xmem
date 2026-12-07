@@ -84,6 +84,7 @@ mod port_journal;
 #[cfg(windows)]
 mod primitive;
 pub(crate) mod certified_draw;
+mod guest_draw;
 #[cfg(windows)]
 mod certified_draw_native;
 pub(crate) mod query;

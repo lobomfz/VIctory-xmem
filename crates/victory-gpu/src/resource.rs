@@ -5799,6 +5799,86 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn dr61_upstream_guest_depth_stream() {
+        use victory_shader::native::header;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let cache=tempfile::tempdir().unwrap();
+        crate::pipeline::use_pipeline_cache(cache.path().into());
+        let host=crate::host::host().expect("Windows/WARP");
+        let mut regs=[0u32;128];
+        regs[header::VS_RSRC1/4]=1;
+        regs[header::VS_OUT_CONFIG/4]=0x80;
+        regs[header::POS_FORMAT/4]=4;
+        regs[header::CB_COLOR_CONTROL/4]=0xcc0010;
+        regs[header::DB_DEPTH_CONTROL/4]=0x16;
+        let vs=[0x36040081u32,0x36060082,0x7e040d02,0x7e060d03,
+            0x100804ff,0x40800000,0x060808f3,0x100a06ff,0x40000000,
+            0x060a0af3,0x7e0c02f0,0x7e0e02f2,0xf80008cf,0x07060504,0xbf810000];
+        let mut meta=[0u32;12];
+        meta[..5].copy_from_slice(&[2,36,vs.len() as u32,0x440,0x43]);
+        let mut desc=[0usize;17];
+        desc[1..3].copy_from_slice(&[regs.as_ptr() as usize,size_of_val(&regs)]);
+        desc[9..13].copy_from_slice(&[vs.as_ptr() as usize,size_of_val(&vs),meta.as_ptr() as usize,size_of_val(&meta)]);
+        let null=std::ptr::null();
+        let mut pipeline=null;
+        assert_eq!(crate::device::native_graphics(desc.as_ptr() as usize,123,
+            &crate::object::IUNKNOWN,&mut pipeline),S_OK);
+        assert!(crate::pipeline::certified_depth_triangle(pipeline));
+        let heap_desc=[1u64|(1<<32),1,0,0];
+        let mut heap=null;
+        assert_eq!(crate::descriptor::create_heap(null,heap_desc.as_ptr().cast(),
+            &crate::object::IUNKNOWN,&mut heap),S_OK);
+        for mode in 0..3 {
+            let desc=ResourceDesc{flags:2,..texture(4,4,40,1)};
+            let mut resource=null;
+            assert_eq!(create_committed(null,&PROPERTIES,0,&desc,0x10,null.cast(),
+                &RESOURCE_IIDS[0],&mut resource),S_OK);
+            let mut words=[0u64;16];let handle=words.as_mut_ptr() as u64;
+            let dsv=[40u32,3,0,0,0,0];
+            crate::descriptor::create_dsv(null,resource,&dsv,handle);
+            let removed=crate::list::thin::dr61_record_guest_depth(pipeline,heap,handle,mode);
+            if mode==1 {assert!(removed>0,"actual guest activation required");}
+            else {assert_eq!(removed,0,"original/query fallback");}
+            let target=host_resource(resource).unwrap();
+            let format=unsafe{target.GetDesc()}.Format;
+            assert!(matches!(format.0,39|40));
+            let read=host.read_back_buffer(1024).expect("aligned D32 readback");
+            let list=host.new_list().unwrap();
+            let fp=D3D12_PLACED_SUBRESOURCE_FOOTPRINT{Offset:0,
+                Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT(39),
+                Width:4,Height:4,Depth:1,RowPitch:256}};
+            let dst=D3D12_TEXTURE_COPY_LOCATION{pResource:unsafe{std::mem::transmute_copy(&read)},
+                Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:fp}};
+            let src=D3D12_TEXTURE_COPY_LOCATION{pResource:unsafe{std::mem::transmute_copy(target)},
+                Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
+            unsafe{
+                list.list.ResourceBarrier(&[crate::host::transition(target,D3D12_RESOURCE_STATE_DEPTH_WRITE,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+                list.list.ResourceBarrier(&[crate::host::transition(target,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_DEPTH_WRITE)]);
+            }
+            list.close();host.execute(&[&list]);
+            let mut ptr=std::ptr::null_mut();
+            unsafe{
+                read.Map(0,None,Some(&mut ptr)).unwrap();
+                for y in 0..4usize {for x in 0..4usize {
+                    let v=ptr.cast::<u8>().add(y*256+x*4).cast::<f32>().read_unaligned();
+                    assert_eq!(v,0.5,"mode={mode} depth pixel {x},{y}");
+                }}
+                read.Unmap(0,None);
+                assert!(host.device.GetDeviceRemovedReason().is_ok());
+            }
+            drop(list);
+            slot::<Release>(resource,0x10)(resource);
+        }
+        slot::<Release>(heap,0x10)(heap);slot::<Release>(pipeline,0x10)(pipeline);
+        println!("DR61_GUEST_STREAM 48 exact depth pixels, real thin packets, query fallback");
+    }
+
     #[test]
     fn only_the_phone_photo_shape_is_a_linear_render_target() {
         let photo = ResourceDesc {

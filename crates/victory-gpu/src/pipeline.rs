@@ -564,6 +564,8 @@ const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
 #[cfg(windows)]
 struct NativeGraphics {
+    // Immutable shader proof, retained with this pipeline object.
+    certified_depth:bool,
     key: u64,
     state: victory_shader::native::RenderState,
     made: OnceLock<(host::Bound, Result<Arc<make::Pending>, &'static str>)>,
@@ -639,6 +641,7 @@ pub(crate) fn create_native_graphics(
     vertex: &[u8],
     pixel: Option<&[u8]>,
     state: victory_shader::native::RenderState,
+    certified_depth:bool,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -657,6 +660,7 @@ pub(crate) fn create_native_graphics(
         quad: OnceLock::new(),
         builder: false,
         native: Some(Box::new(NativeGraphics {
+            certified_depth,
             key,
             state,
             made: OnceLock::new(),
@@ -671,6 +675,15 @@ pub(crate) fn create_native_graphics(
 #[cfg(windows)]
 pub(crate) fn is_native_graphics(this: This) -> bool {
     !this.is_null() && pipeline(this).native.is_some()
+}
+
+#[cfg(windows)]
+pub(crate) fn certified_depth_triangle(this:This)->bool {
+    if this.is_null(){return false;}
+    let p=pipeline(this);
+    p.native.as_ref().is_some_and(|n|n.certified_depth &&
+        n.state.target_mask==0 && n.state.depth_control&7==6) &&
+        p.shaders.len()==1 && p.shaders[0].stage=="vertex"
 }
 
 #[cfg(windows)]

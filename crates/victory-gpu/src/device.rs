@@ -555,7 +555,7 @@ pub(crate) static NATIVE_GRAPHICS: [std::sync::atomic::AtomicU32; 3] =
     [const { std::sync::atomic::AtomicU32::new(0) }; 3];
 
 #[cfg(windows)]
-fn native_graphics(desc: usize, key: u64, iid: *const Iid, out: *mut This) -> HRESULT {
+pub(crate) fn native_graphics(desc: usize, key: u64, iid: *const Iid, out: *mut This) -> HRESULT {
     use std::sync::atomic::Ordering;
     use victory_shader::native::GraphicsPieces;
     let without = || {
@@ -591,6 +591,9 @@ fn native_graphics(desc: usize, key: u64, iid: *const Iid, out: *mut This) -> HR
     let Ok(state) = victory_shader::native::render_state(&header, prim.is_some()) else {
         return without();
     };
+    let certified_depth=prim.is_none() && pixel.is_none() && ps.is_none() &&
+        (5..9).all(|i|w(i)==0) && (13..17).all(|i|w(i)==0) &&
+        victory_shader::native::certified_depth_vertex(&vertex);
     let Ok(vs) = victory_shader::emit::graphics_container(&vertex) else {
         return without();
     };
@@ -599,7 +602,7 @@ fn native_graphics(desc: usize, key: u64, iid: *const Iid, out: *mut This) -> HR
         Some(Ok(c)) => Some(c),
         None => None,
     };
-    let hr = crate::pipeline::create_native_graphics(key, &vs, ps.as_deref(), state, iid, out);
+    let hr = crate::pipeline::create_native_graphics(key, &vs, ps.as_deref(), state, certified_depth, iid, out);
     if hr < 0 {
         return without();
     }

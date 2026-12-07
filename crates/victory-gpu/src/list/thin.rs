@@ -923,9 +923,30 @@ extern "system" fn copy_texture_region_x(
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
-    let (mut i, mut calls, mut closed) = (0, 0, false);
-    let mut skip = left();
+    static ON:OnceLock<bool>=OnceLock::new();
+    let enabled=!cfg!(feature="diagnostics") &&
+        *ON.get_or_init(||std::env::var_os("VICTORY_CERTIFIED_DEPTH_DRAWS").is_some_and(|v|v=="1"));
+    translate_inner(list,stream,left,enabled)
+}
+
+#[cfg(test)]
+thread_local! {static DR61_ELIMINATED:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
+
+fn translate_inner(list:This,stream:&[u64],left:impl Fn()->bool,enabled:bool)->(u64,bool) {
+    let (mut i,mut calls,mut closed)=(0,0,false);
+    let mut skip=left();
+    let ops=crate::guest_draw::Ops {
+        reset:RESET,close:CLOSE,scissors:SCISSORS,draw:Plain::DRAW as u64,
+        allowed:&[SCISSORS,VIEWPORTS,TARGETS,HEAPS,CLEAR_DSV,
+            Plain::DRAW as u64,Plain::TOPOLOGY as u64,Plain::SET_PIPELINE as u64,
+            Plain::STENCIL_REF as u64],
+    };
+    // BEGIN_QUERY, END_QUERY, resolve, indirect, quad-mask, sync and all
+    // other packets fail the complete scope. Borrowed/chunked lists cannot
+    // supply a single reset-to-close stream. No cross-chunk state is cached.
+    let certified=enabled && crate::guest_draw::complete(stream,&ops);
     while i < stream.len() {
+        let start=i;
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
@@ -943,6 +964,27 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         if skip && op != CLOSE && op != RESET {
             continue;
+        }
+        if certified && op==SCISSORS && !skip {
+            use crate::certified_draw::Rect;
+            const EMPTY:Rect=Rect{left:0,top:0,right:0,bottom:0};
+            let mut rects=[EMPTY;32];
+            let (n,end)=crate::guest_draw::scissor_run(stream,start,&ops,&mut rects);
+            if n>1 && !left() {
+                let mut merged=None;
+                super::with_state(list,|host,s|{
+                    merged=s.certified_depth_scissors(host,&rects[..n]);
+                });
+                if let Some(_physical)=merged {
+                    #[cfg(test)]
+                    DR61_ELIMINATED.set(DR61_ELIMINATED.get()+n as u64-u64::from(_physical));
+                    super::count_add(n as u64,0,0);
+                    calls+=(2*n-1) as u64;
+                    i=end;
+                    skip=left();
+                    continue;
+                }
+            }
         }
         if run_plain(op, list, w) {
             continue;
@@ -1120,6 +1162,43 @@ const MINE: [(usize, *const ()); 52] = [
     (130, sync_wait as *const ()),
     (137, list_reset_x as *const ()),
 ];
+
+// Test uses the actual guest packet writers and native translation,
+// with no alternate draw implementation. Both original and admitted modes
+// record through the same production functions.
+#[cfg(test)]
+pub(crate) fn dr61_record_guest_depth(pipeline:This,heap:This,handle:u64,mode:u32)->u64 {
+    let mut title=super::boxed(0,pipeline,true);
+    let this:This=(&mut *title as *mut List).cast_const().cast();
+    front(this).begin(0,pipeline);
+    heaps(this,1,&heap);
+    topology(this,4);
+    let viewport=D3D12_VIEWPORT{Width:4.0,Height:4.0,MaxDepth:1.0,..Default::default()};
+    viewports(this,1,&viewport);
+    targets(this,0,std::ptr::null(),0,&handle);
+    clear_dsv(this,handle,1,1.0,0,0,std::ptr::null());
+    if mode==2 {begin_query(this,std::ptr::null(),3,0);}
+    for i in 0..16 {
+        let rect=RECT{left:i%4,top:i/4,right:i%4+1,bottom:i/4+1};
+        scissors(this,1,&rect);
+        draw(this,3,1,0,0);
+    }
+    if mode==2 {end_query(this,std::ptr::null(),3,0);}
+    front(this).put(CLOSE,&[]);
+    let stream=std::mem::take(&mut front(this).words);
+    assert!(stream.len()<CHUNK);
+    let mut back=super::boxed(0,std::ptr::null(),false);
+    let list:This=(&mut *back as *mut List).cast_const().cast();
+    super::close(list);
+    DR61_ELIMINATED.set(0);
+    let (_,closed)=translate_inner(list,&stream,||false,mode!=0);
+    assert!(closed);
+    let host=crate::host::host().unwrap();
+    host.execute(&[super::host_list_held(list).unwrap()]);
+    let removed=DR61_ELIMINATED.get();
+    println!("DR61_GUEST_STREAM mode={mode} removed={removed}");
+    removed
+}
 
 #[cfg(test)]
 mod tests {
