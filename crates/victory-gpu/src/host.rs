@@ -6457,17 +6457,8 @@ impl HostList {
         // Wider batches preflight every record before a single contiguous
         // publication, then validate the whole selection before caching it.
         if requests.len()>8 {
-            let keys=requests.iter().map(|&(at,kind)|records::native_raw_proof(at,kind)).collect::<Option<Vec<_>>>()?;
-            return self.prepare_native_raw_keys(keys,Self::native_raw_cache_enabled(),|missing,keys| {
-                let prepared=missing.iter().map(|&i|records::native_raw_materialize(&keys[i],requests[i].1)).collect::<Option<Vec<_>>>()?;
-                let lease=records::native_raw_publish_reserved(&prepared)?;
-                // Check the entire selection, including retained entries,
-                // before committing the newly allocated lease/cache entries.
-                if !requests.iter().zip(keys).all(|(&(at,kind),key)|records::native_raw_proof(at,kind).as_ref()==Some(key)) {
-                    return None;
-                }
-                Some(lease)
-            });
+            return self.prepare_native_wide_requests(requests,Self::native_raw_cache_enabled(),
+                records::native_raw_proof,records::native_raw_materialize);
         }
         if Self::native_raw_cache_enabled() {
             if let Some(keys) = requests.iter().map(|&(at, kind)| records::native_raw_proof(at, kind))
@@ -6489,6 +6480,25 @@ impl HostList {
         let prepared = requests.iter().map(|&(at, kind)| records::native_raw_snapshot(at, kind))
             .collect::<Option<Vec<_>>>()?;
         self.prepare_native_raw(&prepared)
+    }
+
+    // Production wide admission; only the platform mirror resolution is
+    // injected by WARP fixtures.
+    pub(crate) fn prepare_native_wide_requests(&self,requests:&[(u64,victory_shader::ResourceType)],cache:bool,
+        proof:impl Fn(u64,victory_shader::ResourceType)->Option<crate::records::NativeRawKey>,
+        materialize:impl Fn(&crate::records::NativeRawKey,victory_shader::ResourceType)->Option<crate::records::NativeRawPrepared>)
+        ->Option<Vec<u32>>
+    {
+        use crate::records;
+        if !(9..=records::NATIVE_RAW_MAX).contains(&requests.len()){return None;}
+        let keys=requests.iter().map(|&(at,kind)|proof(at,kind)).collect::<Option<Vec<_>>>()?;
+        self.prepare_native_raw_keys(keys,cache,|missing,keys|{
+            let prepared=missing.iter().map(|&i|materialize(&keys[i],requests[i].1)).collect::<Option<Vec<_>>>()?;
+            let lease=records::native_raw_publish_reserved(&prepared)?;
+            // Revalidate retained entries as well as newly published ones.
+            if !requests.iter().zip(keys).all(|(&(at,kind),key)|proof(at,kind).as_ref()==Some(key)){return None;}
+            Some(lease)
+        })
     }
 
     pub(crate) fn prepare_native_raw(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<Vec<u32>> {
