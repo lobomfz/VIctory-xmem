@@ -53,13 +53,21 @@ static DRAWN_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// Draw calls since the previous report.
 static DRAWN_DELTA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Draw calls in one frame from which the title is in the world: menus and
+/// the first-start screens draw hundreds, the world thousands.
+const WORLD_DRAWS: u32 = 2000;
+
+/// Whether a frame has drawn [`WORLD_DRAWS`] calls or more (it stays set).
+static WORLD_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Called by the gpu side every presented frame with the cumulative count.
 pub fn note_drawn_total(total: u64) {
     let last = DRAWN_TOTAL.swap(total, std::sync::atomic::Ordering::Relaxed);
-    DRAWN_DELTA.store(
-        total.saturating_sub(last).min(u32::MAX as u64) as u32,
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    let delta = total.saturating_sub(last).min(u32::MAX as u64) as u32;
+    DRAWN_DELTA.store(delta, std::sync::atomic::Ordering::Relaxed);
+    if last != 0 && delta >= WORLD_DRAWS {
+        WORLD_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Whether the title still shows its trivial start screen: that draws about
@@ -71,6 +79,72 @@ fn start_screen() -> bool {
 /// Whether Enter is down at `seconds`: briefly, once a second.
 fn enter_down(seconds: f64) -> bool {
     ENTER_SECONDS.contains(&seconds) && seconds.fract() < 0.15
+}
+
+const KEY_ENTER: u8 = 0x0D;
+const KEY_UP: u8 = 0x26;
+const KEY_DOWN: u8 = 0x28;
+
+/// One round of the first-start walk (`VICTORY_FIRST_START`), in seconds,
+/// and its steps: (second within the round, key). A profile the title has
+/// never started shows screens that Enter alone does not leave: a list of
+/// notices with a Next button below them (enabled a few seconds after the
+/// last notice is opened) and two boxes to tick above a Confirm button
+/// (enabled once both are ticked; Enter on a ticked box unticks it). Each
+/// round goes to the top of the screen's list and then takes the first three
+/// entries in turn, Enter then Down: the notices are opened and Next pressed,
+/// or the boxes ticked and Confirm pressed. A round that finds Next still
+/// disabled (Down does not reach a disabled button) leaves both boxes of the
+/// next screen as they were, and the next round does it again.
+const FIRST_START_ROUND: f64 = 7.0;
+const FIRST_START_STEPS: [(f64, u8); 8] = [
+    (0.0, KEY_UP),
+    (0.4, KEY_UP),
+    (0.8, KEY_UP),
+    (1.5, KEY_ENTER),
+    (2.2, KEY_DOWN),
+    (3.0, KEY_ENTER),
+    (3.7, KEY_DOWN),
+    (4.5, KEY_ENTER),
+];
+
+/// How long a press of the walk lasts, in seconds.
+const PRESS: f64 = 0.15;
+
+/// `VICTORY_FIRST_START=<seconds>`: the run starts from a profile the title
+/// has never started (run.sh sets it when there is no save yet), and a run
+/// that taps Enter walks the first-start screens that long instead, from
+/// [`ENTER_SECONDS`]' start, until a frame draws like the world.
+fn first_start_seconds() -> f64 {
+    static SECONDS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *SECONDS.get_or_init(|| parse_first_start(std::env::var("VICTORY_FIRST_START").ok().as_deref()))
+}
+
+fn parse_first_start(value: Option<&str>) -> f64 {
+    value
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|s: &f64| (0.0..=600.0).contains(s))
+        .unwrap_or(0.0)
+}
+
+/// The key the first-start walk holds down at `seconds` from its start.
+fn first_start_key(seconds: f64) -> Option<u8> {
+    let t = seconds.rem_euclid(FIRST_START_ROUND);
+    FIRST_START_STEPS
+        .iter()
+        .find(|&&(at, _)| (at..at + PRESS).contains(&t))
+        .map(|&(_, key)| key)
+}
+
+/// The key a run presses at `seconds` from the title's first look at the
+/// input: the first-start walk while it lasts and the world has not been
+/// seen, else Enter once a second while the start screen shows.
+fn key_at(seconds: f64, first_start: f64, start_screen: bool, world: bool) -> Option<u8> {
+    let walk = ENTER_SECONDS.start..ENTER_SECONDS.start + first_start;
+    if walk.contains(&seconds) && !world {
+        return first_start_key(seconds - ENTER_SECONDS.start);
+    }
+    (start_screen && enter_down(seconds)).then_some(KEY_ENTER)
 }
 
 static FIRST_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -85,20 +159,24 @@ pub fn auto_enter() -> bool {
     std::env::var("VICTORY_AUTO_ENTER").is_ok_and(|v| v == "1")
 }
 
-/// Whether a benchmark, a first run, or VICTORY_AUTO_ENTER=1 holds Enter
-/// down now: only while the title is still on its start screen.
-pub fn presses_enter() -> bool {
+/// The key (a virtual-key code: Enter, or Up and Down in the first-start
+/// walk) a benchmark, a first run, or VICTORY_AUTO_ENTER=1 holds down now:
+/// Enter only while the title is still on its start screen.
+pub fn pressed_key() -> Option<u8> {
     static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    (running()
-        || auto_enter()
-        || FIRST_RUN.load(std::sync::atomic::Ordering::Relaxed))
-        && start_screen()
-        && enter_down(
-            SINCE
-                .get_or_init(std::time::Instant::now)
-                .elapsed()
-                .as_secs_f64(),
-        )
+    if !(running() || auto_enter() || FIRST_RUN.load(std::sync::atomic::Ordering::Relaxed)) {
+        return None;
+    }
+    let seconds = SINCE
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64();
+    key_at(
+        seconds,
+        first_start_seconds(),
+        start_screen(),
+        WORLD_SEEN.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// A fixed route for benchmark runs (`VICTORY_BENCH_ROUTE`): the same
@@ -377,6 +455,42 @@ mod tests {
         assert!(!enter_down(1.05));
         assert!(enter_down(5.05) && !enter_down(5.5) && enter_down(65.05) && enter_down(299.05));
         assert!(!enter_down(300.05));
+        assert_eq!(key_at(5.05, 0.0, true, false), Some(KEY_ENTER));
+        assert_eq!(key_at(5.05, 0.0, false, false), None);
+        assert_eq!(key_at(5.5, 0.0, true, false), None);
+    }
+
+    #[test]
+    fn the_first_start_walk_goes_up_then_takes_three_entries() {
+        // Rounds of 7 s from second 5: Up x3, then Enter/Down/Enter/Down/Enter.
+        let keys: Vec<u8> = (0..700)
+            .filter_map(|i| first_start_key(f64::from(i) / 100.0))
+            .collect::<Vec<_>>()
+            .chunk_by(|a, b| a == b)
+            .map(|run| run[0])
+            .collect();
+        assert_eq!(
+            keys,
+            [KEY_UP, KEY_ENTER, KEY_DOWN, KEY_ENTER, KEY_DOWN, KEY_ENTER]
+        );
+        // The walk does not wait for the start screen's few draws.
+        assert_eq!(key_at(5.05, 30.0, false, false), Some(KEY_UP));
+        assert_eq!(key_at(6.55, 30.0, false, false), Some(KEY_ENTER));
+        assert_eq!(key_at(12.05, 30.0, false, false), Some(KEY_UP));
+        assert_eq!(key_at(13.05, 30.0, false, false), None);
+        assert_eq!(key_at(4.0, 30.0, true, false), None);
+        // It stops once the world has drawn, and after its time.
+        assert_eq!(key_at(5.05, 30.0, false, true), None);
+        assert_eq!(key_at(35.05, 30.0, true, false), Some(KEY_ENTER));
+        assert_eq!(key_at(35.05, 30.0, false, false), None);
+    }
+
+    #[test]
+    fn the_first_start_walk_is_off_unless_asked() {
+        assert_eq!(parse_first_start(None), 0.0);
+        assert_eq!(parse_first_start(Some(" 120 ")), 120.0);
+        assert_eq!(parse_first_start(Some("601")), 0.0);
+        assert_eq!(parse_first_start(Some("x")), 0.0);
     }
 
     #[test]

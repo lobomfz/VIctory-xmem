@@ -173,6 +173,7 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_MOUSE_INVERT_Y=1` | Inverts mouse Y |
 | `VICTORY_HAPTICS_LOG=1` | Logs haptic levels |
 | `VICTORY_BENCH_MINUTES` | Benchmark length: 1 to 240, default 5 |
+| `VICTORY_FIRST_START=<seconds>` | Set by `run.sh` (120) when the game has no save yet, a profile it has never started: a benchmark, a first run or `VICTORY_AUTO_ENTER=1` walks the game's first-start screens (the notices, and the two boxes to tick before Confirm) for so many seconds instead of tapping Enter only (Up to the top of the list, then Enter and Down), and stops once the world draws. `0`: Enter only |
 | `VICTORY_AUTO_ENTER=1` | A plain play run taps Enter for the first minutes too (the same tap benchmarks and first runs use to get past the start screens); the taps stop as soon as real content renders |
 | `VICTORY_METER_OCCLUDED=1` | The frame meter also counts frames the swap chain did not show because the window is covered, for timing runs behind other windows. Off by default |
 | `VICTORY_BENCH_ROUTE` | `downtown`, or the experimental `drive`: a route for benchmark runs; see [Benchmark routes](../README.md#benchmark-routes). Off without it |

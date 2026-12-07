@@ -1892,10 +1892,14 @@ mod host {
                     }
                 }
             }
-            // A benchmark's Enter is also the first pad's A: with a pad
-            // connected the start screen listens to it.
-            if slot == 0 && victory_core::bench::presses_enter() {
-                pad.buttons |= A;
+            // A benchmark's Enter (and Up and Down) is also the first pad's
+            // A (and d-pad): with a pad connected the start screen listens
+            // to it.
+            if slot == 0
+                && let Some(vk) = victory_core::bench::pressed_key()
+                && let Some(&(_, button)) = FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk)
+            {
+                pad.buttons |= button;
             }
             Some(pad)
         }
@@ -1916,8 +1920,10 @@ mod host {
                 down.extend(held);
             }
             // A benchmark run gets past the start screens by itself.
-            if victory_core::bench::presses_enter() && !down.contains(&0x0D) {
-                down.push(0x0D);
+            if let Some(vk) = victory_core::bench::pressed_key()
+                && !down.contains(&vk)
+            {
+                down.push(vk);
             }
             down.into_iter()
                 .map(|vk| KeyState {
