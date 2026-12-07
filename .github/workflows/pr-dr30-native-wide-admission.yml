@@ -9,6 +9,8 @@ jobs:
     runs-on: windows-latest
     env:
       VICTORY_D3D12_WARP: '1'
+      VICTORY_RECORD_RANGES: '1'
+      VICTORY_NATIVE_ABI_CACHE: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -18,4 +20,8 @@ jobs:
       - run: cargo test --locked -p victory-gpu --release --lib native_compiled_binding_plan_preserves_order_and_admission -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr30_wide_native_recording_exact -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib native_recording_key_requires_exact_identity -- --nocapture --test-threads=1
-      - run: cargo test --locked -p victory-gpu --release --lib native_recording_table_publication_paired -- --ignored --nocapture --test-threads=1
+      - shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --release --lib native_recording_table_publication_paired -- --ignored --nocapture --test-threads=1 | tee cache.log
+          test "$(grep -c DR14_RAW_INCREMENTAL_EXACT cache.log)" -eq 2
