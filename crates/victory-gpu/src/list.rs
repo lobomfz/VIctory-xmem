@@ -1721,14 +1721,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             with_state(this, |_, state| state.copied());
             return;
         }
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        list.defer_checked_copy(dst as usize,src as usize,len);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
@@ -2861,6 +2854,49 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dr54_guest_binary_checked_copy_replay() {
+        if !crate::query::guest::enabled() {return;}
+        let host=crate::host::host().expect("WARP host");
+        let query=crate::query::guest::test_heap(4);
+        let buffer=crate::resource::test_buffer(128);
+        let (data,_)=crate::resource::buffer_bytes(buffer).unwrap();
+        let list=dr46_direct_guest_list();
+        let body=host_list(list).unwrap();
+        // Non-overlapping ranges of the live guest buffer. The query
+        // destination also keeps the backing alive through final retirement.
+        body.defer_checked_copy(unsafe {data.add(32)} as usize,unsafe {data.add(64)} as usize,16);
+        query_begin(list,query,1,0);query_end(list,query,1,0);
+        resolve_queries(list,query,1,0,1,buffer,0);
+        assert!(body.replay_safe());
+        assert_eq!(close(list),S_OK);
+        for value in [0x12u8,0x93,0x41] {
+            unsafe {data.write_bytes(0xa5,128);data.add(64).write_bytes(value,16);}
+            let (detached,order)=detach(&[list]);
+            assert!(matches!(&detached[0],Detached::Shared {..}));
+            host.execute_late(detached,order);
+            crate::host::settle_for_fence();
+            assert_eq!(unsafe {data.cast::<u64>().read_unaligned()},0);
+            assert!(unsafe {std::slice::from_raw_parts(data.add(32),16)}.iter().all(|&b|b==value));
+            assert!(unsafe {std::slice::from_raw_parts(data.add(8),24)}.iter().all(|&b|b==0xa5));
+            assert!(unsafe {std::slice::from_raw_parts(data.add(48),16)}.iter().all(|&b|b==0xa5));
+        }
+        // Unclassified callbacks and arena still fail closed.
+        let other=host.new_list().unwrap();
+        other.defer(||{});
+        assert!(!other.replay_safe());
+        other.close();
+        let other=host.new_list().unwrap();
+        other.arena_uses.store(true,std::sync::atomic::Ordering::Release);
+        assert!(!other.replay_safe());
+        other.close();
+        assert_eq!(list_release(list),0);
+        crate::host::dr52_wait_query_retirement(buffer);
+        for o in [query,buffer] {assert_eq!(slot::<extern "system" fn(This)->u32>(o,0x10)(o),0);}
+        println!("DR54_CHECKED_COPY_REPLAY three fresh copies, exact query and sentinels");
     }
 
     #[cfg(windows)]
