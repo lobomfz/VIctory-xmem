@@ -130,6 +130,63 @@ impl Bools {
         }
     }
 
+    /// An empty table with a variable for each atom of `self`, in the reverse
+    /// order (later atoms nearer the root) so nested guards share their parent.
+    fn reversed(&self) -> Self {
+        let mut b = Bools::new();
+        b.atoms = self.atoms.iter().rev().copied().collect();
+        b.born = self.born.iter().rev().copied().collect();
+        b.ids = b
+            .atoms
+            .iter()
+            .enumerate()
+            .map(|(v, &a)| (a, v as u32))
+            .collect();
+        b
+    }
+
+    /// A table with the nodes and variables of `self`, without its memo.
+    #[cfg(feature = "diagnostics")]
+    fn same_nodes(&self) -> Self {
+        Bools {
+            nodes: self.nodes.clone(),
+            unique: self.unique.clone(),
+            memo: Map::default(),
+            atoms: self.atoms.clone(),
+            born: self.born.clone(),
+            ids: self.ids.clone(),
+            gc_at: self.gc_at,
+            overflow: self.overflow,
+        }
+    }
+
+    /// `x`, a node of `other`, rebuilt in this table's variable order.
+    fn import(&mut self, other: &Bools, x: Bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        if x == Bool::TRUE || x == Bool::FALSE {
+            return x;
+        }
+        if let Some(&r) = memo.get(&x) {
+            return r;
+        }
+        let (v, lo, hi) = other.nodes[x.0 as usize];
+        let lo = self.import(other, lo, memo);
+        let hi = self.import(other, hi, memo);
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        let var = self.ids[&other.atoms[v as usize]];
+        let var = self.mk(var, Bool::FALSE, Bool::TRUE);
+        let r = self.ite(var, hi, lo);
+        if !self.overflow {
+            memo.insert(x, r);
+        }
+        r
+    }
+
+    pub(crate) fn overflowed(&self) -> bool {
+        self.overflow
+    }
+
     fn should_gc(&self) -> bool {
         !self.overflow && self.nodes.len() >= self.gc_at
     }
@@ -771,6 +828,63 @@ impl Bools {
             return b;
         }
         self.restrict_many(b, &assign, max_var, &mut Map::default())
+    }
+}
+
+/// Lane booleans of a [`Bools`] rebuilt in reversed variable order (latest atom
+/// at the root) for lowering so nested guards share their parent guard node.
+pub(crate) struct Reordered {
+    b: Bools,
+    from: Map<Bool, Bool>,
+    #[cfg(feature = "diagnostics")]
+    back: Option<(Bools, Map<Bool, Bool>)>,
+}
+
+impl Reordered {
+    pub(crate) fn new(of: &Bools) -> Self {
+        Reordered {
+            b: of.reversed(),
+            from: Map::default(),
+            #[cfg(feature = "diagnostics")]
+            back: None,
+        }
+    }
+
+    pub(crate) fn already(&self, x: Bool) -> Option<Bool> {
+        if x == Bool::TRUE || x == Bool::FALSE {
+            return Some(x);
+        }
+        (!self.b.overflowed()).then(|| self.from.get(&x).copied()).flatten()
+    }
+
+    pub(crate) fn import(&mut self, of: &Bools, x: Bool) -> Option<Bool> {
+        if self.b.overflowed() {
+            return None;
+        }
+        let r = self.b.import(of, x, &mut self.from);
+        if self.b.overflowed() {
+            return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let (back, memo) = self
+                .back
+                .get_or_insert_with(|| (of.same_nodes(), Map::default()));
+            let again = back.import(&self.b, r, memo);
+            assert!(
+                back.overflowed() || again == x,
+                "a lane boolean reordered for lowering is another function"
+            );
+        }
+        Some(r)
+    }
+
+    pub(crate) fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
+        self.b.node(b)
+    }
+
+    pub(crate) fn meet(&self, all: &[(Bool, bool)]) -> bool {
+        self.b.meet(all)
     }
 }
 

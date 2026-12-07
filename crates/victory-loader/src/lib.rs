@@ -22,11 +22,15 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+pub mod bench_route;
+#[cfg(windows)]
 mod console_insn;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
 pub mod detail;
+#[cfg(windows)]
+pub mod detour;
 pub mod dualsense;
 pub mod frame_rate;
 pub mod haptics;
@@ -72,6 +76,8 @@ pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::{disable_thread_calls, set_before_thread_shutdown};
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
+#[cfg(windows)]
+pub use tls::title_tls_index;
 #[cfg(windows)]
 pub use windows::{
     BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
