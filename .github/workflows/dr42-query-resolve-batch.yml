@@ -1,7 +1,7 @@
-name: DR XLV adjacent guest query ranges
+name: DR XLVI singleton query runs
 on:
   push:
-    branches: ['btd/dr45-query-adjacent-ranges-20261207']
+    branches: ['btd/dr46-query-singleton-runs-20261207']
 jobs:
   host:
     runs-on: windows-latest
