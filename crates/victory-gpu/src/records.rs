@@ -940,14 +940,40 @@ mod native_record_tests {
             }
 
             let list=host.new_list().unwrap();
+            let requests=prepared.iter().map(|p|(p.handle,victory_shader::ResourceType::Srv)).collect::<Vec<_>>();
+            let mirror=|start:u64,len:u64|{
+                let offset=start.checked_sub(0x32_2100_0000u64)?;
+                (len==128 && offset%128==0 && offset/128<count as u64).then_some((buffer.clone(),offset))
+            };
+            let proof=|at,kind|native_raw_proof_with(at,kind,|a,n|mirror(a,n).map(|(b,o)|(b.as_raw() as usize,o)));
+            let materialize=|key:&NativeRawKey,kind|native_raw_materialize_with(key,kind,mirror);
             let key=native_raw_key(&prepared);
-            if count==25 {assert!(key.is_none());assert!(list.prepare_native_raw(&prepared).is_none());continue;}
+            if count==25 {
+                assert!(key.is_none());
+                assert!(list.prepare_native_raw(&prepared).is_none());
+                assert!(list.prepare_native_wide_requests(&requests,true,proof,materialize).is_none());
+                continue;
+            }
             let key=key.unwrap();
             assert!(list.prepare_native_raw_keys(key.clone(),true,|_,_|None).is_none());
-            let first=list.prepare_native_raw_keys(key.clone(),true,|missing,_|{
-                assert_eq!(missing.len(),count);
-                native_raw_publish_reserved(&prepared)
-            }).unwrap();
+            let first=if count>8 {
+                assert!(list.prepare_native_wide_requests(&requests,true,proof,|_,_|None).is_none());
+                // Refuse a changed final proof after allocation; no failed lease is cached.
+                let calls=std::cell::Cell::new(0usize);
+                assert!(list.prepare_native_wide_requests(&requests,true,|at,kind|{
+                    let n=calls.get();calls.set(n+1);
+                    if n>=count {None}else{proof(at,kind)}
+                },materialize).is_none());
+                let indices=list.prepare_native_wide_requests(&requests,true,proof,materialize).unwrap();
+                assert_eq!(list.prepare_native_wide_requests(&requests,true,proof,|_,_|panic!("re-published exact wide request")).unwrap(),indices);
+                println!("DR38_WIDE_REQUEST_EXACT count={count}");
+                indices
+            }else{
+                list.prepare_native_raw_keys(key.clone(),true,|missing,_|{
+                    assert_eq!(missing.len(),count);
+                    native_raw_publish_reserved(&prepared)
+                }).unwrap()
+            };
             assert_eq!(first.len(),count);
             assert!(first.windows(2).all(|p|p[1]==p[0]+1));
             assert_eq!(list.prepare_native_raw_keys(key.clone(),true,|_,_|panic!("re-published exact key")).unwrap(),first);
@@ -955,6 +981,7 @@ mod native_record_tests {
             corrupt[7]^=1;
             crate::descriptor::put_record_range(prepared[count-1].handle,corrupt[4..].try_into().unwrap());
             assert!(native_raw_key(&prepared).is_none());
+            if count>8 {assert!(list.prepare_native_wide_requests(&requests,true,proof,materialize).is_none());}
             crate::descriptor::put_record_range(prepared[count-1].handle,prepared[count-1].words[4..].try_into().unwrap());
             assert_eq!(native_raw_key(&prepared).unwrap(),key);
             for (i,p) in prepared.iter().enumerate(){
