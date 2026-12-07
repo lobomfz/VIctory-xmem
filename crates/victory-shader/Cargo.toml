@@ -26,6 +26,15 @@ harness = false
 name = "isa_probe"
 required-features = ["host"]
 
+# Its tests run with the crate's (`cargo test -p victory-shader`).
+[[example]]
+name = "retranslate"
+test = true
+
+[dev-dependencies]
+tempfile.workspace = true
+victory-core.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 windows = { workspace = true, optional = true, features = [
