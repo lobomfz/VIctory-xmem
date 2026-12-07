@@ -6498,8 +6498,11 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,"exact_key_validation",prepared.len(),key.is_some());
         self.prepare_native_raw_keys(key?, Self::native_raw_cache_enabled(), |missing, keys| {
-            let selected: Vec<_> = missing.iter().map(|&i| &prepared[i]).collect();
-            let lease=crate::records::native_raw_publish_selected(&selected)?;
+            // The admission bound is already proved by native_raw_key.
+            // Avoid an allocation just to carry references to this batch.
+            let mut selected=[prepared.first()?;crate::records::NATIVE_RAW_MAX];
+            for (dst,&i) in selected.iter_mut().zip(missing) { *dst=&prepared[i]; }
+            let lease=crate::records::native_raw_publish_selected(&selected[..missing.len()])?;
             // Publication already revalidates every selected record for a
             // full wide batch. Revalidate retained entries for partial reuse.
             if prepared.len()>8 && missing.len()!=prepared.len()
@@ -6522,8 +6525,10 @@ impl HostList {
                     return Some((0..key.len() as u32).map(|i| first_slot+i).collect());
                 }
             } else if deferred.native_raw_cache.is_empty() && deferred.native_raw_entries.is_empty() {
-                let missing: Vec<usize> = (0..key.len()).collect();
-                let lease = publish(&missing,&key)?;
+                const ALL:[usize;crate::records::NATIVE_RAW_MAX]=[
+                    0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,
+                ];
+                let lease = publish(&ALL[..key.len()],&key)?;
                 let first = lease.index();
                 let end = first.checked_add(key.len() as u32)?;
                 let indices = (first..end).collect();
