@@ -946,7 +946,7 @@ mod native_record_tests {
             assert!(list.prepare_native_raw_keys(key.clone(),true,|_,_|None).is_none());
             let first=list.prepare_native_raw_keys(key.clone(),true,|missing,_|{
                 assert_eq!(missing.len(),count);
-                native_raw_publish(&prepared)
+                native_raw_publish_reserved(&prepared)
             }).unwrap();
             assert_eq!(first.len(),count);
             assert!(first.windows(2).all(|p|p[1]==p[0]+1));
