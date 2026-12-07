@@ -4414,6 +4414,7 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        if crate::query::guest::enabled() {list.guest_query_uncertain();}
         #[cfg(feature = "diagnostics")]
         let began =
             crate::pipeline::is_builder(self.pipeline as This).then(crate::clock::Instant::now);
@@ -5193,6 +5194,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        if crate::query::guest::enabled() {list.guest_query_uncertain();}
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -5484,6 +5486,7 @@ impl State {
             self.drew(list, self.draw_pipeline());
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        if (!ran || rects) && crate::query::guest::enabled() {list.guest_query_uncertain();}
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5592,6 +5595,7 @@ impl State {
             self.drew(list, self.draw_pipeline());
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        if (!ran || self.topology==RECTANGLES) && crate::query::guest::enabled() {list.guest_query_uncertain();}
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]

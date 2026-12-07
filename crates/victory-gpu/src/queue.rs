@@ -328,6 +328,9 @@ const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Written {
     Value(u64),
+    /// A native binary query result, resolved after GPU completion.
+    #[cfg(windows)]
+    NativeBinary(u64),
     /// The GPU clock: [`TIMESTAMP_FREQUENCY`] ticks per second since the
     /// process started (our GPU work is done on the CPU's timeline).
     GpuTimestamp,
@@ -340,6 +343,8 @@ impl Written {
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         let value = match self {
             Written::Value(v) => v,
+            #[cfg(windows)]
+            Written::NativeBinary(token)=>crate::query::guest::value(token),
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<crate::clock::Instant> =
                     std::sync::OnceLock::new();
@@ -717,6 +722,22 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
 static FUNCTIONS: Table<36> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 
+#[cfg(all(test,windows))]
+pub(crate) fn dr50_submit_wait(list:This) {
+    use crate::object::slot;
+    let null=std::ptr::null();
+    let mut q=null;
+    assert_eq!(create(null,&QueueDesc {kind:0,priority:0,flags:0,nodes:0},&QUEUE_IIDS[0],&mut q),S_OK);
+    let mut fence=null;
+    assert_eq!(crate::fence::create(null,0,0,&crate::fence::FENCE_IIDS[0],&mut fence),S_OK);
+    slot::<extern "system" fn(This,u32,*const This)>(q,0x50)(q,1,&list);
+    assert_eq!(signal(q,fence,1),S_OK);
+    before_sync();
+    crate::host::settle_for_fence();
+    assert_eq!(crate::fence::completed(fence),1);
+    for o in [q,fence] {assert_eq!(slot::<extern "system" fn(This)->u32>(o,0x10)(o),0);}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,6 +808,93 @@ mod tests {
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dr46_guest_binary_queue_retirement() {
+        let null=std::ptr::null();
+        let hidden=u64::from(!crate::query::guest::enabled());
+        let heap=crate::query::guest::test_heap(4);
+        let buffer=crate::resource::test_buffer(128);
+        let (data,_)=crate::resource::buffer_bytes(buffer).unwrap();
+        let (list,allocator)=crate::list::dr46_thin_guest_list();
+        let mut q=null;
+        assert_eq!(create(null,&QueueDesc{kind:0,priority:0,flags:0,nodes:0},&QUEUE_IIDS[0],&mut q),S_OK);
+        let mut fence=null;
+        assert_eq!(crate::fence::create(null,0,0,&crate::fence::FENCE_IIDS[0],&mut fence),S_OK);
+        let begin=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe0);
+        let end=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe8);
+        let resolve=slot::<extern "system" fn(This,This,u32,u32,u32,This,u64)>(list,0xf0);
+        let close=slot::<extern "system" fn(This)->HRESULT>(list,0x48);
+        let reset=slot::<extern "system" fn(This,This,This)->HRESULT>(list,0x50);
+        let submit=slot::<extern "system" fn(This,u32,*const This)>(q,0x50);
+        let signal=slot::<extern "system" fn(This,This,u64)->HRESULT>(q,signal_slot(q));
+        let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        unsafe {data.write_bytes(0xa5,128);}
+        begin(list,heap,1,0);end(list,heap,1,0);
+        resolve(list,heap,1,0,1,buffer,8);
+        resolve(list,heap,1,1,1,buffer,16);
+        assert_eq!(close(list),S_OK);
+        submit(q,1,&list);
+        assert_eq!(signal(q,fence,1),S_OK);
+        // Reset the guest front immediately. The detached recording must
+        // retain its own query heap, readback and ordered result tokens.
+        assert_eq!(reset(list,allocator,null),S_OK);
+        begin(list,heap,1,2);end(list,heap,1,2);
+        resolve(list,heap,1,2,1,buffer,24);
+        resolve(list,heap,1,0,1,buffer,32); // no producer in this recording
+        assert_eq!(close(list),S_OK);
+        submit(q,1,&list);
+        assert_eq!(signal(q,fence,2),S_OK);
+        assert_eq!(release(list),0);
+        assert_eq!(release(heap),0);
+        before_sync();
+        crate::host::settle_for_fence();
+        assert_eq!(crate::fence::completed(fence),2);
+        for (i,v) in [hidden,1,hidden,1].into_iter().enumerate() {
+            assert_eq!(unsafe {data.add(8+i*8).cast::<u64>().read_unaligned()},v);
+        }
+        assert!(unsafe {std::slice::from_raw_parts(data.add(40),88)}.iter().all(|v|*v==0xa5));
+        for o in [buffer,allocator,q,fence] {assert_eq!(release(o),0);}
+        println!("DR46_GUEST_BINARY actual queue submit/reset/release/fence retirement exact");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dr50_guest_binary_duplicate_submit_release() {
+        if !crate::query::guest::enabled() {return;}
+        let null=std::ptr::null();
+        let heap=crate::query::guest::test_heap(4);
+        let buffer=crate::resource::test_buffer(32);
+        let (data,_)=crate::resource::buffer_bytes(buffer).unwrap();
+        let (list,allocator)=crate::list::dr46_thin_guest_list();
+        let mut q=null;
+        assert_eq!(create(null,&QueueDesc {kind:0,priority:0,flags:0,nodes:0},&QUEUE_IIDS[0],&mut q),S_OK);
+        let mut fence=null;
+        assert_eq!(crate::fence::create(null,0,0,&crate::fence::FENCE_IIDS[0],&mut fence),S_OK);
+        unsafe {data.write_bytes(0xa5,32);}
+        slot::<extern "system" fn(This,This,u32,u32)>(list,0xe0)(list,heap,1,0);
+        slot::<extern "system" fn(This,This,u32,u32)>(list,0xe8)(list,heap,1,0);
+        slot::<extern "system" fn(This,This,u32,u32,u32,This,u64)>(list,0xf0)(list,heap,1,0,1,buffer,8);
+        assert_eq!(slot::<extern "system" fn(This)->HRESULT>(list,0x48)(list),S_OK);
+        before_sync();
+        crate::host::settle_for_fence();
+        let before=crate::host::submissions().0;
+        slot::<extern "system" fn(This,u32,*const This)>(q,0x50)(q,2,[list,list].as_ptr());
+        let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        assert_eq!(release(list),0);
+        assert_eq!(release(heap),0);
+        assert_eq!(slot::<extern "system" fn(This,This,u64)->HRESULT>(q,signal_slot(q))(q,fence,1),S_OK);
+        before_sync();
+        crate::host::settle_for_fence();
+        assert_eq!(crate::fence::completed(fence),1);
+        assert_eq!(crate::host::submissions().0-before,2);
+        assert_eq!(unsafe {data.add(8).cast::<u64>().read_unaligned()},0);
+        assert!(unsafe {std::slice::from_raw_parts(data,8)}.iter().all(|b|*b==0xa5));
+        assert!(unsafe {std::slice::from_raw_parts(data.add(16),16)}.iter().all(|b|*b==0xa5));
+        for o in [buffer,allocator,q,fence] {assert_eq!(release(o),0);}
+        println!("DR50_GUEST_DUPLICATE two retired submissions, early release exact");
     }
 
     #[test]

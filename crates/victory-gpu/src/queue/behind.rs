@@ -939,6 +939,24 @@ fn room(queued: u64) {
 
 /// What a submission of `lists` is in the line.
 fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
+    if crate::query::guest::enabled() {
+        let mut start=0;
+        let mut jobs=Vec::new();
+        for end in 0..lists.len() {
+            if lists[start..end].contains(&lists[end]) && crate::list::replay_candidate(lists[end]) {
+                jobs.extend(jobs_of_chunk(this,&lists[start..end]));
+                start=end;
+            }
+        }
+        if start!=0 {
+            jobs.extend(jobs_of_chunk(this,&lists[start..]));
+            return jobs;
+        }
+    }
+    jobs_of_chunk(this,lists)
+}
+
+fn jobs_of_chunk(this:This,lists:&[This])->Vec<Job> {
     let queue = this as usize;
     // In one piece up to the first list that waits for a memory value; the
     // rest part by part, each behind its waits.

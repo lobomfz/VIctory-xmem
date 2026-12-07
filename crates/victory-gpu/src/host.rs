@@ -1285,6 +1285,10 @@ pub(crate) struct HostList {
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    guest_queries: Mutex<Option<Box<crate::query::guest::State>>>,
+    guest_query_present: std::sync::atomic::AtomicBool,
+    // 0: ordinary recording; 1: reusable, unsent; n+1: last flight n.
+    replay_sequence: std::sync::atomic::AtomicU64,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -2726,6 +2730,7 @@ fn placed_landed(finished: u64) {
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
+    native_queries: Vec<Option<crate::query::guest::Submission>>,
     /// Its number among the submissions started.
     number: u64,
     card: Option<CardPlan>,
@@ -2784,6 +2789,7 @@ struct Sent {
 /// shaders (as on the console, where the card reads title memory when it
 /// runs, not when the list is submitted).
 struct Flight {
+    native_queries: Vec<Option<crate::query::guest::Submission>>,
     number: u64,
     /// The value signalled on the host's fence behind it.
     fence: u64,
@@ -3323,6 +3329,11 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
+    // Never join two executions of the same reusable D3D12 body.
+    if next.iter().any(|n|n.replay_sequence.load(Ordering::Acquire)!=0
+        && ahead.iter().any(|a|std::ptr::eq(*a,*n))) {
+        return false;
+    }
     let mut written: Vec<(usize, usize)> = Vec::new();
     for list in &ahead {
         let deferred = list.deferred();
@@ -3857,14 +3868,20 @@ pub(crate) fn walls_trace() -> bool {
 /// ([`Flight`]) did not, at any stage: the flights' lists were settled
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
-fn read_backs(list: &HostList) {
+fn read_backs(list: &HostList) -> std::sync::MutexGuard<'_, Deferred> {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     let mut deferred = list.deferred();
     for observe in &deferred.after_gpu {
         observe();
     }
-    crate::texback::land(std::mem::take(&mut deferred.texture_backs));
+    if !deferred.texture_backs.is_empty() {
+        if list.replay_sequence.load(Ordering::Acquire)!=0 {
+            crate::texback::land_reusable(&deferred.texture_backs);
+        } else {
+            crate::texback::land(std::mem::take(&mut deferred.texture_backs));
+        }
+    }
     for (buffer, at, [row, rows, pitch]) in &deferred.backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -3901,6 +3918,7 @@ fn read_backs(list: &HostList) {
             }
         }
     }
+    deferred
 }
 
 impl Host {
@@ -4052,6 +4070,9 @@ impl Host {
                 allocator: Mutex::new((allocator, now_ms())),
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
+                guest_queries: Mutex::default(),
+                guest_query_present: Default::default(),
+                replay_sequence: Default::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -4242,6 +4263,8 @@ impl Host {
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed = Vec::new();
+        // Keep submission-local tokens alive through all following ordered writes.
+        let mut native_queries = Vec::new();
         let mut telling = crate::clock::Instant::now();
         for item in items {
             telling = match item {
@@ -4249,7 +4272,14 @@ impl Host {
                     last = flight.number;
                     placed_landed(last);
                     for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
+                        drop(read_backs(flight.lists[i].host()));
+                    }
+                    if !flight.native_queries.is_empty() {
+                        let completed = unsafe { self.fence.GetCompletedValue() };
+                        for snapshot in flight.native_queries.iter().flatten() {
+                            snapshot.land(completed != u64::MAX && completed >= flight.fence);
+                        }
+                        native_queries.append(&mut flight.native_queries);
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
@@ -4270,6 +4300,7 @@ impl Host {
                 }
             };
         }
+        drop(native_queries);
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
             if let Some(at) = landed_at {
@@ -4379,6 +4410,7 @@ impl Host {
                 order,
                 card: sent.card,
                 texture_back_ranges: sent.texture_back_ranges,
+                native_queries: sent.native_queries,
             }));
             items.extend(
                 sent.writes
@@ -4431,6 +4463,7 @@ impl Host {
                 order: Vec::new(),
                 card: sent.card,
                 texture_back_ranges: sent.texture_back_ranges,
+                native_queries: sent.native_queries,
             }));
             items.extend(
                 sent.writes
@@ -4488,6 +4521,22 @@ impl Host {
     /// ([`parts_in_one_call`]); the lists of ours join `pooled`, given back
     /// once the submission has run, as preludes are. The lists as they were
     /// if one could not be made.
+    fn native_query_snapshot(&self, body:&HostList,
+        lists:&mut Vec<Option<ID3D12CommandList>>,pooled:&mut Vec<Pooled>)
+        ->Option<crate::query::guest::Submission> {
+        if !body.has_native_query() {return None;}
+        let snapshot = body.guest_queries.lock().unwrap_or_else(|e|e.into_inner())
+            .as_ref()?.submission(self)?;
+        let taken = take_prelude(self)?;
+        unsafe {taken.list.Reset(&taken.allocator.0,None).ok()?;}
+        snapshot.record(&taken.list);
+        unsafe {taken.list.Close().ok()?;}
+        let command = taken.list.cast::<ID3D12CommandList>().ok()?;
+        lists.push(Some(command));
+        pooled.push(taken);
+        Some(snapshot)
+    }
+
     fn parts_in_one(
         &self,
         lists: Vec<Option<ID3D12CommandList>>,
@@ -4564,6 +4613,14 @@ impl Host {
         // waits for them first, one sent ahead only if preparing it reads
         // what they write.
         stage.next("submit: waiting for flights it reads from");
+        let native_enabled=crate::query::guest::enabled();
+        let replay_pending=||runs.iter().any(|l|l.replay_sequence.load(Ordering::Acquire)
+            .saturating_sub(1)>FINISHED.load(Ordering::Acquire));
+        if native_enabled && late && replay_pending() {
+            // Existing ordered retirement includes CPU publication. No
+            // allocator, descriptor or readback may be reused earlier.
+            relay_wait(WHY_SYNC, |_| !replay_pending());
+        }
         if !late {
             self.settle(WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
@@ -4615,6 +4672,13 @@ impl Host {
         }
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        if native_enabled {
+            for l in runs {
+                if l.replay_sequence.load(Ordering::Relaxed)!=0 {
+                    l.replay_sequence.store(this_submission+1,Ordering::Release);
+                }
+            }
+        }
         let started = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
         ahead.part(split::RECORDS);
@@ -4664,6 +4728,8 @@ impl Host {
         batch.refresh_front(runs);
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
+        let query_enabled = native_enabled && runs.iter().any(|l|l.has_native_query());
+        let mut native_queries = Vec::new();
         for list in runs {
             let uploads = list.run_deferred(&mut batch, &air);
             firsts.push(lists.len());
@@ -4684,6 +4750,9 @@ impl Host {
                 }
             }
             lists.push(list.list.cast().ok());
+            if query_enabled {
+                native_queries.push(self.native_query_snapshot(list, &mut lists, &mut pooled));
+            }
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -4791,10 +4860,15 @@ impl Host {
                         .map(crate::texback::Back::range),
                 );
             }
-            let writes = runs
-                .iter()
-                .flat_map(|l| l.deferred().writes.clone())
-                .collect();
+            let writes = if query_enabled {
+                runs.iter().zip(&native_queries).flat_map(|(list,snapshot)| {
+                    list.deferred().writes.clone().into_iter().map(move |(at,what,bytes)| {
+                        (at,crate::query::guest::Submission::rebind(what,snapshot.as_ref()),bytes)
+                    })
+                }).collect()
+            } else {
+                runs.iter().flat_map(|l| l.deferred().writes.clone()).collect()
+            };
             SUBMISSION_US[0].fetch_add(
                 (prepared - started).saturating_sub(settled).as_micros() as u64,
                 Ordering::Relaxed,
@@ -4803,6 +4877,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
             let sent = Sent {
+                native_queries,
                 number: this_submission,
                 card,
                 texture_back_ranges,
@@ -4905,12 +4980,26 @@ impl Host {
             add(C::NothingBack, 1);
             add(C::NothingBackUs, gpu.as_micros() as u64);
         }
-        for list in runs {
-            // Read backs first: a value written at the bottom of the pipe
-            // may be what tells the title that they are there.
-            read_backs(list);
-            for &(at, what, bytes) in &list.deferred().writes {
-                what.write(at as *mut u8, bytes);
+        let query_completed = if query_enabled {
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            completed != u64::MAX && completed >= *submitted
+        } else { false };
+        if query_enabled {
+            for (list,snapshot) in runs.iter().zip(&native_queries) {
+                let deferred=read_backs(list);
+                if let Some(snapshot)=snapshot {snapshot.land(query_completed);}
+                for &(at,what,bytes) in &deferred.writes {
+                    crate::query::guest::Submission::resolve_written(what,snapshot.as_ref()).write(at as *mut u8,bytes);
+                }
+            }
+        } else {
+            // Publish readbacks before bottom-of-pipe values, under one
+            // deferred guard. No native check per fallback result.
+            for list in runs {
+                let deferred=read_backs(list);
+                for &(at,what,bytes) in &deferred.writes {
+                    what.write(at as *mut u8,bytes);
+                }
             }
         }
         self.log_messages();
@@ -5162,6 +5251,9 @@ impl Host {
 impl HostList {
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        if crate::query::guest::enabled() {
+            if let Some(state)=self.guest_queries.lock().unwrap_or_else(|e|e.into_inner()).as_mut() {state.finish(self);}
+        }
         // Planes noted late by a use no draw or dispatch followed: their
         // pass is `twins_to_depth`'s.
         self.plane_late
@@ -5227,6 +5319,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.replay_sequence.store(0,Ordering::Relaxed);
         self.arena_uses.store(false, Ordering::Release);
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
@@ -5239,6 +5332,10 @@ impl HostList {
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
+        if crate::query::guest::enabled() {
+            self.guest_query_present.store(false,Ordering::Relaxed);
+            *self.guest_queries.lock().unwrap_or_else(|e|e.into_inner())=None;
+        }
         self.states
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -6112,6 +6209,45 @@ impl HostList {
         self.deferred()
             .backs
             .push((buffer, dst as usize, [row, rows, pitch]));
+    }
+
+    pub(crate) fn guest_query_uncertain(&self) {
+        if let Some(state)=self.guest_queries.lock().unwrap_or_else(|e|e.into_inner()).as_mut() {
+            state.uncertain(self);
+        }
+    }
+
+    // Native query writes remain individual and in the original order.
+    pub(crate) fn defer_native_query_words(&self,dst:*mut u8,first:u64,count:u32) {
+        let mut deferred=self.deferred();
+        deferred.writes.extend((0..count).map(|i|(dst as usize+i as usize*8,
+            crate::queue::Written::NativeBinary(first+u64::from(i)),8)));
+    }
+
+    pub(crate) fn has_native_query(&self)->bool {
+        self.guest_query_present.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn replay_safe(&self)->bool {
+        let d=self.deferred();
+        !self.arena_uses.load(Ordering::Acquire) && d.after_gpu.is_empty()
+            && !d.copies.iter().any(|s|matches!(s,Step::Run(_)|Step::Host(..)))
+    }
+
+    pub(crate) fn mark_reusable(&self) {
+        self.replay_sequence.store(1,Ordering::Release);
+    }
+
+    pub(crate) fn guest_query_mark(&self,id:u64,count:u32,index:u32,begin:bool) {
+        let mut state=self.guest_queries.lock().unwrap_or_else(|e|e.into_inner());
+        if state.is_none() {self.guest_query_present.store(true,Ordering::Release);}
+        state.get_or_insert_with(Default::default).mark(self,id,count,index,begin);
+    }
+
+    pub(crate) fn guest_query_resolve(&self,id:u64,first:u32,count:u32,dst:*mut u8)->bool {
+        if dst.is_null() {return false;}
+        self.guest_queries.lock().unwrap_or_else(|e|e.into_inner()).as_mut()
+            .is_some_and(|state|state.resolve(self,id,first,count,dst))
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -10530,4 +10666,53 @@ fn long_frame() {
             );
         }
     }
+}
+
+#[cfg(test)]
+impl Host {
+    pub(crate) fn dr35_timestamp_frequency(&self) -> u64 {
+        unsafe { self.queue.GetTimestampFrequency().unwrap() }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dr51_guest_binary_replay_texture_readback() {
+    let host=host().expect("WARP host");
+    let resource=crate::resource::dr47_query_target(28,1,4);
+    let target=crate::texback::Target::new(resource).expect("texture readback target");
+    let copy=target.copy.clone();
+    let (layout,at,size)=crate::resource::title_texture(resource).unwrap();
+    let body=host.new_list().unwrap();
+    body.settle(&copy,0x800);
+    let back=crate::texback::record(&body.list,target).unwrap();
+    body.deferred().texture_backs.push(back);
+    body.close();
+    assert!(body.replay_safe());
+    body.mark_reusable();
+    let rtv=host.rtv(Some(&copy.texture),None);
+    let mut linear=vec![0u8;64*64*4];
+    for (color,expected) in [
+        ([1.0,0.0,0.0,1.0],[255u8,0,0,255]),
+        ([0.0,1.0,0.0,1.0],[0,255,0,255]),
+        ([0.0,0.0,1.0,1.0],[0,0,255,255]),
+    ] {
+        let writer=host.new_list().unwrap();
+        writer.settle(&copy,4);
+        unsafe {writer.list.ClearRenderTargetView(rtv,&color,None);}
+        writer.close();
+        host.execute(&[&writer]);
+        host.execute(&[&body]);
+        let tiled=unsafe {std::slice::from_raw_parts(at as *const u8,size)};
+        layout.detile(tiled,0,0,&mut linear,256,16384).unwrap();
+        assert!(linear.chunks_exact(4).all(|p|p==expected));
+        assert_eq!(body.deferred().texture_backs.len(),1);
+    }
+    // The title allocation is no longer valid. Replaying the retained GPU
+    // body must not publish into freed title memory.
+    let release=crate::object::slot::<extern "system" fn(crate::object::This)->u32>(resource,0x10);
+    assert_eq!(release(resource),0);
+    host.execute(&[&body]);
+    assert_eq!(body.deferred().texture_backs.len(),1);
+    println!("DR51_TEXTURE_REPLAY 3 exact pixel passes and invalidated allocation");
 }

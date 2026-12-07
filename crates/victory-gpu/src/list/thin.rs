@@ -294,6 +294,8 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
+            // Flights retain the replay owner independently of this front.
+            unsafe { (*(inner.back as *mut List)).replay=None; }
             held(&BACKS).push(inner.back);
         }
     }
@@ -515,7 +517,7 @@ plain! {
     COPY_RESOURCE_X copy_resource_x = super::copy_resource_x, (dst: This, src: This, flags: u32);
     COPY_MEMORY copy_memory = super::copy_memory, (dst: u64, src: u64, len: u64, flags: u32);
     RESOLVE resolve = super::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32);
-    RESOLVE_QUERIES resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
+    RESOLVE_QUERIES resolve_queries = super::resolve_queries_legacy, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
@@ -544,6 +546,26 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const GUEST_QUERY_MARK:u64=after(17);
+const GUEST_QUERY_RESOLVE:u64=after(18);
+
+extern "system" fn guest_begin(this:This,heap:This,kind:u32,index:u32) {
+    if crate::query::guest::enabled() && kind==1 {
+        let (id,count)=crate::query::guest::token(heap,kind).unwrap_or((0,0));
+        front(this).put(GUEST_QUERY_MARK,&[id,u64::from(count),u64::from(index),1]);
+    }
+}
+extern "system" fn guest_end(this:This,heap:This,kind:u32,index:u32) {
+    if crate::query::guest::enabled() && kind==1 {
+        let (id,count)=crate::query::guest::token(heap,kind).unwrap_or((0,0));
+        front(this).put(GUEST_QUERY_MARK,&[id,u64::from(count),u64::from(index),0]);
+    }
+}
+extern "system" fn guest_resolve(this:This,heap:This,kind:u32,first:u32,count:u32,buffer:This,offset:u64) {
+    if let Some((id,_))=crate::query::guest::token(heap,kind) {
+        front(this).put(GUEST_QUERY_RESOLVE,&[id,u64::from(first),u64::from(count),buffer as u64,offset]);
+    } else {resolve_queries(this,heap,kind,first,count,buffer,offset);}
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -905,6 +927,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
+            GUEST_QUERY_MARK => super::guest_query_mark(list,w[0],w[1] as u32,w[2] as u32,w[3]!=0),
+            GUEST_QUERY_RESOLVE => super::guest_query_resolve(list,w[0],w[1] as u32,w[2] as u32,w[3] as This,w[4]),
             RESET => {
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling()
@@ -1021,6 +1045,14 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
+pub(super) const fn native_table(newer:bool)->[*const ();160] {
+    let mut f=table(newer);
+    f[28]=guest_begin as *const ();
+    f[29]=guest_end as *const ();
+    f[30]=guest_resolve as *const ();
+    f
+}
+
 const MINE: [(usize, *const ()); 50] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
@@ -1096,6 +1128,24 @@ mod tests {
                 "slot {slot} is written down and not there"
             );
         }
+    }
+
+    #[test]
+    fn dr47_guest_binary_legacy_table_exact() {
+        for newer in [false,true] {
+            let legacy=table(newer);
+            let native=native_table(newer);
+            for slot in 0..160 {
+                if !matches!(slot,28|29|30) {assert_eq!(legacy[slot],native[slot]);}
+            }
+            assert_eq!(legacy[28],super::super::query_mark as *const ());
+            assert_eq!(legacy[29],super::super::query_mark as *const ());
+            assert_eq!(legacy[30],resolve_queries as *const ());
+            assert_eq!(native[28],guest_begin as *const ());
+            assert_eq!(native[29],guest_end as *const ());
+            assert_eq!(native[30],guest_resolve as *const ());
+        }
+        println!("DR47_LEGACY_TABLE exact original query dispatch");
     }
 
     /// Arguments come out of a stream as they went in.

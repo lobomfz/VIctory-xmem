@@ -314,6 +314,19 @@ pub(crate) fn land(backs: Vec<Back>) {
     flush();
 }
 
+/// A reusable recording still owns the GPU readback resources. Publish
+/// the last result for each allocation without moving its buffer to POOL.
+/// The existing submission retirement serializes each use of the body.
+pub(crate) fn land_reusable(backs:&[Back]) {
+    if backs.is_empty() {return;}
+    flush();
+    for (i,back) in backs.iter().enumerate() {
+        if !backs[i+1..].iter().any(|later|later.key()==back.key()) {
+            put(back);
+        }
+    }
+}
+
 pub(crate) fn flush() {
     if !WAITS.load(Ordering::Acquire) {
         return;

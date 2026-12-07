@@ -552,6 +552,19 @@ pub(crate) fn create_native_graphics(
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
 
+#[cfg(all(test,windows))]
+pub(crate) fn dr47_test_graphics(host:host::HostPipeline)->This {
+    let pipeline=Box::new(Pipeline {
+        object:Object::new(&FUNCTIONS),packet:[0;8],shaders:Vec::new(),
+        bound:std::sync::atomic::AtomicBool::new(false),
+        host:Arc::new(make::Pending::dr47_test_ready(host)),
+        builder:false,native:None,
+    });
+    let mut out=std::ptr::null();
+    assert_eq!(object::hand_out(PIPELINE,pipeline,&PIPELINE_IIDS[0],&PIPELINE_IIDS,&mut out),object::S_OK);
+    out
+}
+
 #[cfg(windows)]
 pub(crate) fn fixed_triangle(this: This) -> bool {
     !this.is_null()

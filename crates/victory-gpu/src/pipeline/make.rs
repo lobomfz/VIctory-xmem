@@ -78,6 +78,14 @@ impl Pending {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn dr47_test_ready(host:HostPipeline)->Pending {
+        let p=Self::new(Vec::new(),None);
+        assert!(p.made.set(Some(host)).is_ok());
+        p.used.store(true,Ordering::Relaxed);
+        p
+    }
+
     pub(crate) fn without_host() -> Pending {
         let p = Pending::new(Vec::new(), None);
         let _ = p.made.set(None);

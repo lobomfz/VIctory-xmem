@@ -123,6 +123,8 @@ struct List {
     #[cfg(windows)]
     borrow_recording: bool,
     #[cfg(windows)]
+    replay: Option<std::sync::Arc<Replay>>,
+    #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
@@ -180,8 +182,23 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// With it go the upload memory and the dynamic descriptor slots its
 /// commands name, kept until it has run.
 #[cfg(windows)]
-pub(crate) struct Detached {
-    host: crate::host::HostList,
+pub(crate) enum Detached {
+    Owned {
+        host: crate::host::HostList,
+        _uploads: Vec<Upload>,
+        _state: crate::draw::State,
+    },
+    Shared {
+        owner: std::sync::Arc<Replay>,
+        part: usize,
+    },
+}
+
+// A closed native recording owns every part and the descriptor/upload
+// storage used by all of them. The front and each flight retain this owner.
+#[cfg(windows)]
+pub(crate) struct Replay {
+    parts: Vec<Part>,
     _uploads: Vec<Upload>,
     _state: crate::draw::State,
 }
@@ -189,14 +206,17 @@ pub(crate) struct Detached {
 #[cfg(windows)]
 impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
-        &self.host
+        match self {
+            Self::Owned {host,..} => host,
+            Self::Shared {owner,part} => &owner.parts[*part].host,
+        }
     }
 
     /// Releases this list's dynamic descriptor slots once its GPU submission
     /// has completed, without waiting for the lag its host list is reset
     /// after (`crate::host::BURY_LAG`): the slots ran out at ~10k draws a frame.
     pub(crate) fn release_tables(&mut self) {
-        self._state.tables_done();
+        if let Self::Owned {_state,..}=self { _state.tables_done(); }
     }
 }
 
@@ -279,13 +299,10 @@ fn detach_host(list: &mut List) -> Option<crate::host::HostList> {
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     for (
         i,
-        Detached {
-            host,
-            _uploads,
-            _state,
-        },
+        detached,
     ) in lists.into_iter().enumerate()
     {
+        let Detached::Owned {host,_uploads,_state}=detached else {continue;};
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
@@ -399,7 +416,45 @@ pub(crate) fn cut_list(this: This) -> bool {
     // SAFETY: one of our lists, closed and submitted: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
+    if let Some(replay)=&list.replay {
+        return replay.parts.len()>1 || !replay.parts[0].waits.is_empty();
+    }
     !list.earlier.is_empty() || !list.gate.is_empty()
+}
+
+#[cfg(windows)]
+fn can_replay(list:&List)->bool {
+    if list.replay.is_some() {return true;}
+    if !crate::query::guest::enabled() {return false;}
+    let Some(host)=list.host.as_ref() else {return false;};
+    if !host.has_native_query() && !list.earlier.iter().any(|p|p.host.has_native_query()) {
+        return false;
+    }
+    // Callback and arena recordings still require a replay protocol.
+    // Texture readbacks stay owned by the shared recording until retirement.
+    host.replay_safe() && list.earlier.iter().all(|p|p.host.replay_safe())
+}
+
+#[cfg(windows)]
+pub(crate) fn replay_candidate(this:This)->bool {
+    !this.is_null() && can_replay(unsafe {&*this.cast::<List>()})
+}
+
+#[cfg(windows)]
+fn reusable(list:&mut List)->Option<std::sync::Arc<Replay>> {
+    if let Some(replay)=&list.replay {return Some(replay.clone());}
+    if !can_replay(list) {return None;}
+    let host=detach_host(list)?;
+    let mut parts=std::mem::take(&mut list.earlier);
+    parts.push(Part {waits:std::mem::take(&mut list.gate),host});
+    for part in &parts {part.host.mark_reusable();}
+    let replay=std::sync::Arc::new(Replay {
+        parts,
+        _uploads:std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e|e.into_inner())),
+        _state:std::mem::take(&mut *list.state.lock().unwrap_or_else(|e|e.into_inner())),
+    });
+    list.replay=Some(replay.clone());
+    Some(replay)
 }
 
 /// What a queue is given for submitted lists that were cut at their waits:
@@ -443,35 +498,23 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = detach_host(list) else {
-            continue;
+        let pieces:Vec<(Vec<ValueWait>,Detached)>=if let Some(owner)=reusable(list) {
+            owner.parts.iter().enumerate().map(|(part,p)|(
+                p.waits.clone(),Detached::Shared {owner:owner.clone(),part}
+            )).collect()
+        } else {
+            let Some(host)=detach_host(list) else {continue;};
+            let earlier=std::mem::take(&mut list.earlier);
+            let gate=std::mem::take(&mut list.gate);
+            let uploads=std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e|e.into_inner()));
+            let state=std::mem::take(&mut *list.state.lock().unwrap_or_else(|e|e.into_inner()));
+            let mut pieces:Vec<_>=earlier.into_iter().map(|p|(
+                p.waits,Detached::Owned {host:p.host,_uploads:Vec::new(),_state:Default::default()}
+            )).collect();
+            pieces.push((gate,Detached::Owned {host,_uploads:uploads,_state:state}));
+            pieces
         };
-        let earlier = std::mem::take(&mut list.earlier);
-        let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
-        let single = earlier.is_empty() && gate.is_empty();
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
-            .into_iter()
-            .map(|part| {
-                (
-                    part.waits,
-                    Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: Default::default(),
-                    },
-                )
-            })
-            .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: state,
-            },
-        ));
+        let single=pieces.len()==1 && pieces[0].0.is_empty();
         let mut last = None;
         for (waits, detached) in pieces {
             if !waits.is_empty() {
@@ -509,7 +552,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
-        let (host, uploads, state) = unsafe {
+        let detached = unsafe {
+            if let Some(owner)=reusable(&mut *list) {
+                debug_assert!(owner.parts.len()==1 && owner.parts[0].waits.is_empty());
+                Detached::Shared {owner,part:0}
+            } else {
             let Some(host) = detach_host(&mut *list) else {
                 continue;
             };
@@ -517,17 +564,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
                 std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
-            (host, uploads, state)
+            Detached::Owned {host,_uploads:uploads,_state:state}
+            }
         };
         order.push(taken.len());
-        taken.push((
-            this,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: state,
-            },
-        ));
+        taken.push((this,detached));
     }
     (taken.into_iter().map(|(_, d)| d).collect(), order)
 }
@@ -611,14 +652,26 @@ fn new_list(
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     #[cfg(not(windows))]
     let _ = thin;
+    #[cfg(windows)]
+    let native=crate::query::guest::enabled();
+    #[cfg(not(windows))]
+    let native=false;
     let list = Box::new(List {
-        object: match (crate::device::newer(), thin) {
-            (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
-            (false, false) => Object::new(&LIST_FUNCTIONS),
+        object: match (crate::device::newer(), thin, native) {
             #[cfg(windows)]
-            (true, true) => Object::new(&NEWER_THIN_FUNCTIONS),
+            (true,false,true)=>Object::new(&NEWER_NATIVE_LIST_FUNCTIONS),
             #[cfg(windows)]
-            (false, true) => Object::new(&THIN_FUNCTIONS),
+            (false,false,true)=>Object::new(&NATIVE_LIST_FUNCTIONS),
+            #[cfg(windows)]
+            (true,true,true)=>Object::new(&NEWER_NATIVE_THIN_FUNCTIONS),
+            #[cfg(windows)]
+            (false,true,true)=>Object::new(&NATIVE_THIN_FUNCTIONS),
+            (true, false, _) => Object::new(&NEWER_LIST_FUNCTIONS),
+            (false, false, _) => Object::new(&LIST_FUNCTIONS),
+            #[cfg(windows)]
+            (true, true, _) => Object::new(&NEWER_THIN_FUNCTIONS),
+            #[cfg(windows)]
+            (false, true, _) => Object::new(&THIN_FUNCTIONS),
             #[cfg(not(windows))]
             _ => Object::new(&LIST_FUNCTIONS),
         },
@@ -642,6 +695,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
             }),
         #[cfg(windows)]
         borrow_recording: false,
+        #[cfg(windows)]
+        replay: None,
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -712,6 +767,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.replay=None;
         list.earlier.clear();
         list.gate.clear();
         if list.borrow_recording && list.host.is_none() {
@@ -1662,7 +1718,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 
 /// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
 /// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+extern "system" fn query_mark(_:This,_heap:This,_kind:u32,_index:u32) {}
 
 #[cfg(all(test,windows))]
 static DR42_QUERY_LEGACY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
@@ -1691,6 +1747,38 @@ fn query_range_from(kind:u32,count:u32,(data,size):(*mut u8,u64),offset:u64)->Op
     (!dst.is_null()).then_some((dst,what,count))
 }
 
+extern "system" fn query_begin(this:This,heap:This,kind:u32,index:u32) {
+    #[cfg(windows)]
+    if crate::query::guest::enabled() && kind==1 {
+        let (id,count)=crate::query::guest::token(heap,kind).unwrap_or((0,0));
+        guest_query_mark(this,id,count,index,true);
+    }
+    #[cfg(not(windows))]
+    let _=(this,heap,kind,index);
+}
+extern "system" fn query_end(this:This,heap:This,kind:u32,index:u32) {
+    #[cfg(windows)]
+    if crate::query::guest::enabled() && kind==1 {
+        let (id,count)=crate::query::guest::token(heap,kind).unwrap_or((0,0));
+        guest_query_mark(this,id,count,index,false);
+    }
+    #[cfg(not(windows))]
+    let _=(this,heap,kind,index);
+}
+#[cfg(windows)]
+fn guest_query_mark(this:This,id:u64,count:u32,index:u32,begin:bool) {
+    if list_type(this)==0 && let Some(list)=host_list(this) {list.guest_query_mark(id,count,index,begin);}
+}
+#[cfg(windows)]
+fn guest_query_resolve(this:This,id:u64,first:u32,count:u32,buffer:This,offset:u64) {
+    if id!=0 && list_type(this)==0 && let Some(list)=host_list(this)
+        && let Some((data,size))=crate::resource::buffer_bytes(buffer)
+        && offset.checked_add(u64::from(count)*8).is_some_and(|end|end<=size)
+        && list.guest_query_resolve(id,first,count,unsafe {data.add(offset as usize)})
+    {return;}
+    resolve_queries_legacy(this,std::ptr::null(),1,first,count,buffer,offset);
+}
+
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
 /// (type 2) are the GPU clock then; occlusion counts (0) say a million
@@ -1707,6 +1795,15 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    #[cfg(windows)]
+    if let Some((id,_))=crate::query::guest::token(_heap,kind) {
+        guest_query_resolve(this,id,_first,count,buffer,offset);
+        return;
+    }
+    resolve_queries_legacy(this,_heap,kind,_first,count,buffer,offset);
+}
+
+extern "system" fn resolve_queries_legacy(this:This,_heap:This,kind:u32,_first:u32,count:u32,buffer:This,offset:u64) {
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -2049,6 +2146,7 @@ mod state {
         _payload: u64,
     ) {
         super::count_draw();
+        if crate::query::guest::enabled() && let Some(list)=super::host_list(this) {list.guest_query_uncertain();}
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
@@ -2208,6 +2306,8 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     count_add(1, 0, 1);
+    #[cfg(windows)]
+    if crate::query::guest::enabled() && let Some(list)=host_list(this) {list.guest_query_uncertain();}
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
@@ -2570,7 +2670,7 @@ const METHODS: [(usize, *const ()); 52] = [
 const MORE_METHODS: [(usize, *const ()); 9] = [
     (28, query_mark as *const ()),             // 0xe0 BeginQuery
     (29, query_mark as *const ()),             // 0xe8 EndQuery
-    (30, resolve_queries as *const ()),        // 0xf0
+    (30, resolve_queries_legacy as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310
     (99, driver_hint as *const ()),            // 0x318
@@ -2633,6 +2733,41 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 #[cfg(windows)]
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
+#[cfg(windows)]
+const fn native_list_table(newer:bool)->[*const ();160] {
+    let mut f=list_table(newer);
+    f[28]=query_begin as *const ();
+    f[29]=query_end as *const ();
+    f[30]=resolve_queries as *const ();
+    f
+}
+#[cfg(windows)]
+static NATIVE_LIST_FUNCTIONS:Table<160>=Table(native_list_table(false));
+#[cfg(windows)]
+static NEWER_NATIVE_LIST_FUNCTIONS:Table<160>=Table(native_list_table(true));
+#[cfg(windows)]
+static NATIVE_THIN_FUNCTIONS:Table<160>=Table(thin::native_table(false));
+#[cfg(windows)]
+static NEWER_NATIVE_THIN_FUNCTIONS:Table<160>=Table(thin::native_table(true));
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr46_thin_guest_list()->(This,This) {
+    let null=std::ptr::null();
+    let mut allocator=null;
+    assert_eq!(create_allocator(null,0,&ALLOCATOR_IIDS[0],&mut allocator),S_OK);
+    let mut list=null;
+    assert_eq!(create_list(null,0,0,allocator,null,&LIST_IIDS[1],&mut list),S_OK);
+    assert!(host_list(list).is_none());
+    (list,allocator)
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr46_direct_guest_list()->This {
+    let mut list=std::ptr::null();
+    assert_eq!(object::hand_out(LIST,boxed(0,std::ptr::null(),false),&LIST_IIDS[1],&LIST_IIDS,&mut list),S_OK);
+    list
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2686,6 +2821,72 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dr46_guest_binary_thin_retirement() {
+        let enabled=crate::query::guest::enabled();
+        let hidden=u64::from(!enabled);
+        let host=crate::host::host().expect("WARP host");
+        let null=std::ptr::null();
+        let heap=crate::query::guest::test_heap(4);
+        let mut allocator=null;
+        assert_eq!(create_allocator(null,0,&ALLOCATOR_IIDS[0],&mut allocator),S_OK);
+        let mut list=null;
+        assert_eq!(create_list(null,0,0,allocator,null,&LIST_IIDS[1],&mut list),S_OK);
+        let buffer=crate::resource::test_buffer(128);
+        let (data,_)=crate::resource::buffer_bytes(buffer).unwrap();
+        let begin=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe0);
+        let end=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe8);
+        let resolve=slot::<extern "system" fn(This,This,u32,u32,u32,This,u64)>(list,0xf0);
+        let close=slot::<extern "system" fn(This)->HRESULT>(list,0x48);
+        let reset=slot::<extern "system" fn(This,This,This)->HRESULT>(list,0x50);
+        let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        let run=|| {
+            assert_eq!(close(list),S_OK);
+            let translated=thin::submitted(&[list]);
+            translated[0].wait();
+            assert!(unsafe {std::slice::from_raw_parts(data,128)}.iter().all(|b|*b==0xa5));
+            host.execute(&[host_list(translated[0].back()).expect("translated")]);
+            drop(translated);
+            assert_eq!(reset(list,allocator,null),S_OK);
+        };
+        unsafe {data.write_bytes(0xa5,128);}
+        begin(list,heap,1,0);end(list,heap,1,0);
+        resolve(list,heap,1,0,1,buffer,8);
+        resolve(list,heap,1,1,1,buffer,16); // incomplete fallback
+        resolve(list,heap,1,1,1,buffer,24);
+        resolve(list,heap,1,0,1,buffer,24); // earlier fallback overwritten
+        resolve(list,heap,1,0,1,buffer,32);
+        resolve(list,heap,1,1,1,buffer,32); // later fallback overwrites
+        resolve(list,null,0,0,1,buffer,40);
+        resolve(list,null,0,0,1,buffer,48);
+        resolve(list,heap,1,0,1,buffer,40);
+        resolve(list,heap,1,0,1,buffer,48);
+        resolve(list,null,0,0,1,buffer,48);
+        resolve(list,null,1,0,1,buffer,56);
+        resolve(list,heap,1,0,1,buffer,u64::MAX-7);
+        run();
+        for (i,v) in [hidden,1,hidden,1,hidden,1<<20,1].into_iter().enumerate() {
+            assert_eq!(unsafe {data.add(8+i*8).cast::<u64>().read_unaligned()},v);
+        }
+        assert!(unsafe {std::slice::from_raw_parts(data.add(64),64)}.iter().all(|b|*b==0xa5));
+        unsafe {data.write_bytes(0xa5,128);}
+        resolve(list,heap,1,0,1,buffer,8); // new recording, no producer
+        begin(list,heap,1,0);begin(list,heap,1,1);end(list,heap,1,1);
+        resolve(list,heap,1,1,1,buffer,16); // invalid nested producer
+        run();
+        assert_eq!(unsafe {data.add(8).cast::<u64>().read_unaligned()},1);
+        assert_eq!(unsafe {data.add(16).cast::<u64>().read_unaligned()},1);
+        unsafe {data.write_bytes(0xa5,128);}
+        begin(list,heap,1,2);end(list,heap,1,2);
+        resolve(list,heap,1,2,1,buffer,8);
+        assert_eq!(release(heap),0); // captured identity, not a dereferenced guest pointer
+        run();
+        assert_eq!(unsafe {data.add(8).cast::<u64>().read_unaligned()},hidden);
+        for o in [buffer,list,allocator] {assert_eq!(release(o),0);}
+        println!("DR46_GUEST_BINARY thin retire, ordered overlap, generation and invalid fallback exact enabled={enabled}");
     }
 
     #[cfg(windows)]
