@@ -929,3 +929,6 @@ pub(super) fn line() -> Option<String> {
         n[WARM]
     ))
 }
+
+#[cfg(all(test, windows))]
+mod read_ahead_bench;
