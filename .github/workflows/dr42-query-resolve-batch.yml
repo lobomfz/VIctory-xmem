@@ -1,0 +1,15 @@
+name: DR XLII actual guest query resolve batching
+on:
+  push:
+    branches: ['btd/dr42-independent-query-resolve-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib resolve_queries_rejects_overflowing_offset -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr42_query_resolve_batch_exact_and_timing -- --nocapture --test-threads=1
