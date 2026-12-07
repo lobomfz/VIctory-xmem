@@ -45,10 +45,14 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 |---|---|---|---|
 | `VICTORY_KBM_PC` | unset | 0, 1 | PC-style keyboard and mouse (see [Controls](CONTROLS.md)) |
 | `VICTORY_DUALSENSE` | unset | 0, 1 | DualSense on USB: light bar, adaptive triggers and haptics |
+| `VICTORY_DUALSENSE_ICONS_PATH` | unset | folder | With `VICTORY_DUALSENSE=1`: PlayStation button prompts and controller picture, built with `tools/dualsense-icons.py` ([instructions](DUALSENSE-ICONS.md)). Unset keeps the Xbox icons |
 | `VICTORY_DUALSHOCK` | unset | 0, 1 | DualShock 4 on USB or Bluetooth: light bar colours only |
 | `VICTORY_RUMBLE_GAIN` | `2` | 0.5 to 8 | Controller motor strength |
 | `VICTORY_DUALSENSE_RUMBLE` | unset | 0, 1 | `0`: leaves the motors of either Sony controller alone. The name is historical; it applies to both |
 | `VICTORY_HAPTICS_GAIN_DB` | `8` | 0, 4, 8, 12, 14 | DualSense haptics gain in dB |
+| `VICTORY_SPEAKER` | unset | 0, 1 | Controller speaker: plays the title's pad-speaker sounds (effect route 6) on the DualSense speaker; `0` turns the speaker off and leaves those sounds on the TV |
+| `VICTORY_SPEAKER_GAIN_DB` | `10` | any dB | Controller-speaker gain |
+| `VICTORY_SPEAKER_SCANNER` | unset | 0, 1 | Plays the cop scanner on the controller speaker too when set to `1`. It captures the scanner's own `ScannerPos`/`ScannerFE` buses, so the TV keeps the scanner and the speaker gets a copy. Unset or `0` leaves the scanner on the TV only; needs `VICTORY_SPEAKER` |
 | `MUTE` | unset | 0, 1 | `1`: no sound |
 
 The audio coprocessor's convolutions (reverbs) are not computed. A convolution whose impulse response has at least 98% of its energy in its first ~64 ms (a speaker filter, such as the phone) passes its input through; room reverbs give silence, so rooms sound dry. The log line "audio DSP stream shape first activated" appears once for each response shape, with `passes` and `early_share` (that energy share).
@@ -163,7 +167,7 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_MENU=0` | Disables the settings menu |
 | `VICTORY_MOUSE_SENS` | Scales mouse look |
 | `VICTORY_MOUSE_INVERT_Y=1` | Inverts mouse Y |
-| `VICTORY_HAPTICS_LOG=1` | Logs haptic levels |
+| `VICTORY_HAPTICS_LOG=1` | Logs haptic and speaker levels |
 | `VICTORY_BENCH_MINUTES` | Benchmark length: 1 to 240, default 5 |
 | `VICTORY_METER_OCCLUDED=1` | The frame meter also counts frames the swap chain did not show because the window is covered, for timing runs behind other windows. Off by default |
 | `VICTORY_BENCH_ROUTE` | `downtown`, or the experimental `drive`: a route for benchmark runs; see [Benchmark routes](../README.md#benchmark-routes). Off without it |
