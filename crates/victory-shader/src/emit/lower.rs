@@ -2046,6 +2046,22 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+// Opt in until WARP and the final AMD compiler gates are qualified.
+fn exact_norm_split_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_EXACT_NORM_SPLIT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_NORM_SPLIT").as_deref()
+        == Some(std::ffi::OsStr::new("1")))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_EXACT_NORM_SPLIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether the results of 16-bit float operations (`v_add_f16`, `v_mul_f16`,
 /// `v_cvt_f16_f32` ...) are rounded to nearest as the console rounds them
 /// ([`Lower::f16_nearest`]) instead of as the host's `f32tof16` does (toward zero on NVIDIA:
@@ -11874,6 +11890,21 @@ impl<'a> Lower<'a> {
     /// [`Self::exact_norm`]. The host's conversion of a larger integer is
     /// not relied on: WARP rounds those above 2^31 otherwise.
     fn norm_quotient(&mut self, a: V, w: u32) -> V {
+        if (1..=16).contains(&w) && exact_norm_split_on() {
+            // a is a masked UNORM field or the magnitude of an SNORM field.
+            // the existing endpoint selects also clamp the lowest signed code.
+            // Module::bin emits no fast-math flags: fmul/fadd are precise DXIL.
+            // Never combine these constants into a rounded reciprocal.
+            let c = self.cur;
+            let scale = (1u32 << w) as f64;
+            let hi = self.s.m.f32(((1.0 / scale) as f32).to_bits());
+            let lo = self.s.m.f32(((1.0 / (scale * (scale - 1.0))) as f32).to_bits());
+            let x = self.s.m.cast(c, Cast::UiToFp, a, self.s.t.f32);
+            let high = self.s.m.bin(c, Bin::Mul, x, hi);
+            let low = self.s.m.bin(c, Bin::Mul, x, lo);
+            let f = self.s.m.bin(c, Bin::Add, high, low);
+            return self.as_int(f);
+        }
         if matches!(w, 11 | 12) {
             return self.exact_norm(a, w);
         }

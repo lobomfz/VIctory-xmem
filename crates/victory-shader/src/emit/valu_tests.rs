@@ -105,6 +105,10 @@ pub(super) fn build_valu_cs(body: &[u32]) -> HostShader {
 /// [`build_valu_cs`] with `threads` threads in x (thread index in `v0`
 /// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512).
 fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
+    build_cs_to(body, threads, lds_bytes, buffer_store_dword(0, 8, 0))
+}
+
+fn build_cs_to(body: &[u32], threads: u32, lds_bytes: u32, output: [u32;2]) -> HostShader {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
@@ -115,7 +119,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         words.push(vop1(0x001, i + 1, sgpr(i))); // v_mov_b32
     }
     words.extend_from_slice(body);
-    words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    words.extend_from_slice(&output);
     words.push(S_ENDPGM);
 
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -2878,4 +2882,133 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
             inp[0], inp[1],
         );
     });
+}
+
+const DR37_NORM_CASES: [(u8,u32,bool);10] = [
+    (1,8,false),(2,8,true),(7,16,false),(8,16,true),
+    (30,11,false),(31,11,true),(44,2,false),(45,2,true),
+    (50,10,false),(51,10,true),
+];
+
+fn dr37_norm_reference(a:u32,w:u32,signed:bool) -> u32 {
+    let top=(1u32<<(w-u32::from(signed)))-1;
+    let s=if signed { ((a<<(32-w)) as i32)>>(32-w) } else { a as i32 };
+    if signed && s<=-(top as i32) { return 0xbf800000; }
+    let a=s.unsigned_abs();
+    if a==0 { return 0; }
+    let mut e=0i32;
+    let mut t=u64::from(a);
+    while t<u64::from(top) { t<<=1; e-=1; }
+    let n=u64::from(a)<<(23-e);
+    let mut q=n/u64::from(top);
+    let rem=n%u64::from(top);
+    if rem*2>u64::from(top) || (rem*2==u64::from(top) && q&1!=0) { q+=1; }
+    if q==1<<24 { q>>=1; e+=1; }
+    ((e+127) as u32)<<23 | (q as u32&0x7fffff) | (u32::from(s<0)<<31)
+}
+
+#[test]
+fn dr37_norm_split_cpu_exhaustive() {
+    let mut exact=0;
+    for signed in [false,true] {
+        for w in (if signed {2} else {1})..=16u32 {
+            let width=w-u32::from(signed);
+            let d=(1u32<<width)-1;
+            let scale=(1u32<<width) as f64;
+            let hi=(1.0/scale) as f32;
+            let lo=(1.0/(scale*(scale-1.0))) as f32;
+            for a in 0..(1u32<<w) {
+                let s=if signed { ((a<<(32-w)) as i32)>>(32-w) } else {a as i32};
+                let x=s as f32;
+                let got=if signed && s<=-(d as i32) {-1.0} else {x*hi+x*lo};
+                assert_eq!(got.to_bits(),dr37_norm_reference(a,w,signed),"w={w} signed={signed} a={a}");
+                exact+=1;
+            }
+        }
+    }
+    assert_eq!(exact,262138);
+    println!("DR37_NORM_CPU_EXACT codes={exact}");
+}
+
+// Each lane writes its own raw code, reads it using the actual guest typed
+// buffer opcode and writes the result at the same independent dword.
+fn dr37_norm_batch_shader(format:u8,lanes:u32) -> HostShader {
+    let mut body=vec![0x4a02_0000,0x3404_0082]; // v1=s0+v0, v2=v0*4
+    let mut store=buffer_store_dword(1,8,0);
+    store[0]|=1<<12; store[1]|=2;
+    body.extend(store);
+    body.push(0xbf8c_0070);
+    let mut load=mtbuf(0,0,8,format);
+    load[0]|=1<<12; load[1]|=2;
+    body.extend(load);
+    body.push(0xbf8c_0070);
+    let mut output=buffer_store_dword(0,8,0);
+    output[0]|=1<<12; output[1]|=2;
+    build_cs_to(&body,lanes,0,output)
+}
+
+#[test]
+#[ignore = "exhaustive real typed buffer codes on WARP"]
+fn dr37_norm_split_warp() {
+    let _one=ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    let host=Host::new(true).expect("WARP required");
+    let mut exact=0;
+    for (format,w,signed) in DR37_NORM_CASES {
+        let lanes=256.min(1u32<<w);
+        lower::TEST_EXACT_NORM_SPLIT.set(Some(false));
+        let baseline=dr37_norm_batch_shader(format,lanes);
+        lower::TEST_EXACT_NORM_SPLIT.set(Some(true));
+        let candidate=dr37_norm_batch_shader(format,lanes);
+        assert_ne!(baseline.dxil,candidate.dxil,"actual normalized lowering must activate");
+        let (r0,p0)=host.compute_pipeline(&baseline).expect("baseline pipeline");
+        let (r1,p1)=host.compute_pipeline(&candidate).expect("candidate pipeline");
+        for base in (0..1u32<<w).step_by(lanes as usize) {
+            let run=|shader:&HostShader,root,pso| {
+                let mut ud=vec![0u32;shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    ud[u.index as usize]=match (u.root,u.slot) {
+                        (RootType::Constants,0) if u.dword==0 => base,
+                        (RootType::Constants,0)|(RootType::Table,1) => 0,
+                        other=>panic!("unexpected user data {other:?}"),
+                    };
+                }
+                host.dispatch(root,pso,&Dispatch {
+                    roots:vec![(0,Root::Constants(ud))],views:&[View::RawUav(lanes)],
+                    samplers:&[],groups:[1,1,1],
+                }).expect("dispatch")[0].clone()
+            };
+            let a=run(&baseline,&r0,&p0);
+            let b=run(&candidate,&r1,&p1);
+            assert_eq!(a,b,"format={format} base={base}");
+            for i in 0..lanes {
+                assert_eq!(b[i as usize],dr37_norm_reference(base+i,w,signed),"format={format} code={}",base+i);
+                exact+=1;
+            }
+        }
+    }
+    lower::TEST_EXACT_NORM_SPLIT.set(None);
+    assert_eq!(exact,2*(256+65536+2048+4+1024));
+    println!("DR37_NORM_WARP_EXACT codes={exact}");
+}
+
+#[test]
+#[ignore = "export paired exact normalized shaders for pinned AMD compiler"]
+fn dr37_norm_split_export() {
+    let dir=std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    // Includes mixed-channel formats and an unchanged UINT control.
+    for (case,format) in [1u8,2,7,8,30,31,44,45,50,51,5,23,24].into_iter().enumerate() {
+        let mut arms=Vec::new();
+        for mode in [0,1] {
+            lower::TEST_EXACT_NORM_SPLIT.set(Some(mode==1));
+            let shader=if case>=11 { tbuffer_load_of_v1(9,format) } else { dr37_norm_batch_shader(format,256) };
+            let stem=dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"),shader.user_data_dwords().max(1).to_string()).unwrap();
+            arms.push(shader.dxil);
+            println!("DR37_NORM_EXPORT case={case} mode={mode}");
+        }
+        assert_eq!(arms[0]==arms[1],case==10,"activation/control case={case}");
+    }
+    lower::TEST_EXACT_NORM_SPLIT.set(None);
 }

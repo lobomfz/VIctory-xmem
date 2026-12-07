@@ -115,6 +115,10 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // The default integer lowering keeps its original cache key.
+        if std::env::var_os("VICTORY_EXACT_NORM_SPLIT").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            bytes.extend_from_slice(b"exact normalized split v1\0");
+        }
         // Textures found at the places their records carry
         // (`VICTORY_RECORD_PLACES`): only when on, so that the translations
         // made without it stay valid.
