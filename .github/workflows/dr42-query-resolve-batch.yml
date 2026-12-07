@@ -1,7 +1,7 @@
-name: DR XLIV unified query range batching
+name: DR XLV adjacent guest query ranges
 on:
   push:
-    branches: ['btd/dr44-query-unified-range-20261207']
+    branches: ['btd/dr45-query-adjacent-ranges-20261207']
 jobs:
   host:
     runs-on: windows-latest
