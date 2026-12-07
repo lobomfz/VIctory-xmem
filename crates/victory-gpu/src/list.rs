@@ -1664,6 +1664,11 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// resolved.
 extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
 
+#[cfg(all(test,windows))]
+thread_local! {
+    static DR42_QUERY_LEGACY:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
+}
+
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
 /// (type 2) are the GPU clock then; occlusion counts (0) say a million
@@ -1699,6 +1704,23 @@ extern "system" fn resolve_queries(
     };
     if end > size {
         return;
+    }
+    // Preserve the guest-visible conservative results and identical
+    // deferred entries; only avoid acquiring the list lock per result.
+    #[cfg(windows)]
+    if count>1 && matches!(kind,OCCLUSION|BINARY) {
+        #[cfg(test)]
+        let legacy=DR42_QUERY_LEGACY.get();
+        #[cfg(not(test))]
+        let legacy=false;
+        if !legacy && let Some(list)=host_list(this) {
+            // SAFETY: the complete range was checked above.
+            let dst=unsafe {data.add(offset as usize)};
+            if !dst.is_null() {
+                list.defer_query_values(dst,what,count);
+                return;
+            }
+        }
     }
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
@@ -2646,6 +2668,78 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dr42_query_resolve_batch_exact_and_timing() {
+        let host=crate::host::host().expect("WARP host");
+        let null=std::ptr::null();
+        let mut allocator=null;
+        assert_eq!(create_allocator(null,0,&ALLOCATOR_IIDS[0],&mut allocator),S_OK);
+        let mut list=null;
+        assert_eq!(create_list(null,0,0,allocator,null,&LIST_IIDS[1],&mut list),S_OK);
+        let buffer=crate::resource::test_buffer(4096);
+        let (data,size)=crate::resource::buffer_bytes(buffer).unwrap();
+        assert!(size>=4096);
+        let resolve=slot::<extern "system" fn(This,This,u32,u32,u32,This,u64)>(list,0xf0);
+        let run=|legacy:bool,kind:u32,count:u32| {
+            DR42_QUERY_LEGACY.set(legacy);
+            unsafe {data.write_bytes(0xa5,4096);}
+            let start=std::time::Instant::now();
+            // Repeated actual guest ABI resolves into the same range.
+            // Overlapping writes and final value must retain order.
+            for _ in 0..64 {
+                resolve(list,null,kind^1,0,count,buffer,8);
+                resolve(list,null,kind,0,count,buffer,8);
+            }
+            let recorded=start.elapsed().as_nanos();
+            assert!(unsafe {std::slice::from_raw_parts(data,4096)}.iter().all(|&b|b==0xa5));
+            assert_eq!(close(list),S_OK);
+            host.execute(&[host_list(list).unwrap()]);
+            let total=start.elapsed().as_nanos();
+            let expected=if kind==0 {1u64<<20}else{1u64};
+            for i in 0..count as usize {
+                assert_eq!(unsafe {data.add(8+i*8).cast::<u64>().read_unaligned()},expected);
+            }
+            assert!(unsafe {std::slice::from_raw_parts(data,8)}.iter().all(|&b|b==0xa5));
+            let end=8+count as usize*8;
+            assert!(unsafe {std::slice::from_raw_parts(data.add(end),4096-end)}.iter().all(|&b|b==0xa5));
+            assert_eq!(reset(list,allocator,null),S_OK);
+            DR42_QUERY_LEGACY.set(false);
+            (recorded,total)
+        };
+        let mut failures=Vec::new();
+        for kind in [0u32,1] {
+            for count in [1u32,8,64,256] {
+                for legacy in [true,false] {let _=run(legacy,kind,count);}
+                let mut record=Vec::new();
+                let mut total=Vec::new();
+                let mut aa=Vec::new();
+                for pair in 0..16 {
+                    let (a,b)=if pair%2==0 {(run(true,kind,count),run(false,kind,count))}
+                        else {let b=run(false,kind,count);(run(true,kind,count),b)};
+                    record.push((b.0 as f64/a.0 as f64-1.0)*100.0);
+                    total.push((b.1 as f64/a.1 as f64-1.0)*100.0);
+                    if pair%4==0 {
+                        let a=run(true,kind,count);
+                        let b=run(true,kind,count);
+                        aa.push((b.1 as f64/a.1 as f64-1.0)*100.0);
+                    }
+                    println!("DR42_QUERY_PAIR kind={kind} count={count} pair={pair} record_ns={}/{} total_ns={}/{} exact",a.0,b.0,a.1,b.1);
+                }
+                record.sort_by(f64::total_cmp);
+                total.sort_by(f64::total_cmp);
+                aa.sort_by(f64::total_cmp);
+                let r=(record[7]+record[8])/2.0;
+                let t=(total[7]+total[8])/2.0;
+                println!("DR42_QUERY_GATE kind={kind} count={count} record_pct={r:+.6} total_pct={t:+.6} aa_pct={:+.6} exact",(aa[1]+aa[2])/2.0);
+                if r>0.0||t>0.0 {failures.push((kind,count,r,t));}
+            }
+        }
+        let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        for object in [buffer,list,allocator] {assert_eq!(release(object),0);}
+        assert!(failures.is_empty(),"positive medians {failures:?}");
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the
