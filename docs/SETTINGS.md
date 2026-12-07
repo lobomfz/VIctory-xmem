@@ -18,6 +18,8 @@ choices or the accepted range.
 | `VICTORY_FULLSCREEN_RES` | unset | Same sizes as `VICTORY_OUTPUT` | Fullscreen size, if not the screen's |
 | `VICTORY_PILLARBOX` | unset | 0, 1 | With `VICTORY_FULLSCREEN=1`, black bars on non-16:9 screens. Uses a little more VRAM |
 | `VICTORY_FRAME_INTERVAL_MS` | unset | 0, 16.667, 20, 33.333, 50, 100 | Frame interval in ms: 16.667 is 60 fps, 33.333 is 30 fps, 0 is no wait. Unset follows the title |
+| `VICTORY_BARRIER_OPT` | unset | 0, 1 | Experimental Enhanced-Barrier optimization of the title's `Barrier()` calls (needs the card's enhanced barriers). `0`/unset: exact baseline. `1`: enable the sub-flags selected by `VICTORY_BARRIER_OPT_MASK` (default `war,narrow,dirty,join,place`) |
+| `VICTORY_BARRIER_OPT_MASK` | unset | comma-list of `war`, `narrow`, `dirty`, `join`, `place`, `all`, `none` | Sub-flags for `VICTORY_BARRIER_OPT=1`. `war`: execution-only WAR barriers (`ACCESS_NO_ACCESS`). `narrow`: narrow `SyncBefore`/`SyncAfter`/`AccessAfter` to the stages actually involved. `dirty`: elide barriers whose producer stages are already synced (per-list dirty tracking). `join`: coalesce adjacent compatible `ResourceBarrier`s. `place`: narrow/elide the full-GPU barriers around placed buffer copies (`place_copy`/`place_source`) to buffer-only sync/access while preserving compute/graphics/RT/DS dependencies. Unset/empty enables all five; `all` is equivalent; `none` disables all |
 
 ### Upscaling and frame generation
 

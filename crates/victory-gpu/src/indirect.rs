@@ -484,8 +484,11 @@ fn clamp_into(
 ) -> bool {
     let around = around(list, || list.indirect_state(dst), true);
     let recorded = record_clamp(c, &list.list, dst, around, budget, src, count, spec, ahead);
-    if recorded && matches!(around, Around::States(_)) {
-        list.indirect_readable(dst);
+    if recorded {
+        list.mark_dirty(crate::waits::DIRTY_COMPUTE, crate::waits::DIRTY_COMPUTE);
+        if matches!(around, Around::States(_)) {
+            list.indirect_readable(dst);
+        }
     }
     recorded
 }
@@ -680,6 +683,7 @@ pub(crate) fn renew_budget(list: &HostList, card: &ID3D12Resource, notes: &ID3D1
         l.SetComputeRootUnorderedAccessView(0, card.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(1, notes.GetGPUVirtualAddress());
         l.Dispatch(1, 1, 1);
+        list.mark_dirty(crate::waits::DIRTY_COMPUTE, crate::waits::DIRTY_COMPUTE);
         crate::waits::record(precise, &crate::waits::after(crate::waits::COMPUTE));
     }
     true
@@ -753,6 +757,10 @@ pub(crate) fn open_batch(
         sources,
         jobs,
         signature.as_ref().map(|s| (s, &upload, offset)),
+    );
+    list.mark_dirty(
+        crate::waits::DIRTY_COMPUTE,
+        crate::waits::DIRTY_COMPUTE | crate::waits::DIRTY_INDIRECT,
     );
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.

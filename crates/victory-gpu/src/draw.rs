@@ -4560,6 +4560,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
         unsafe { list.list.Dispatch(x, y, z) };
+        list.mark_dirty(crate::waits::DIRTY_COMPUTE, crate::waits::DIRTY_COMPUTE);
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
@@ -5262,6 +5263,7 @@ impl State {
                         self.tiled(list, p, false, false, None);
                     }
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    list.mark_dirty(crate::waits::DIRTY_DRAWS, crate::waits::DIRTY_DRAWS);
                     #[cfg(feature = "diagnostics")]
                     drop(_sample);
                     self.drew(list, self.draw_pipeline());
@@ -5515,6 +5517,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            list.mark_dirty(crate::waits::DIRTY_DRAWS, crate::waits::DIRTY_DRAWS);
             #[cfg(feature = "diagnostics")]
             drop(_sample);
             self.drew(list, self.draw_pipeline());
@@ -5623,6 +5626,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            list.mark_dirty(crate::waits::DIRTY_DRAWS, crate::waits::DIRTY_DRAWS);
             #[cfg(feature = "diagnostics")]
             drop(_sample);
             self.drew(list, self.draw_pipeline());
@@ -6024,11 +6028,19 @@ impl State {
             );
         }
         if kind == DISPATCH {
+            list.mark_dirty(
+                crate::waits::DIRTY_COMPUTE,
+                crate::waits::DIRTY_COMPUTE | crate::waits::DIRTY_INDIRECT,
+            );
             self.buffers_written();
             #[cfg(feature = "diagnostics")]
             self.follow(list, true, "after");
             self.after_dispatch(list, p);
         } else {
+            list.mark_dirty(
+                crate::waits::DIRTY_DRAWS,
+                crate::waits::DIRTY_DRAWS | crate::waits::DIRTY_INDIRECT,
+            );
             self.drew(list, Some(p));
         }
         // The scratch buffer stays readable as arguments: the next draw of

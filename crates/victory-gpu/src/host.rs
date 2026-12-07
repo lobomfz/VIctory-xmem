@@ -1283,6 +1283,8 @@ pub(crate) struct HostList {
     allocator: Mutex<Aged>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
+    /// Per-list dirty producer stage tracker for C6a Enhanced Barrier narrowing.
+    pub(crate) dirty: crate::waits::DirtyTracker,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -4051,6 +4053,7 @@ impl Host {
                 gpuvm: Mutex::default(),
                 allocator: Mutex::new((allocator, now_ms())),
                 list: rec::Rec::new(list),
+                dirty: crate::waits::DirtyTracker::new(),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -5227,6 +5230,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.dirty.reset();
         self.arena_uses.store(false, Ordering::Release);
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
@@ -5291,6 +5295,15 @@ impl HostList {
             crate::copystat::C::ResetNs,
             started.elapsed().as_nanos() as u64,
         );
+    }
+
+    /// Records that GPU work on this list wrote/read in `write_stages`/`read_stages`
+    /// (`crate::waits::DIRTY_*`). No-op when `VICTORY_BARRIER_OPT` `dirty` is off.
+    #[inline]
+    pub(crate) fn mark_dirty(&self, write_stages: u8, read_stages: u8) {
+        if crate::waits::dirty_enabled() {
+            self.dirty.mark(write_stages, read_stages);
+        }
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -5386,7 +5399,7 @@ impl HostList {
                 D3D12_RESOURCE_STATES(wanted as i32),
             );
             // SAFETY: an open list and a live texture.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
+            unsafe { self.list.barriers(&[barrier]) };
         }
     }
 
@@ -5523,6 +5536,7 @@ impl HostList {
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
         record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        self.mark_dirty(crate::waits::DIRTY_DRAWS, crate::waits::DIRTY_DRAWS);
         self.settle(plane, UNORDERED_ACCESS);
     }
 
@@ -5546,6 +5560,7 @@ impl HostList {
         self.settle(from, COPY_SOURCE);
         self.settle(to, COPY_DEST);
         record_twin_copy(&self.list, &depth.texture, twin, colour);
+        self.mark_dirty(crate::waits::DIRTY_COPY, crate::waits::DIRTY_COPY);
         self.settle(&twin.colour, UNORDERED_ACCESS);
     }
 
@@ -6263,6 +6278,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.mark_dirty(crate::waits::DIRTY_COPY, 0);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -8015,6 +8031,7 @@ impl Meter {
             card_clock_line(frames, ms);
             crate::framegen::direct_line(frames * ms / 1000.0);
             rec::line(frames);
+            crate::waits::barrier_opt_line(frames, five);
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
             crate::shadow::back_line(frames);

@@ -319,6 +319,7 @@ pub(crate) fn after_exposure(
         l.SetComputeRootUnorderedAccessView(4, a);
         l.SetComputeRootUnorderedAccessView(5, b);
         l.Dispatch(1, 1, 1);
+        list.mark_dirty(crate::waits::DIRTY_COMPUTE, crate::waits::DIRTY_COMPUTE);
         uav_barrier(l);
     }
     true
@@ -347,6 +348,7 @@ pub(crate) fn after_lux(
         l.SetComputeRootDescriptorTable(2, output);
         l.SetComputeRootUnorderedAccessView(3, pass.ring.GetGPUVirtualAddress());
         l.Dispatch(1, 1, 1);
+        list.mark_dirty(crate::waits::DIRTY_COMPUTE, crate::waits::DIRTY_COMPUTE);
         uav_barrier(l);
     }
     true
