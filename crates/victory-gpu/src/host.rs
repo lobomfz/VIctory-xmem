@@ -6129,9 +6129,27 @@ impl HostList {
     /// Preserve each individual deferred write, including overlaps.
     pub(crate) fn defer_query_ranges(&self,ranges:impl Iterator<Item=(*mut u8,crate::queue::Written,u32)>) {
         let mut deferred=self.deferred();
+        // One contiguous copy for a run of singleton entries. Flush before
+        // every wider resolve so overlapping write order is unchanged.
+        let mut singles=[(0usize,crate::queue::Written::Value(0),8usize);64];
+        let mut used=0usize;
         for (dst,what,count) in ranges {
-            Self::append_query_values(&mut deferred.writes,dst,what,count);
+            if count==1 {
+                singles[used]=(dst as usize,what,8);
+                used+=1;
+                if used==singles.len() {
+                    deferred.writes.extend_from_slice(&singles);
+                    used=0;
+                }
+            } else {
+                if used!=0 {
+                    deferred.writes.extend_from_slice(&singles[..used]);
+                    used=0;
+                }
+                Self::append_query_values(&mut deferred.writes,dst,what,count);
+            }
         }
+        if used!=0 {deferred.writes.extend_from_slice(&singles[..used]);}
     }
 
     fn append_query_values(writes:&mut Vec<(usize,crate::queue::Written,usize)>,dst:*mut u8,
