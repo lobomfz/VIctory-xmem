@@ -1665,9 +1665,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
 
 #[cfg(all(test,windows))]
-thread_local! {
-    static DR42_QUERY_LEGACY:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
-}
+static DR42_QUERY_LEGACY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
@@ -1710,7 +1708,7 @@ extern "system" fn resolve_queries(
     #[cfg(windows)]
     if count>1 && matches!(kind,OCCLUSION|BINARY) {
         #[cfg(test)]
-        let legacy=DR42_QUERY_LEGACY.get();
+        let legacy=DR42_QUERY_LEGACY.load(std::sync::atomic::Ordering::Acquire);
         #[cfg(not(test))]
         let legacy=false;
         if !legacy && let Some(list)=host_list(this) {
@@ -2682,9 +2680,14 @@ mod tests {
         let buffer=crate::resource::test_buffer(4096);
         let (data,size)=crate::resource::buffer_bytes(buffer).unwrap();
         assert!(size>=4096);
+        // The guest list is a thin front; its translated back is created by
+        // the normal worker. Use the actual vtable for close/reset as well.
+        assert!(host_list(list).is_none());
         let resolve=slot::<extern "system" fn(This,This,u32,u32,u32,This,u64)>(list,0xf0);
+        let close_guest=slot::<extern "system" fn(This)->HRESULT>(list,0x48);
+        let reset_guest=slot::<extern "system" fn(This,This,This)->HRESULT>(list,0x50);
         let run=|legacy:bool,kind:u32,count:u32| {
-            DR42_QUERY_LEGACY.set(legacy);
+            DR42_QUERY_LEGACY.store(legacy,std::sync::atomic::Ordering::Release);
             unsafe {data.write_bytes(0xa5,4096);}
             let start=std::time::Instant::now();
             // Repeated actual guest ABI resolves into the same range.
@@ -2693,10 +2696,15 @@ mod tests {
                 resolve(list,null,kind^1,0,count,buffer,8);
                 resolve(list,null,kind,0,count,buffer,8);
             }
+            assert_eq!(close_guest(list),S_OK);
+            let translated=thin::submitted(&[list]);
+            assert_eq!(translated.len(),1);
+            translated[0].wait();
+            let back=translated[0].back();
+            let host_list=host_list(back).expect("translated guest host list");
             let recorded=start.elapsed().as_nanos();
             assert!(unsafe {std::slice::from_raw_parts(data,4096)}.iter().all(|&b|b==0xa5));
-            assert_eq!(close(list),S_OK);
-            host.execute(&[host_list(list).unwrap()]);
+            host.execute(&[host_list]);
             let total=start.elapsed().as_nanos();
             let expected=if kind==0 {1u64<<20}else{1u64};
             for i in 0..count as usize {
@@ -2705,8 +2713,9 @@ mod tests {
             assert!(unsafe {std::slice::from_raw_parts(data,8)}.iter().all(|&b|b==0xa5));
             let end=8+count as usize*8;
             assert!(unsafe {std::slice::from_raw_parts(data.add(end),4096-end)}.iter().all(|&b|b==0xa5));
-            assert_eq!(reset(list,allocator,null),S_OK);
-            DR42_QUERY_LEGACY.set(false);
+            drop(translated);
+            assert_eq!(reset_guest(list,allocator,null),S_OK);
+            DR42_QUERY_LEGACY.store(false,std::sync::atomic::Ordering::Release);
             (recorded,total)
         };
         let mut failures=Vec::new();
