@@ -1,0 +1,21 @@
+name: PR DR30 bounded native admission
+on:
+  push:
+    branches: ['pr/dr30-native-wide-admission-20261207']
+permissions:
+  contents: read
+jobs:
+  exact:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --release --lib dr30_native -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib native_compiled_binding_plan_preserves_order_and_admission -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr30_wide_native_recording_exact -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib native_recording_key_requires_exact_identity -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib native_recording_table_publication_paired -- --ignored --nocapture --test-threads=1
