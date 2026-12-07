@@ -28,6 +28,11 @@
 //!   cannot tell which).
 //! - [`DOM_LOADS`] extends this to raw SRV loads across dominated blocks when
 //!   every path from the first load is free of writes and barriers.
+//! - [`FIXED`]: a read of a buffer the program cannot change gives the
+//!   result of the same read in a block above it (one every path to it has
+//!   run), as a value without an effect does: in a program that stores to
+//!   no buffer, every buffer read; in any program, the reads of the host's
+//!   own tables ([`SLOT_STRIDES`], [`SLOT_MEMORY`]).
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -38,6 +43,7 @@ use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
 };
+use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_STRIDES};
 
 /// Dead-code elimination.
 pub(crate) const DEAD: u32 = 1;
@@ -65,8 +71,11 @@ pub(crate) const WIDE: u32 = 64;
 /// Reuse raw SRV loads across blocks dominated by the original load, while
 /// every path preserves its memory. Opt in until replay timings are available.
 pub(crate) const DOM_LOADS: u32 = 128;
+/// One read for one place of a buffer the program cannot change, over the
+/// blocks above it.
+pub(crate) const FIXED: u32 = 256;
 /// The passes over the module.
-pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
+pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | FIXED;
 /// Every pass.
 pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
 /// The established passes. WIDE and DOM_LOADS can be compared separately.
@@ -233,7 +242,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS | FIXED) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -744,6 +753,68 @@ impl Module {
         }
     }
 
+    /// Whether the program holds a store to a buffer or an atomic (texture
+    /// stores change no buffer).
+    fn stores_to_buffers(&self) -> bool {
+        self.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
+            let Op::Call(f, _) = &self.insts[i as usize].op else {
+                return false;
+            };
+            let name = self.funcs[*f as usize].name.as_str();
+            let name = name.strip_prefix("dx.op.").unwrap_or(name);
+            name.starts_with("bufferStore")
+                || name.starts_with("rawBufferStore")
+                || name.starts_with("atomic")
+        })
+    }
+
+    /// [`FIXED`]: whether `i` reads a buffer the program cannot change:
+    /// any buffer read where the program stores to none (`every`), else a
+    /// read of one of the host's own tables, which no view of the title's
+    /// lies in.
+    fn fixed_read(&self, i: u32, every: bool) -> bool {
+        let call = |v: V, name: &str| -> Option<&[V]> {
+            let V::Inst(a) = v else { return None };
+            let Op::Call(f, args) = &self.insts[a as usize].op else {
+                return None;
+            };
+            (self.funcs[*f as usize].name == name).then_some(&args[..])
+        };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+        if !(name.starts_with("rawBufferLoad") || name.starts_with("bufferLoad")) {
+            return false;
+        }
+        if every {
+            return true;
+        }
+        // The handle's binding: (first, last, space, class), class 0 an SRV.
+        let binding = || -> Option<bool> {
+            let annotated = call(*args.get(1)?, "dx.op.annotateHandle")?;
+            let made = call(*annotated.get(1)?, "dx.op.createHandleFromBinding")?;
+            let V::Const(bind) = *made.get(1)? else {
+                return None;
+            };
+            let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+                return None;
+            };
+            let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+                Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+                _ => None,
+            };
+            let tables = [SLOT_STRIDES, SLOT_MEMORY].map(u64::from);
+            Some(
+                tables.contains(&field(0)?)
+                    && field(2)? == u64::from(ROOT_CBV_SPACE)
+                    && field(3)? == 0,
+            )
+        };
+        binding().unwrap_or(false)
+    }
+
     fn key(&self, i: u32) -> Option<Key> {
         let inst = &self.insts[i as usize];
         Some(match &inst.op {
@@ -836,8 +907,8 @@ impl Module {
             .then(|| Key::BufferRead(region, *f, args.clone()))
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
-    /// dominator tree. Returns whether anything changed.
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`DOM_LOADS`] and [`FIXED`]:
+    /// one walk over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
@@ -845,6 +916,7 @@ impl Module {
         let effects = self.effects();
         let tree = self.dominator_tree();
         let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, &effects));
+        let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -984,6 +1056,10 @@ impl Module {
                 }
                 let class = self.class(&effects, i);
                 let across = if passes & REUSE != 0 && class == Effect::Pure {
+                    self.key(i)
+                } else if class == Effect::Reads
+                    && fixed.is_some_and(|every| self.fixed_read(i, every))
+                {
                     self.key(i)
                 } else if regions.is_some() && class == Effect::Reads {
                     self.raw_srv_key(i, region)
@@ -1932,6 +2008,43 @@ mod tests {
         assert_eq!(stores[0], [x, p]);
         assert_eq!(stores[1][1], p);
         m.write();
+    }
+
+    #[test]
+    fn fixed_reuses_typed_buffer_loads_only_without_buffer_stores() {
+        for with_store in [false, true] {
+            let Diamond {
+                k:
+                    Kit {
+                        mut m,
+                        b,
+                        reads,
+                        writes,
+                        ..
+                    },
+                x,
+                then,
+                join,
+                ..
+            } = diamond();
+            let i32t = m.int(32);
+            let fty = m.func_ty(i32t, vec![i32t, i32t]);
+            // Texture stores change no buffer, so they keep `FIXED` active.
+            let tex_store = m.function("dx.op.textureStore.i32", fty, Some(Attr::NoUnwind), false);
+            let h = m.i32(7);
+            let first = m.call(b, reads, vec![h, x]);
+            if with_store {
+                m.call(then, writes, vec![h, x]);
+            }
+            let second = m.call(join, reads, vec![h, x]);
+            m.call(join, tex_store, vec![first, second]);
+            m.optimise(REUSE | LOADS | FIXED);
+            assert_eq!(
+                stores(&m, join),
+                [vec![first, if with_store { second } else { first }]]
+            );
+            m.write();
+        }
     }
 
     // ---- the passes against an interpreter, on random programs ----

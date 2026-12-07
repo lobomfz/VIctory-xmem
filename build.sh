@@ -42,5 +42,11 @@ if [ "${#cargo_args[@]}" -eq 0 ]; then
   cargo_args=(build)
 fi
 cd "$root"
-exec systemd-run --user --scope --collect -q -p "MemoryHigh=${MEM_HIGH:-$((ram*2/5))M}" -p "MemoryMax=${MEM_MAX:-$((ram*9/20))M}" -p MemorySwapMax=4G -- \
+source "$root/tools/built.sh"
+built=$(source_id) || built=
+systemd-run --user --scope --collect -q -p "MemoryHigh=${MEM_HIGH:-$((ram*2/5))M}" -p "MemoryMax=${MEM_MAX:-$((ram*9/20))M}" -p MemorySwapMax=4G -- \
   nice -n 12 timeout -k 8s "${BUILD_TIMEOUT:-1800}s" cargo "${cargo_args[@]}" --locked "${profile_args[@]}" -j "${JOBS:-$(nproc)}" -p "${PKG:-victory}" ${extra_args[@]+"${extra_args[@]}"}
+# The game's binary carries what it was built from, for run.sh to compare.
+if [ "${cargo_args[0]}" = build ] && [ "${PKG:-victory}" = victory ] && [ -n "$built" ]; then
+  echo "$built" > "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/${PROFILE:-release}/victory.source"
+fi
