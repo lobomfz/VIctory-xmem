@@ -36,7 +36,10 @@ if [ ! -d "${GAME:-}" ]; then echo "no game: write GAME=/path/to/your/dump in $r
 # One run at a time: two share the prefix and the caches, the second fails
 # with "Access denied (os error 5)" and its exit stops the wineserver under
 # the first (both runs of 11:09 and of 11:22 on 2026-12-02 ended together).
-running=$(systemctl --user list-units --state=active --no-legend 'um-*.scope' 2>/dev/null | awk '{print $1; exit}')
+running=
+if command -v systemd-run >/dev/null && command -v systemctl >/dev/null; then
+  running=$(systemctl --user list-units --state=active --no-legend 'um-*.scope' 2>/dev/null | awk '{print $1; exit}')
+fi
 if [ -n "$running" ]; then
   echo "already running ($running): it shows no window while it prepares shaders and pipelines."
   echo "Progress: tail -f $state/run/last.log    Stop it: systemctl --user stop $running"
@@ -200,6 +203,7 @@ if [ "$mode" = play ]; then
     echo "         Add amdgpu.gttsize=11264 ttm.pages_limit=3145728 to your kernel command line and reboot."
   fi
 fi
+memory_scope --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G
 # The title's memory is the card driver's own (TTM pages), which the MemoryMax
 # cap below does not count. On an APU it is the PC's RAM under the kernel's
 # limit for the driver (amdgpu GTT size, ttm pages_limit: 8 GiB on a 16 GB
@@ -222,6 +226,11 @@ if [ "${VICTORY_GPU_GUARD:-0}" = 1 ] || [ "${VICTORY_STEAMDECK:-0}" = 1 ]; then
 fi
 guard=${GPU_GUARD_PERCENT:-$guard}
 if [ "$mode" = play ] && [ -n "$gpu" ] && (( guard > 0 )); then
+  if (( ${#scope[@]} == 0 )) || ! command -v systemctl >/dev/null; then
+    echo "not started: the GPU memory guard needs a working systemd user scope and systemctl."
+    echo "         Use a systemd user session, or disable the guard: VICTORY_GPU_GUARD=0 VICTORY_STEAMDECK=0 GPU_GUARD_PERCENT=0."
+    exit 1
+  fi
   gtt=$(( $(cat "$gpu/mem_info_gtt_total") >> 20 ))
   stop_at=$(( gtt * guard / 100 ))
   if (( gtt < ${WANT_GPU_RAM:-10240} )); then
@@ -294,10 +303,10 @@ if command -v systemd-inhibit >/dev/null && systemd-inhibit --what=sleep:idle tr
   inhibit=(systemd-inhibit --what=sleep:idle --who=VIctory "--why=game running ($mode)")
 fi
 if [ -n "${PROTON_DIR:-}" ]; then
-  "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+  "${inhibit[@]}" "${scope[@]}" \
     "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 else
-  "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+  "${inhibit[@]}" "${scope[@]}" \
     unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 fi
 code=$?
@@ -325,10 +334,12 @@ if [ -n "$again" ]; then
   # Let the old session give its memory back first: the RAM cap of the next
   # one is taken from what is available now. Wait for its unit to end, then
   # until available memory has stopped growing (at most 60 s).
-  for _ in $(seq 30); do
-    systemctl --user is-active -q "um-$mode-$$.scope" || break
-    sleep 1
-  done
+  if (( ${#scope[@]} )); then
+    for _ in $(seq 30); do
+      systemctl --user is-active -q "um-$mode-$$.scope" || break
+      sleep 1
+    done
+  fi
   sync
   prev=0
   for _ in $(seq 60); do

@@ -59,7 +59,11 @@ single-step rebuild commands.
 The launcher warns when GPU-accessible memory (GTT) is below 10240 MiB.
 `KEEP_FREE` leaves 8192 MiB of RAM to the system by default, or 2048 MiB on
 hosts with 18 GiB or less. Below 12288 MiB available for the game, it may swap
-and stutter. A `systemd-inhibit sleep:idle` lock is held while the game runs.
+and stutter. With a working systemd user session, the launcher enforces this
+memory budget and holds a `systemd-inhibit sleep:idle` lock when available.
+Other init systems (including dinit, OpenRC and runit) run without the memory
+cap; the launcher warns and still checks free memory. See
+[docs/BUILD.md](docs/BUILD.md).
 
 ### 16 GB of RAM
 

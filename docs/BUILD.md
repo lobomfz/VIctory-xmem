@@ -11,10 +11,21 @@ git curl unzip tar xz python3 pkg-config ninja glslangValidator
 clang-cl lld-link llvm-lib
 x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++
 x86_64-w64-mingw32-strip widl cargo rustup make flex bison
-systemd-run unshare
+unshare
 ```
 
 `wine` is also required when Proton is not used.
+
+Systemd is optional. With a working systemd user session, builds and game runs
+use user scopes with memory limits. On dinit, OpenRC, runit, or a system without
+a working user manager, they run directly and print a warning: no cgroup memory
+cap is enforced. The launcher's free-memory checks still run. Sleep/idle
+inhibition is used only when `systemd-inhibit` works.
+
+The optional GPU memory guard (`VICTORY_GPU_GUARD=1` or `VICTORY_STEAMDECK=1`)
+needs a working systemd user scope and `systemctl` to stop the game. When it is
+enabled on a host with a supported GPU but no scope, `play` refuses to start
+and explains how to disable the guard or use a systemd user session.
 
 Mesa `pkg-config` requirements:
 
@@ -69,7 +80,8 @@ Proton is auto-detected unless `USE_SYSTEM_WINE=1`. `PROTON=` overrides the dete
 - Builds the Windows target `x86_64-pc-windows-msvc` with `clang-cl`, `lld-link`,
   `llvm-lib` and the xwin Windows SDK.
 - Uses `-C target-cpu=x86-64-v3`.
-- Runs under `systemd-run --user` with a memory cap and `nice`.
+- Runs with `nice` and a timeout; adds a memory cap through `systemd-run --user`
+  when a user scope is available.
 - Default build timeout: 1800 seconds.
 - `PROFILE=diag` builds the diagnostics profile.
 
