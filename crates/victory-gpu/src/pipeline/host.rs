@@ -748,6 +748,7 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        if !native_root_budget(&params) {return None;}
         let (root, root_blob) =
             match root_signature(&host.device, &params, &samplers, compute.is_some()) {
                 Ok(root) => root,
@@ -1295,6 +1296,32 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     // SAFETY: a translation's own bytes, alive while its shader is.
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
         .to_vec()
+}
+
+// Count actual emitted root parameters, including sparse user-data indices.
+fn native_root_budget(params:&[D3D12_ROOT_PARAMETER1])->bool {
+    params.iter().try_fold(0u32,|total,p| {
+        let cost=match p.ParameterType {
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE=>1,
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS=>unsafe{p.Anonymous.Constants.Num32BitValues},
+            D3D12_ROOT_PARAMETER_TYPE_CBV|D3D12_ROOT_PARAMETER_TYPE_SRV|D3D12_ROOT_PARAMETER_TYPE_UAV=>2,
+            _=>return None,
+        };
+        total.checked_add(cost).filter(|&n|n<=64)
+    }).is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn dr30_native_root_budget_bounds() {
+    let constants=|n|D3D12_ROOT_PARAMETER1{ParameterType:D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous:D3D12_ROOT_PARAMETER1_0{Constants:D3D12_ROOT_CONSTANTS{Num32BitValues:n,..Default::default()}},..Default::default()};
+    let cbv=D3D12_ROOT_PARAMETER1{ParameterType:D3D12_ROOT_PARAMETER_TYPE_CBV,..Default::default()};
+    let table=D3D12_ROOT_PARAMETER1{ParameterType:D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,..Default::default()};
+    assert!(native_root_budget(&[constants(60),cbv,table]));
+    assert!(native_root_budget(&[constants(61),cbv,table]));
+    assert!(!native_root_budget(&[constants(62),cbv,table]));
+    assert!(!native_root_budget(&[constants(u32::MAX),cbv]));
 }
 
 fn root_signature(
