@@ -6125,7 +6125,9 @@ impl HostList {
         let mut deferred=self.deferred();
         // Small resolves need only one bounded stack batch and one copy.
         // Keep individual write records for exact wait/retirement semantics.
-        if count<=8 {
+        if count==1 {
+            deferred.writes.push((dst as usize,what,8));
+        } else if count<=8 {
             let at=dst as usize;
             let entries:[(usize,crate::queue::Written,usize);8]=
                 std::array::from_fn(|i|(at+i*8,what,8));
