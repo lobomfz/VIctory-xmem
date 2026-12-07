@@ -6119,6 +6119,13 @@ impl HostList {
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
+    /// A contiguous resolved occlusion range, with the same individual
+    /// writes and ordering as defer_write, under a single list lock.
+    pub(crate) fn defer_query_values(&self,dst:*mut u8,what:crate::queue::Written,count:u32) {
+        let mut deferred=self.deferred();
+        deferred.writes.extend((0..count).map(|i|(dst as usize+i as usize*8,what,8)));
+    }
+
     /// A mapped upload buffer of `size` bytes, alive until the list is
     /// reset.
     ///
