@@ -323,16 +323,16 @@ VICTORY_KEEP_HOST_BUFFERS=
 VICTORY_SWEEP_SETTLE=
 
 # Shaders find a texture's view at the places its record carries instead of
-# hashing its key; 2: typed buffers too. Experimental; shaders are prepared
-# again once after a change.
-# choices: 1|2
+# hashing its key; 2: typed buffers too, 0: off. Shaders are prepared again
+# once after a change.
+# choices: 0|1|2
 # label: Faster texture lookup
-VICTORY_RECORD_PLACES=
+VICTORY_RECORD_PLACES=1
 
 # Shaders read raw buffers (constant buffers among them) by their record
-# alone. Experimental; shaders are prepared again once after a change.
+# alone. Shaders are prepared again once after a change.
 # label: Faster buffer lookup
-VICTORY_RECORD_RANGES=
+VICTORY_RECORD_RANGES=1
 
 # Uniform descriptor selection for guest loads with an address proven the same
 # for the whole dispatch. Experimental.
@@ -340,9 +340,9 @@ VICTORY_RECORD_RANGES=
 VICTORY_UNIFORM_GUEST_LOADS=
 
 # Group up to eight consecutive guest loads with a proven common page.
-# Experimental.
+# Shaders are prepared again once after a change.
 # label: Grouped memory loads
-VICTORY_CLUSTER_GUEST_LOADS=
+VICTORY_CLUSTER_GUEST_LOADS=1
 
 # Keep buffer copy bounds up to date as descriptor slots change, instead of
 # folding them all again. Experimental.

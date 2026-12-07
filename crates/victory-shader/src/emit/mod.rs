@@ -241,14 +241,15 @@ pub fn ray_extent_max() -> u32 {
     })
 }
 
-/// Group consecutive guest loads only where their page and guard are proven.
+/// Group consecutive guest loads only where their page and guard are proven
+/// (`VICTORY_CLUSTER_GUEST_LOADS`; on unless set to `0`).
 pub fn cluster_guest_loads() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_CLUSTER_GUEST_LOADS.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::envs::var_os("VICTORY_CLUSTER_GUEST_LOADS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_CLUSTER_GUEST_LOADS").is_none_or(|v| v != "0"))
 }
 
 /// Share guest page-directory entries across proven in-page offsets.

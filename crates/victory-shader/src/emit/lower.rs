@@ -21041,7 +21041,9 @@ mod tests {
     /// at `2`.
     #[test]
     fn a_typed_buffer_carries_its_places_only_when_asked() {
-        use super::super::shader::{CARRY_PLACES_HERE, RECORDS_CHUNKS, RECORDS_HERE};
+        use super::super::shader::{
+            CARRY_PLACES_HERE, CARRY_RANGES_HERE, RECORDS_CHUNKS, RECORDS_HERE,
+        };
         const WORDS: &[u32] = &[
             0xBE820300, // s_mov_b32 s2, s0
             0xBE830380, // s_mov_b32 s3, 0
@@ -21052,14 +21054,17 @@ mod tests {
             0xE0701000, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen
             0xBF810000, // s_endpgm
         ];
+        // (With ranges carried a typed buffer hashes its places at any level.)
         let lowered = |level: u32| {
             RECORDS_HERE.set(Some((1 << 21) - 1 - (2 * RECORDS_CHUNKS + 2)));
             CARRY_PLACES_HERE.set(Some(level));
+            CARRY_RANGES_HERE.set(Some(false));
             let (layout, mut used) = texture_and_uav_tables();
             used[0].dwords = 4;
             let l = lower_wave(WORDS, layout, used, false);
             RECORDS_HERE.set(None);
             CARRY_PLACES_HERE.set(None);
+            CARRY_RANGES_HERE.set(None);
             l.expect("translates")
         };
         assert_eq!(lowered(0).record_places, (1, 0));
