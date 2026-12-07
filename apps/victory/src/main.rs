@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+mod mods;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
