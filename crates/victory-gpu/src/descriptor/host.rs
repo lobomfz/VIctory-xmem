@@ -3363,6 +3363,21 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.raw_at_impl::<false>(index,buffer,offset,len);
+    }
+
+    /// The caller owns an unpublished dynamic lease. Unlike title slots,
+    /// these indices cannot be rewritten or recycled before retirement.
+    /// Diagnostics keeps the original staged path and publication tracking.
+    pub(crate) fn raw_at_reserved(&self,index:u32,buffer:&ID3D12Resource,offset:u64,len:u64) {
+        if cfg!(feature="diagnostics") || index<self.count || index-self.count>=self.dynamic {
+            self.raw_at(index,buffer,offset,len);
+        } else {
+            self.raw_at_impl::<true>(index,buffer,offset,len);
+        }
+    }
+
+    fn raw_at_impl<const RESERVED:bool>(&self,index:u32,buffer:&ID3D12Resource,offset:u64,len:u64) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -3381,9 +3396,9 @@ impl HostHeap {
         // SAFETY: a slot of our heap and a live buffer covering the range.
         unsafe {
             host.device
-                .CreateShaderResourceView(buffer, Some(&desc), self.at(index))
+                .CreateShaderResourceView(buffer, Some(&desc), if RESERVED{self.cpu(index)}else{self.at(index)})
         };
-        self.put(index);
+        if !RESERVED {self.put(index);}
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
         self.keep(index, Some(buffer.clone()));
