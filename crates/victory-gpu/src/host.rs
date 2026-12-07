@@ -6122,18 +6122,29 @@ impl HostList {
     /// A contiguous resolved occlusion range, with the same individual
     /// writes and ordering as defer_write, under a single list lock.
     pub(crate) fn defer_query_values(&self,dst:*mut u8,what:crate::queue::Written,count:u32) {
+        Self::append_query_values(&mut self.deferred().writes,dst,what,count);
+    }
+
+    /// The translator has verified adjacent commands and their ranges.
+    /// Preserve each individual deferred write, including overlaps.
+    pub(crate) fn defer_query_ranges(&self,ranges:impl Iterator<Item=(*mut u8,crate::queue::Written,u32)>) {
         let mut deferred=self.deferred();
-        // Small resolves need only one bounded stack batch and one copy.
-        // Keep individual write records for exact wait/retirement semantics.
+        for (dst,what,count) in ranges {
+            Self::append_query_values(&mut deferred.writes,dst,what,count);
+        }
+    }
+
+    fn append_query_values(writes:&mut Vec<(usize,crate::queue::Written,usize)>,dst:*mut u8,
+        what:crate::queue::Written,count:u32) {
         if count==1 {
-            deferred.writes.push((dst as usize,what,8));
+            writes.push((dst as usize,what,8));
         } else if count<=8 {
             let at=dst as usize;
             let entries:[(usize,crate::queue::Written,usize);8]=
                 std::array::from_fn(|i|(at+i*8,what,8));
-            deferred.writes.extend_from_slice(&entries[..count as usize]);
+            writes.extend_from_slice(&entries[..count as usize]);
         } else {
-            deferred.writes.extend((0..count).map(|i|(dst as usize+i as usize*8,what,8)));
+            writes.extend((0..count).map(|i|(dst as usize+i as usize*8,what,8)));
         }
     }
 
