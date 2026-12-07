@@ -706,6 +706,21 @@ pub(crate) fn native_raw_publish(prepared: &[NativeRawPrepared]) -> Option<Nativ
 }
 
 pub(crate) fn native_raw_publish_selected(prepared: &[&NativeRawPrepared]) -> Option<NativeRawLease> {
+    native_raw_publish_impl::<false>(prepared)
+}
+
+pub(crate) fn native_raw_publish_reserved(prepared:&[NativeRawPrepared])->Option<NativeRawLease>{
+    let mut selected=[prepared.first()?;NATIVE_RAW_MAX];
+    if prepared.len()>NATIVE_RAW_MAX{return None;}
+    for (dst,p) in selected.iter_mut().zip(prepared){*dst=p;}
+    native_raw_publish_reserved_selected(&selected[..prepared.len()])
+}
+
+pub(crate) fn native_raw_publish_reserved_selected(prepared:&[&NativeRawPrepared])->Option<NativeRawLease>{
+    native_raw_publish_impl::<true>(prepared)
+}
+
+fn native_raw_publish_impl<const RESERVED:bool>(prepared:&[&NativeRawPrepared])->Option<NativeRawLease>{
     let count = u32::try_from(prepared.len()).ok()?;
     if count == 0 || count as usize > NATIVE_RAW_MAX { return None; }
     let heap = canon().host;
@@ -718,7 +733,8 @@ pub(crate) fn native_raw_publish_selected(prepared: &[&NativeRawPrepared]) -> Op
     #[cfg(feature = "diagnostics")]
     let started = native_profile_start();
     for (i,p) in prepared.iter().enumerate() {
-        heap.raw_at(slot+i as u32, &p.buffer, p.offset, u64::from(p.len));
+        if RESERVED {heap.raw_at_reserved(slot+i as u32,&p.buffer,p.offset,u64::from(p.len));}
+        else {heap.raw_at(slot+i as u32, &p.buffer, p.offset, u64::from(p.len));}
     }
     let lease = NativeRawLease { heap, slot, count,
         _buffers: prepared.iter().map(|p| p.buffer.clone()).collect() };
