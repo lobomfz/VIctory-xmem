@@ -2825,6 +2825,49 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn dr51_guest_binary_split_owner_lifecycle() {
+        if !crate::query::guest::enabled() {return;}
+        let heap=crate::query::guest::test_heap(4);
+        let buffer=crate::resource::test_buffer(64);
+        let (data,_)=crate::resource::buffer_bytes(buffer).unwrap();
+        let list=dr46_direct_guest_list();
+        let upload=allocate_upload(list,32,256);
+        assert!(!upload.is_null());
+        unsafe {upload.write_bytes(0x5a,32);}
+        query_begin(list,heap,1,0);query_end(list,heap,1,0);
+        resolve_queries(list,heap,1,0,1,buffer,8);
+        wait_value64(list,unsafe {data.add(8)} as u64,3,0);
+        query_begin(list,heap,1,1);query_end(list,heap,1,1);
+        resolve_queries(list,heap,1,1,1,buffer,16);
+        assert_eq!(close(list),S_OK);
+        let first=detach_parts(&[list]);
+        let second=detach_parts(&[list]);
+        assert_eq!((first.len(),second.len()),(2,2));
+        for (i,(a,b)) in first.iter().zip(&second).enumerate() {
+            assert_eq!(a.0.len(),i);
+            assert_eq!(b.0.len(),i);
+            assert_eq!((a.2.as_slice(),b.2.as_slice()),(&[0][..],&[0][..]));
+            assert!(std::ptr::eq(a.1[0].host(),b.1[0].host()));
+        }
+        assert!(first[1].0[0].holds_for(0));
+        assert!(!first[1].0[0].holds_for(1));
+        let Detached::Shared {owner,..}=&first[0].1[0] else {panic!("missing shared owner");};
+        let weak=std::sync::Arc::downgrade(owner);
+        assert_eq!(weak.strong_count(),5);
+        assert_eq!(owner._uploads.len(),1);
+        drop(first);
+        assert_eq!(weak.strong_count(),3);
+        assert_eq!(list_release(list),0);
+        assert_eq!(weak.strong_count(),2);
+        assert!(unsafe {std::slice::from_raw_parts(upload,32)}.iter().all(|b|*b==0x5a));
+        drop(second);
+        assert!(weak.upgrade().is_none());
+        for o in [heap,buffer] {assert_eq!(slot::<extern "system" fn(This)->u32>(o,0x10)(o),0);}
+        println!("DR51_SHARED_OWNER split parts, upload and last-owner lifetime exact");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn dr46_guest_binary_thin_retirement() {
         let enabled=crate::query::guest::enabled();
         let hidden=u64::from(!enabled);

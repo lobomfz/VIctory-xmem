@@ -2,7 +2,7 @@
 //! Native values require a complete local producer and explicit opt-in.
 use crate::{host::HostList,object::This,queue::Written};
 use std::collections::HashMap;
-use std::sync::{Arc,Weak,Mutex,OnceLock,atomic::{AtomicU64,Ordering}};
+use std::sync::{Arc,Weak,Mutex,OnceLock,atomic::{AtomicBool,AtomicU64,Ordering}};
 use windows::Win32::Graphics::Direct3D12::*;
 
 pub(crate) fn enabled()->bool {
@@ -45,12 +45,16 @@ struct Batch {
     visible:[AtomicU64;4],
 }
 impl Batch {
-    fn new()->Option<Arc<Self>> {
-        static NEXT:AtomicU64=AtomicU64::new(1);
-        let id=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,
-            |n|(n<u64::MAX/256).then_some(n+1)).ok()?;
+    fn new(late:bool)->Option<Arc<Self>> {
+        let id=if late {
+            static NEXT:AtomicU64=AtomicU64::new(1);
+            NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,
+                |n|(n<u64::MAX/256).then_some(n+1)).ok()?
+        } else {0};
         let batch=Arc::new(Self {id,visible:std::array::from_fn(|_|AtomicU64::new(u64::MAX))});
-        words().lock().unwrap_or_else(|e|e.into_inner()).insert(id,Arc::downgrade(&batch));
+        if late {
+            words().lock().unwrap_or_else(|e|e.into_inner()).insert(id,Arc::downgrade(&batch));
+        }
         Some(batch)
     }
 
@@ -60,10 +64,11 @@ impl Batch {
 }
 impl Drop for Batch {
     fn drop(&mut self) {
-        words().lock().unwrap_or_else(|e|e.into_inner()).remove(&self.id);
+        if self.id!=0 {words().lock().unwrap_or_else(|e|e.into_inner()).remove(&self.id);}
     }
 }
 pub(crate) fn value(token:u64)->u64 {
+    if token==0 {return 1;}
     let entry=words().lock().unwrap_or_else(|e|e.into_inner()).get(&(token>>8)).cloned();
     entry.and_then(|b|b.upgrade().map(|b|b.value((token&255) as usize))).unwrap_or(1)
 }
@@ -93,18 +98,38 @@ impl Readback {
 
 pub(crate) struct Submission {
     source:ID3D12Resource,
-    resource:ID3D12Resource,
+    resource:Option<ID3D12Resource>,
     batch:Arc<Batch>,
     count:u32,
+    retired:AtomicBool,
 }
+
+const SNAPSHOT_BYTES:u64=CAPACITY as u64*8;
+
+impl Drop for Submission {
+    fn drop(&mut self) {
+        // Only a positively completed occurrence can reenter the existing
+        // bounded pool. A failed signal or device removal never qualifies.
+        if self.retired.load(Ordering::Acquire) {
+            if let Some(resource)=self.resource.take() {
+                crate::texback::recycle(SNAPSHOT_BYTES,resource);
+            }
+        }
+    }
+}
+
 impl Submission {
-    fn new(source:&Readback,host:&crate::host::Host)->Option<Self> {
+    fn new(source:&Readback,host:&crate::host::Host,late:bool)->Option<Self> {
         if source.used==0 {return None;}
+        let batch=Batch::new(late)?;
+        let resource=crate::texback::ready_buffer(SNAPSHOT_BYTES)
+            .or_else(||host.read_back_buffer(SNAPSHOT_BYTES))?;
         Some(Self {
             source:source.resource.clone(),
-            resource:host.read_back_buffer(u64::from(source.used)*8)?,
-            batch:Batch::new()?,
+            resource:Some(resource),
+            batch,
             count:source.used,
+            retired:AtomicBool::new(false),
         })
     }
 
@@ -112,7 +137,7 @@ impl Submission {
         unsafe {
             list.ResourceBarrier(&[crate::host::transition(&self.source,
                 D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            list.CopyBufferRegion(&self.resource,0,&self.source,0,u64::from(self.count)*8);
+            list.CopyBufferRegion(self.resource.as_ref().unwrap(),0,&self.source,0,u64::from(self.count)*8);
             list.ResourceBarrier(&[crate::host::transition(&self.source,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
@@ -120,8 +145,9 @@ impl Submission {
 
     pub(crate) fn land(&self,completed:bool) {
         if !completed {return;}
+        let resource=self.resource.as_ref().unwrap();
         let mut data=std::ptr::null_mut();
-        let mapped=unsafe {self.resource.Map(0,None,Some(&mut data))}.is_ok();
+        let mapped=unsafe {resource.Map(0,None,Some(&mut data))}.is_ok();
         if mapped && !data.is_null() {
             // Publish one compact word per 64 binary query results.
             // Unused bits retain the conservative visible fallback.
@@ -137,7 +163,8 @@ impl Submission {
                 self.batch.visible[word].store(visible,Ordering::Release);
             }
         }
-        if mapped {unsafe {self.resource.Unmap(0,None);}}
+        if mapped {unsafe {resource.Unmap(0,None);}}
+        self.retired.store(true,Ordering::Release);
     }
 
     // The synchronous path already holds the exact submission owner.
@@ -174,8 +201,8 @@ impl Default for State {
     fn default()->Self {Self {identity:0,count:0,heap:None,active:None,ended:[false;256],invalid:false,readback:None}}
 }
 impl State {
-    pub(crate) fn submission(&self,host:&crate::host::Host)->Option<Submission> {
-        Submission::new(self.readback.as_ref()?,host)
+    pub(crate) fn submission(&self,host:&crate::host::Host,late:bool)->Option<Submission> {
+        Submission::new(self.readback.as_ref()?,host,late)
     }
     pub(crate) fn uncertain(&mut self,list:&HostList) {
         if self.active.is_some() {self.finish(list);}
@@ -237,8 +264,8 @@ pub(crate) fn test_heap(count:u32)->This {
 #[cfg(test)]
 #[test]
 fn dr48_guest_binary_submission_tokens_exact() {
-    let a=Batch::new().unwrap();
-    let b=Batch::new().unwrap();
+    let a=Batch::new(true).unwrap();
+    let b=Batch::new(true).unwrap();
     let ta=(a.id<<8)|17;
     let tb=(b.id<<8)|17;
     assert_ne!(ta,tb);
@@ -252,4 +279,38 @@ fn dr48_guest_binary_submission_tokens_exact() {
     assert_eq!((value(ta),value(tb)),(1,0));
     drop(b);
     assert_eq!(value(tb),1);
+}
+
+#[cfg(test)]
+#[test]
+fn dr51_guest_binary_retired_snapshot_pool() {
+    use windows::core::Interface;
+    let host=crate::host::host().expect("WARP host");
+    let mut source=Readback::new().unwrap();
+    source.used=1;
+    let local=Submission::new(&source,host,false).unwrap();
+    let late=Submission::new(&source,host,true).unwrap();
+    assert_eq!(local.batch.id,0);
+    assert_ne!(late.batch.id,0);
+    let local_resource=local.resource.as_ref().unwrap().clone();
+    let late_resource=late.resource.as_ref().unwrap().clone();
+    assert_ne!(local_resource.as_raw(),late_resource.as_raw());
+    // An unsubmitted/uncompleted occurrence cannot return to the pool.
+    late.land(false);
+    drop(late);
+    let another=Submission::new(&source,host,false).unwrap();
+    assert_ne!(another.resource.as_ref().unwrap().as_raw(),late_resource.as_raw());
+    assert_ne!(another.resource.as_ref().unwrap().as_raw(),local_resource.as_raw());
+    let body=host.new_list().unwrap();
+    local.record(&body.list);
+    body.close();
+    host.execute(&[&body]);
+    assert!(unsafe {host.device.GetDeviceRemovedReason()}.is_ok());
+    local.land(true);
+    drop(local);
+    let reused=Submission::new(&source,host,false).unwrap();
+    assert_eq!(reused.resource.as_ref().unwrap().as_raw(),local_resource.as_raw());
+    assert_eq!(reused.batch.value(0),1);
+    assert_eq!(value(0),1);
+    println!("DR51_SNAPSHOT_POOL distinct live buffers, completed-only recycling, fresh visibility");
 }

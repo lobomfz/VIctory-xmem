@@ -4522,11 +4522,11 @@ impl Host {
     /// once the submission has run, as preludes are. The lists as they were
     /// if one could not be made.
     fn native_query_snapshot(&self, body:&HostList,
-        lists:&mut Vec<Option<ID3D12CommandList>>,pooled:&mut Vec<Pooled>)
+        lists:&mut Vec<Option<ID3D12CommandList>>,pooled:&mut Vec<Pooled>,late:bool)
         ->Option<crate::query::guest::Submission> {
         if !body.has_native_query() {return None;}
         let snapshot = body.guest_queries.lock().unwrap_or_else(|e|e.into_inner())
-            .as_ref()?.submission(self)?;
+            .as_ref()?.submission(self,late)?;
         let taken = take_prelude(self)?;
         unsafe {taken.list.Reset(&taken.allocator.0,None).ok()?;}
         snapshot.record(&taken.list);
@@ -4751,7 +4751,7 @@ impl Host {
             }
             lists.push(list.list.cast().ok());
             if query_enabled {
-                native_queries.push(self.native_query_snapshot(list, &mut lists, &mut pooled));
+                native_queries.push(self.native_query_snapshot(list, &mut lists, &mut pooled,late));
             }
         }
         batch.fill();

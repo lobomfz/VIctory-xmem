@@ -96,7 +96,7 @@ fn pooled(size: u64) -> bool {
     (1..=1 << 20).contains(&size)
 }
 
-fn ready_buffer(size: u64) -> Option<ID3D12Resource> {
+pub(crate) fn ready_buffer(size: u64) -> Option<ID3D12Resource> {
     if !pooled(size) {
         return None;
     }
@@ -110,7 +110,7 @@ fn ready_buffer(size: u64) -> Option<ID3D12Resource> {
     Some(buffer)
 }
 
-fn recycle(size: u64, buffer: ID3D12Resource) {
+pub(crate) fn recycle(size: u64, buffer: ID3D12Resource) {
     if !pooled(size) {
         return;
     }

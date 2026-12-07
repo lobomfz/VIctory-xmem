@@ -731,7 +731,7 @@ pub(crate) fn dr50_submit_wait(list:This) {
     let mut fence=null;
     assert_eq!(crate::fence::create(null,0,0,&crate::fence::FENCE_IIDS[0],&mut fence),S_OK);
     slot::<extern "system" fn(This,u32,*const This)>(q,0x50)(q,1,&list);
-    assert_eq!(signal(q,fence,1),S_OK);
+    assert_eq!(slot::<extern "system" fn(This,This,u64)->HRESULT>(q,tests::signal_slot(q))(q,fence,1),S_OK);
     before_sync();
     crate::host::settle_for_fence();
     assert_eq!(crate::fence::completed(fence),1);
@@ -746,7 +746,7 @@ mod tests {
     /// Where a queue's signal is: newer layouts have it two slots later.
     /// Another test may switch layouts while this one runs, so the queue's
     /// own table decides.
-    fn signal_slot(q: This) -> usize {
+    pub(super) fn signal_slot(q: This) -> usize {
         // SAFETY: one of our queues; its first field is the table.
         let table = unsafe { *q.cast::<*const *const ()>() };
         if table == NEWER_FUNCTIONS.0.as_ptr() {
@@ -895,6 +895,41 @@ mod tests {
         assert!(unsafe {std::slice::from_raw_parts(data.add(16),16)}.iter().all(|b|*b==0xa5));
         for o in [buffer,allocator,q,fence] {assert_eq!(release(o),0);}
         println!("DR50_GUEST_DUPLICATE two retired submissions, early release exact");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dr51_guest_binary_split_wait_replay() {
+        if !crate::query::guest::enabled() {return;}
+        let heap=crate::query::guest::test_heap(4);
+        let buffer=crate::resource::test_buffer(64);
+        let (data,_)=crate::resource::buffer_bytes(buffer).unwrap();
+        let (list,allocator)=crate::list::dr46_thin_guest_list();
+        let begin=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe0);
+        let end=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe8);
+        let resolve=slot::<extern "system" fn(This,This,u32,u32,u32,This,u64)>(list,0xf0);
+        let wait=slot::<extern "system" fn(This,u64,u32,u64)>(list,0x240);
+        let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        unsafe {data.write_bytes(0xa5,64);}
+        begin(list,heap,1,0);end(list,heap,1,0);
+        resolve(list,heap,1,0,1,buffer,8);
+        resolve(list,heap,1,0,1,buffer,16);
+        wait(list,unsafe {data.add(8)} as u64,3,0);
+        begin(list,heap,1,1);end(list,heap,1,1);
+        resolve(list,heap,1,1,1,buffer,24);
+        resolve(list,heap,1,3,1,buffer,8);
+        assert_eq!(slot::<extern "system" fn(This)->HRESULT>(list,0x48)(list),S_OK);
+        for _ in 0..3 {
+            unsafe {data.write_bytes(0xa5,64);}
+            dr50_submit_wait(list);
+            for (offset,expected) in [(8,1u64),(16,0),(24,0)] {
+                assert_eq!(unsafe {data.add(offset).cast::<u64>().read_unaligned()},expected);
+            }
+            assert!(unsafe {std::slice::from_raw_parts(data,8)}.iter().all(|b|*b==0xa5));
+            assert!(unsafe {std::slice::from_raw_parts(data.add(32),32)}.iter().all(|b|*b==0xa5));
+        }
+        for o in [list,heap,buffer,allocator] {assert_eq!(release(o),0);}
+        println!("DR51_GUEST_SPLIT_REPLAY three exact native wait/overlap executions");
     }
 
     #[test]
