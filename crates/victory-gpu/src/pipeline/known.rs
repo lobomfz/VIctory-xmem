@@ -406,6 +406,13 @@ pub fn artifacts(dir: &Path) -> HashSet<String> {
     super::prepared::inventory(dir)
 }
 
+/// The folders of pipelines prepared under other keys than this build's,
+/// the newest first: what `victory warm` may remove once every pipeline of
+/// this key is on disk (`VICTORY_CACHE_PRUNE=1`).
+pub fn other_sets(dir: &Path) -> Vec<std::path::PathBuf> {
+    super::prepared::others(dir)
+}
+
 pub fn seed_compute(bytes: &[u8]) -> Option<String> {
     let size = u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?) as usize;
     let bytes = bytes.get(..size)?;
@@ -658,7 +665,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let key: String = entry.iter().take(16).map(|b| format!("{b:02x}")).collect();
         let made = super::prepared::with(&key, || {
             parse(entry, &mut read)
-                .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+                .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref(), false))
         })
         .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
