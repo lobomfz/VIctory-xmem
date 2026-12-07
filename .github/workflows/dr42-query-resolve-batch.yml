@@ -1,7 +1,7 @@
-name: DR XLII actual guest query resolve batching
+name: DR XLIII small query range batching
 on:
   push:
-    branches: ['btd/dr42-independent-query-resolve-20261207']
+    branches: ['btd/dr43-query-small-range-20261207']
 jobs:
   host:
     runs-on: windows-latest
