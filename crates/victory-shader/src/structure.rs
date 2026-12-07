@@ -3950,6 +3950,105 @@ mod tests {
     }
 
 
+    /// The traversal-loop shape `sat_with` exists for: a loop under an inner
+    /// `if` (entry EXEC = J1 ∧ c) inside the then-side of an outer `if` whose
+    /// else-side reads (guard = s ∧ ¬J2), with the mask joins J1 and J2 both
+    /// equal to the then-mask M = s ∧ t. Free, the joins let the two meet;
+    /// standing for M they can't.
+    #[test]
+    fn sat_with_substituted_joins_separates_then_and_else_lanes() {
+        let mut b = Bools::new();
+        let s = b.atom(Atom::Lane(Value(1)), 0);
+        let t = b.atom(Atom::Lane(Value(2)), 0);
+        let c = b.atom(Atom::Lane(Value(3)), 0);
+        let d = b.atom(Atom::Lane(Value(4)), 0);
+        let (j1_atom, j2_atom) = (Atom::Phi(Value(10)), Atom::Phi(Value(11)));
+        let j1 = b.atom(j1_atom, 1);
+        let j2 = b.atom(j2_atom, 2);
+        let m = b.and(s, t);
+        let entry = b.and(j1, c);
+        let not_j2 = b.not(j2);
+        let read = b.and(s, not_j2);
+        let terms = [(read, true), (entry, true)];
+
+        let none = HashMap::new();
+        assert_eq!(b.sat_with(&terms, &none, 1 << 16), Some(true), "free joins can meet");
+        let collapsed = HashMap::from([(j1_atom, Fact::Equals(m)), (j2_atom, Fact::Equals(m))]);
+        assert_eq!(b.sat_with(&terms, &collapsed, 1 << 16), Some(false), "then vs else lanes");
+
+        // If the else-side join only covered part of the then-mask (M ∧ d),
+        // then-lanes with !d would also run the else-side: must overlap.
+        let partial = b.and(m, d);
+        let wrong = HashMap::from([(j1_atom, Fact::Equals(m)), (j2_atom, Fact::Equals(partial))]);
+        assert_eq!(b.sat_with(&terms, &wrong, 1 << 16), Some(true));
+
+        // Only "the join lies within M" for the else-side join proves nothing
+        // about its complement: the else-side may still hold then-lanes.
+        let within = HashMap::from([(j1_atom, Fact::Equals(m)), (j2_atom, Fact::WithinAny(vec![m]))]);
+        assert_eq!(b.sat_with(&terms, &within, 1 << 16), Some(true));
+
+        // A fact's atom only below the top of a term still counts.
+        let not_s = b.not(s);
+        let s_and_j1 = b.and(s, j1);
+        let to_not_s = HashMap::from([(j1_atom, Fact::Equals(not_s))]);
+        assert_eq!(b.sat_with(&[(s_and_j1, true)], &to_not_s, 1 << 16), Some(false));
+        assert_eq!(b.sat_with(&[(s_and_j1, true)], &none, 1 << 16), Some(true));
+    }
+
+
+    /// `WithinAny`: a lane in the atom is in one of the listed conditions, so
+    /// a term that needs the atom and excludes all of them can't hold; with
+    /// one condition left open it can. Empty: the atom never holds.
+    #[test]
+    fn sat_with_within_any_rules_out_lanes_outside_every_edge() {
+        let mut b = Bools::new();
+        let e1 = b.atom(Atom::Lane(Value(1)), 0);
+        let e2 = b.atom(Atom::Lane(Value(2)), 0);
+        let j_atom = Atom::Phi(Value(10));
+        let j = b.atom(j_atom, 1);
+        let ne1 = b.not(e1);
+        let ne2 = b.not(e2);
+        let t = b.and(j, ne1);
+        let outside_both = b.and(t, ne2);
+        let facts = HashMap::from([(j_atom, Fact::WithinAny(vec![e1, e2]))]);
+        assert_eq!(b.sat_with(&[(outside_both, true)], &facts, 1 << 16), Some(false));
+        assert_eq!(b.sat_with(&[(t, true)], &facts, 1 << 16), Some(true));
+        assert_eq!(b.sat_with(&[(outside_both, true)], &HashMap::new(), 1 << 16), Some(true));
+        let never = HashMap::from([(j_atom, Fact::WithinAny(Vec::new()))]);
+        assert_eq!(b.sat_with(&[(j, true)], &never, 1 << 16), Some(false));
+        // Not holding is unconstrained.
+        let nj = b.not(j);
+        assert_eq!(b.sat_with(&[(nj, true)], &never, 1 << 16), Some(true));
+    }
+
+
+    /// `sat_with` answers `None`, never a guess, when its case splits run out;
+    /// facts may chain (an equality naming another fact's atom).
+    #[test]
+    fn sat_with_refuses_rather_than_guesses() {
+        let mut b = Bools::new();
+        let s = b.atom(Atom::Lane(Value(1)), 0);
+        let j1_atom = Atom::Phi(Value(10));
+        let j2_atom = Atom::Phi(Value(11));
+        let j1 = b.atom(j1_atom, 1);
+        let j2 = b.atom(j2_atom, 2);
+        let both = b.and(s, j1);
+        assert_eq!(b.sat_with(&[(both, true)], &HashMap::new(), 0), None);
+        assert_eq!(b.sat_with(&[(both, true)], &HashMap::new(), 2), Some(true));
+        // j1 = j2 ∧ s and j2 = !s: j1 never holds.
+        let not_s = b.not(s);
+        let j2_and_s = b.and(j2, s);
+        let chain = HashMap::from([
+            (j1_atom, Fact::Equals(j2_and_s)),
+            (j2_atom, Fact::Equals(not_s)),
+        ]);
+        assert_eq!(b.sat_with(&[(j1, true)], &chain, 1 << 16), Some(false));
+        // Constant terms need no split at all.
+        assert_eq!(b.sat_with(&[(Bool::TRUE, true)], &HashMap::new(), 0), Some(true));
+        assert_eq!(b.sat_with(&[(Bool::TRUE, false)], &HashMap::new(), 0), Some(false));
+    }
+
+
     const S_ENDPGM: u32 = 0xBF81_0000;
 
     fn build(words: &[u32], wave64: bool) -> Program {

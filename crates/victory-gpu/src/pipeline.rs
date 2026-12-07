@@ -269,6 +269,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     let translated = OnceLock::new();
     let _ = translated.set(Some(Translated {
         host,
+        ray_queries: Default::default(),
         threads: None,
         used: Vec::new(),
         tables: crate::draw::TablePlan::new(&[], &[]),
