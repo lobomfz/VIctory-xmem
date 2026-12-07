@@ -6123,7 +6123,16 @@ impl HostList {
     /// writes and ordering as defer_write, under a single list lock.
     pub(crate) fn defer_query_values(&self,dst:*mut u8,what:crate::queue::Written,count:u32) {
         let mut deferred=self.deferred();
-        deferred.writes.extend((0..count).map(|i|(dst as usize+i as usize*8,what,8)));
+        // Small resolves need only one bounded stack batch and one copy.
+        // Keep individual write records for exact wait/retirement semantics.
+        if count<=8 {
+            let at=dst as usize;
+            let entries:[(usize,crate::queue::Written,usize);8]=
+                std::array::from_fn(|i|(at+i*8,what,8));
+            deferred.writes.extend_from_slice(&entries[..count as usize]);
+        } else {
+            deferred.writes.extend((0..count).map(|i|(dst as usize+i as usize*8,what,8)));
+        }
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
