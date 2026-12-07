@@ -41,7 +41,7 @@ while IFS=$'\t' read -r track case mode shader ps words; do
   fi
   spirv-val --target-env vulkan1.3 "$stem.spv"
   spirv-dis "$stem.spv" -o "$stem.spvasm"
-  if [[ "$mode" == 1 && "$case" != ballot-10 ]]; then
+  if [[ "$mode" == 1 && "$case" != ballot-10 && "$case" != ballot-7 ]]; then
     grep -q 'NoContraction' "$stem.spvasm"
     grep -E 'NoContraction|OpFMul|OpFAdd' "$stem.spvasm" > "$stem.precise.txt"
   fi

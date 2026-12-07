@@ -11890,7 +11890,8 @@ impl<'a> Lower<'a> {
     /// [`Self::exact_norm`]. The host's conversion of a larger integer is
     /// not relied on: WARP rounds those above 2^31 otherwise.
     fn norm_quotient(&mut self, a: V, w: u32) -> V {
-        if (1..=16).contains(&w) && exact_norm_split_on() {
+        // Width one has denominator one; the original path is cheaper on AMD.
+        if (2..=16).contains(&w) && exact_norm_split_on() {
             // a is a masked UNORM field or the magnitude of an SNORM field.
             // the existing endpoint selects also clamp the lowest signed code.
             // Module::bin emits no fast-math flags: fmul/fadd are precise DXIL.
