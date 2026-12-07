@@ -2425,6 +2425,9 @@ struct Deferred {
     // Native descriptor slots survive all executions until recording reset.
     native_raw: Vec<crate::records::NativeRawLease>,
     native_textures: std::collections::HashMap<u32, crate::records::NativeTextureLease>,
+    // The common one-group recording needs neither hash table. Promote
+    // only when a distinct exact group is encountered.
+    native_raw_first: Option<(Vec<crate::records::NativeRawKey>, u32, crate::records::NativeRawLease)>,
     native_raw_cache: std::collections::HashMap<Vec<crate::records::NativeRawKey>, Vec<u32>>,
     native_raw_entries: std::collections::HashMap<crate::records::NativeRawKey,u32>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
@@ -6497,7 +6500,10 @@ impl HostList {
         self.prepare_native_raw_keys(key?, Self::native_raw_cache_enabled(), |missing, keys| {
             let selected: Vec<_> = missing.iter().map(|&i| &prepared[i]).collect();
             let lease=crate::records::native_raw_publish_selected(&selected)?;
-            if prepared.len()>8 && crate::records::native_raw_key(prepared).as_deref()!=Some(keys) {return None;}
+            // Publication already revalidates every selected record for a
+            // full wide batch. Revalidate retained entries for partial reuse.
+            if prepared.len()>8 && missing.len()!=prepared.len()
+                && crate::records::native_raw_key(prepared).as_deref()!=Some(keys) {return None;}
             Some(lease)
         })
     }
@@ -6510,6 +6516,29 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
         let mut deferred = self.deferred();
+        if cache {
+            if let Some((first_key, first_slot, _)) = &deferred.native_raw_first {
+                if first_key == &key {
+                    return Some((0..key.len() as u32).map(|i| first_slot+i).collect());
+                }
+            } else if deferred.native_raw_cache.is_empty() && deferred.native_raw_entries.is_empty() {
+                let missing: Vec<usize> = (0..key.len()).collect();
+                let lease = publish(&missing,&key)?;
+                let first = lease.index();
+                let end = first.checked_add(key.len() as u32)?;
+                let indices = (first..end).collect();
+                deferred.native_raw_first = Some((key,first,lease));
+                return Some(indices);
+            }
+            if let Some((old,first,lease)) = deferred.native_raw_first.take() {
+                let indices: Vec<u32> = (first..first+old.len() as u32).collect();
+                for (k,&index) in old.iter().zip(&indices) {
+                    deferred.native_raw_entries.entry(k.clone()).or_insert(index);
+                }
+                deferred.native_raw_cache.insert(old,indices);
+                deferred.native_raw.push(lease);
+            }
+        }
         let hit = if cache { deferred.native_raw_cache.get(&key).cloned() } else { None };
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,
