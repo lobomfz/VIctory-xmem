@@ -870,6 +870,27 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
+        // Batch only adjacent valid occlusion resolves on the same
+        // translated list. Never cross an abandonment check, another
+        // command, a stream boundary or a non-occlusion resolve.
+        const QUERY_HEADER:u64=Plain::RESOLVE_QUERIES as u64 | (6<<16);
+        if op==Plain::RESOLVE_QUERIES as u64 && len==6
+            && calls%64!=63 && stream.get(i)==Some(&QUERY_HEADER)
+            && super::query_batch_enabled()
+            && let Some(host)=super::host_list(list)
+            && let Some(first)=super::query_range(w[1] as u32,w[3] as u32,w[4] as This,w[5])
+        {
+            let ranges=std::iter::once(first).chain(std::iter::from_fn(||{
+                if calls%64==63 || stream.get(i)!=Some(&QUERY_HEADER) {return None;}
+                let w=stream.get(i+1..i+7)?;
+                let range=super::query_range(w[1] as u32,w[3] as u32,w[4] as This,w[5])?;
+                i+=7;
+                calls+=1;
+                Some(range)
+            }));
+            host.defer_query_ranges(ranges);
+            continue;
+        }
         if run_plain(op, list, w) {
             continue;
         }
