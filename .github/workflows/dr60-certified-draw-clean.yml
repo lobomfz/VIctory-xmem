@@ -1,0 +1,15 @@
+name: Certified draw clean upstream extraction
+on:
+  push:
+    branches: ['btd/dr60-certified-draw-clean-upstream-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --release --lib dr59_ -- --nocapture --test-threads=1

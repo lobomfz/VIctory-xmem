@@ -1458,6 +1458,158 @@ mod tests {
         }";
     const PS: &str = "float4 main() : SV_Target { return 1; }";
 
+    #[test]
+    fn dr59_certified_draw_runtime() {
+        use crate::certified_draw_native::CertifiedPass;
+        use crate::certified_draw::{Draw,Rect};
+        let host = host().expect("WARP host");
+        let device = &host.device;
+        let dxc = dxc().expect("Windows SDK dxc");
+        let dir = tempfile::tempdir().unwrap();
+        let vs = compile(&dxc, dir.path(), "float4 main(uint i : SV_VertexID) : SV_Position {
+            float2 p = float2((i << 1) & 2, i & 2);
+            return float4(p * 2.0 - 1.0, 0.5, 1.0);
+        }", "vs_6_5");
+        let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
+        let (root, _) = root_signature(device, &[], &[], false).unwrap();
+        let mut g = GraphicsState::default();
+        g.depth_format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        g.depth.DepthEnable = true.into();
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        g.depth.StencilEnable = true.into();
+        g.depth.StencilReadMask = 0xff;
+        g.depth.StencilWriteMask = 0;
+        g.depth.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_EQUAL;
+        g.depth.BackFace = g.depth.FrontFace;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            VS: code(&vs), PS: code(&ps), BlendState: g.blend, SampleMask: g.sample_mask,
+            RasterizerState: g.rasterizer, DepthStencilState: g.depth,
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1, RTVFormats: g.targets.RTFormats, DSVFormat: g.depth_format,
+            SampleDesc: g.samples, ..Default::default()
+        };
+        let pso: ID3D12PipelineState = unsafe { device.CreateGraphicsPipelineState(&desc).unwrap() };
+        let texture = |format, flags, state| {
+            let mut out: Option<ID3D12Resource> = None;
+            unsafe { device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64,
+                    DepthOrArraySize: 1, MipLevels: 1, Format: format, SampleDesc: g.samples,
+                    Flags: flags, ..Default::default()
+                }, state, None, &mut out).unwrap(); }
+            out.unwrap()
+        };
+        let depth = texture(DXGI_FORMAT_D24_UNORM_S8_UINT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        let color = texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let dsv = host.dsv(&depth, None);
+        let rtv = host.rtv(Some(&color), None);
+        let read=host.read_back_buffer(16384).unwrap();
+        let list=host.new_list().unwrap();
+        let stats_heap:ID3D12QueryHeap={
+            let mut out=None;
+            unsafe {device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                Type:D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,Count:1,NodeMask:0,
+            },&mut out).unwrap();}
+            out.unwrap()
+        };
+        let stats_read=host.read_back_buffer(88).unwrap();
+        let bind = |list: &crate::host::HostList, target: D3D12_CPU_DESCRIPTOR_HANDLE| unsafe {
+            list.list.OMSetRenderTargets(1, Some(&target), false, Some(&dsv));
+            list.list.RSSetViewports(&[D3D12_VIEWPORT { Width: 64.0, Height: 64.0,
+                MaxDepth: 1.0, ..Default::default() }]);
+            list.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                left: 0, top: 0, right: 8, bottom: 8 }]);
+            list.list.SetGraphicsRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        };
+        for pattern in 0..4 {
+            let draws:Vec<_>=(0..256).map(|i|Draw {
+                rect:Rect{left:(i%16)*4,top:(i/16)*4,right:(i%16+1)*4,bottom:(i/16+1)*4},
+                stencil:if pattern==0 || (pattern==1 && i/8%2==0) ||
+                    (pattern==3 && i%8==0) {37}else{38},segment:0,
+            }).collect();
+            let mut reference=None;
+            for mode in 0..3 {
+                unsafe {
+                    list.list.ClearDepthStencilView(dsv,D3D12_CLEAR_FLAGS(3),1.0,37,None);
+                    list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                }
+                bind(&list,rtv);
+                let proof=unsafe {CertifiedPass::new(&list,&pso,&root,&color,&depth,128,mode==2)};
+                if mode==0 {
+                    for d in &draws {
+                        unsafe {
+                            list.list.OMSetStencilRef(d.stencil);
+                            list.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT{
+                                left:d.rect.left,top:d.rect.top,right:d.rect.right,bottom:d.rect.bottom
+                            }]);
+                            list.list.DrawInstanced(3,128,0,0);
+                        }
+                    }
+                } else {
+                    if mode==2 {unsafe{list.list.BeginQuery(&stats_heap,D3D12_QUERY_TYPE_PIPELINE_STATISTICS,0);}}
+                    let emitted=unsafe{proof.record(&list,&pso,&root,&color,&depth,&draws)}.expect("actual certified activation");
+                    if mode==2 {
+                        assert_eq!(emitted,256);
+                        unsafe {
+                            list.list.EndQuery(&stats_heap,D3D12_QUERY_TYPE_PIPELINE_STATISTICS,0);
+                            list.list.ResolveQueryData(&stats_heap,D3D12_QUERY_TYPE_PIPELINE_STATISTICS,0,1,&stats_read,0);
+                        }
+                    } else {
+                        assert!(emitted<256);
+                        if pattern==0 {assert_eq!(emitted,1);}
+                    }
+                    // Different exact owner and segment must reject before recording.
+                    assert!(unsafe{proof.record(&list,&pso,&root,&depth,&depth,&draws)}.is_none());
+                    let mut incompatible=draws.clone();incompatible[1].segment=1;
+                    assert!(unsafe{proof.record(&list,&pso,&root,&color,&depth,&incompatible)}.is_none());
+                    println!("DR59_NATIVE_ACTIVATION pattern={pattern} mode={mode} draws=256->{emitted}");
+                }
+                unsafe {
+                    list.list.ResourceBarrier(&[crate::host::transition(&color,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    let dst=D3D12_TEXTURE_COPY_LOCATION {pResource:std::mem::transmute_copy(&read),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous:D3D12_TEXTURE_COPY_LOCATION_0 {PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT {Offset:0,
+                            Footprint:D3D12_SUBRESOURCE_FOOTPRINT {Format:DXGI_FORMAT_R8G8B8A8_UNORM,Width:64,Height:64,Depth:1,RowPitch:256}}}};
+                    let from=D3D12_TEXTURE_COPY_LOCATION {pResource:std::mem::transmute_copy(&color),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous:D3D12_TEXTURE_COPY_LOCATION_0 {SubresourceIndex:0}};
+                    list.list.CopyTextureRegion(&dst,0,0,0,&from,None);
+                    list.list.ResourceBarrier(&[crate::host::transition(&color,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                }
+                list.close();host.execute(&[&list]);
+                let mut ptr=std::ptr::null_mut();
+                let pixels=unsafe{
+                    read.Map(0,None,Some(&mut ptr)).unwrap();
+                    let p=std::slice::from_raw_parts(ptr.cast::<u32>(),4096).to_vec();
+                    read.Unmap(0,None);p
+                };
+                for (i,&p) in pixels.iter().enumerate(){
+                    let tile=i/64/4*16+i%64/4;
+                    assert_eq!(p,if draws[tile].stencil==37 {u32::MAX}else{0});
+                }
+                if let Some(ref previous)=reference {assert_eq!(&pixels,previous);}else{reference=Some(pixels);}
+                if mode==2 {unsafe{
+                    stats_read.Map(0,None,Some(&mut ptr)).unwrap();
+                    assert_eq!(*ptr.cast::<u64>(),256*128*3);
+                    stats_read.Unmap(0,None);
+                }}
+                assert!(unsafe{device.GetDeviceRemovedReason()}.is_ok());
+                list.reset();
+                assert!(unsafe{proof.record(&list,&pso,&root,&color,&depth,&draws)}.is_none());
+            }
+        }
+        println!("DR59_NATIVE exact 49152 pixels, statistics fallback and stale/owner/segment rejection");
+    }
+
+
+
     /// The PC `dxc.exe` (`VICTORY_PC_DXC`, else the newest Windows SDK's).
     fn dxc() -> Option<PathBuf> {
         let dxc = match std::env::var_os("VICTORY_PC_DXC") {
