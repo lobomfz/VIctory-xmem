@@ -2385,7 +2385,7 @@ fn lap_goes_on(began: crate::clock::Instant) {
 fn quiet(may: bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     may && QUIET
-        .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
+        .try_update(Relaxed, Relaxed, |left| left.checked_sub(1))
         .is_ok()
 }
 
