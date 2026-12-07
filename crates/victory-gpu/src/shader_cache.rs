@@ -46,6 +46,10 @@ use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+/// Where the cache is, and the entries met since [`track_used`], if asked.
+static DIR: OnceLock<PathBuf> = OnceLock::new();
+static USED: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> =
+    std::sync::Mutex::new(None);
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 /// Hits on entries an earlier build of the translator made, which are
@@ -60,12 +64,56 @@ pub(crate) const SOURCE: &str = victory_shader::emit::SOURCE;
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
+    match Cache::open(dir.clone()) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
+            let _ = DIR.set(dir);
         }
         Err(e) => tracing::warn!(error = %e, "no shader cache"),
     }
+}
+
+/// From now on every entry met is noted, for [`unused`].
+pub fn track_used() {
+    *USED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Default::default());
+}
+
+/// The entries of the cache that were not met since [`track_used`] and were
+/// last written `older` ago and more, with their bytes: translations of an
+/// earlier translator or of other settings (each has a key of its own, and
+/// they pile up: 15.9 of 17.2 GB on the test machine on 2026-12-04). Empty
+/// unless every shader went through the cache since `track_used` was called
+/// (`victory shaders`).
+pub fn unused(older: std::time::Duration) -> Vec<(PathBuf, u64)> {
+    let used = USED.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(used), Some(dir)) = (used.as_ref(), DIR.get()) else {
+        return Vec::new();
+    };
+    let now = std::time::SystemTime::now();
+    let mut found = Vec::new();
+    for sub in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        // Entries lie in folders named by two hex digits (`Cache::path_for`).
+        let two = sub
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.len() == 2 && n.bytes().all(|c| c.is_ascii_hexdigit()));
+        if !two {
+            continue;
+        }
+        for e in std::fs::read_dir(sub.path()).into_iter().flatten().flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            let old = meta
+                .modified()
+                .ok()
+                .and_then(|at| now.duration_since(at).ok())
+                .is_some_and(|age| age >= older);
+            let path = e.path();
+            if meta.is_file() && old && !used.contains(&path) {
+                found.push((path, meta.len()));
+            }
+        }
+    }
+    found
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -101,6 +149,10 @@ fn build() -> [u8; 32] {
             );
         }
         let mut bytes = format!("version {}", victory_shader::TRANSLATOR_VERSION).into_bytes();
+        // This fork's own number beside upstream's (`victory_shader::fork`).
+        bytes.extend_from_slice(
+            format!(" fork {}", victory_shader::FORK_TRANSLATOR_REVISION).as_bytes(),
+        );
         bytes.extend_from_slice(&FORMAT.to_le_bytes());
         bytes.extend_from_slice(&limit.to_le_bytes());
         // So are the switches of the ray tracing structures.
@@ -120,9 +172,7 @@ fn build() -> [u8; 32] {
             "VICTORY_FRONT_FACE_FLOAT",
             "VICTORY_VIEW_IDENTITY",
             "VICTORY_QUAD_GUARD",
-            "VICTORY_GLASS_DITHER_OFF",
-            "VICTORY_GLASS_DIRT_OPACITY",
-            "VICTORY_KILL_CONTINUE",
+            "VICTORY_EARLY_DEPTH",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -130,6 +180,27 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
             bytes.push(0);
+        }
+        // Switches added since: named only when set, so the shaders
+        // translated before they existed keep their key.
+        for name in [
+            "VICTORY_GLASS_DITHER_OFF",
+            "VICTORY_GLASS_DIRT_OPACITY",
+            "VICTORY_KILL_CONTINUE",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                bytes.extend_from_slice(value.as_encoded_bytes());
+                bytes.push(0);
+            }
+        }
+        // Default-on Stage 2 switches: named only when disabled so default keys stay concise.
+        if !victory_shader::emit::lds_bounds_on() {
+            bytes.extend_from_slice(b"VICTORY_LDS_BOUNDS=0\0");
+        }
+        if !victory_shader::emit::hdr_clamp_on() {
+            bytes.extend_from_slice(b"VICTORY_HDR_CLAMP=0\0");
         }
         // Textures found at the places their records carry
         // (`VICTORY_RECORD_PLACES`): only when on, so that the translations
@@ -150,10 +221,7 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"uniform guest scalar load handles");
         }
         if victory_shader::emit::cluster_guest_loads() {
-            bytes.extend_from_slice(b"bounded guest global load clusters v3");
-        }
-        if victory_shader::emit::reuse_guest_pages() {
-            bytes.extend_from_slice(b"reuse guest page lookup within aligned bands");
+            bytes.extend_from_slice(b"bounded guest global load clusters v2");
         }
         bytes
     });
@@ -203,14 +271,36 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<Translation, String> {
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate_now),
+        Some(cache) => cached_id(cache, "shader.dxil", &build(), container, translate_now),
         None => translate_now(container),
+    }
+}
+
+/// The quad sample mask variant of a pixel shader's translation
+/// (`victory_shader::emit::translate_quad_masked`), stored under its own
+/// converter id so it never collides with regular translations.
+pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<Translation, String> {
+    let translate = |c: &[u8]| {
+        let shader = victory_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+        let ray_queries = victory_shader::emit::take_ray_queries();
+        shader.map(|s| (s, ray_queries))
+    };
+    match CACHE.get() {
+        Some(cache) => cached_id(
+            cache,
+            "shader-quad-mask.dxil",
+            &build(),
+            container,
+            translate,
+        ),
+        None => translate(container),
     }
 }
 
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out. `ran` tells a miss from a hit.
 struct Translate<'a, F> {
+    id: &'static str,
     translate: F,
     /// The build of the translator, written into the entry.
     source: &'a str,
@@ -219,7 +309,7 @@ struct Translate<'a, F> {
 
 impl<F: Fn(&[u8]) -> Result<Translation, String> + Send + Sync> Converter for Translate<'_, F> {
     fn id(&self) -> &'static str {
-        "shader.dxil"
+        self.id
     }
     fn version(&self) -> u32 {
         // The build fingerprint in the input does the versioning.
@@ -277,6 +367,11 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     if victory_shader::emit::sick::applies_to(container) {
         key = blake3::derive_key(&victory_shader::emit::sick::revision(), build);
     }
+    let by_hash = victory_shader::emit::by_hash::rule_key(container);
+    if by_hash != 0 {
+        let ctx = format!("victory by_hash {by_hash:016x}");
+        key = blake3::derive_key(&ctx, &key);
+    }
     [&key[..], container].concat()
 }
 
@@ -285,6 +380,7 @@ pub(crate) fn on_disk(build: &[u8; 32], container: &[u8]) -> bool {
         return false;
     };
     let key = Translate {
+        id: "shader.dxil",
         translate: |_: &[u8]| Err(String::new()),
         source: SOURCE,
         ran: AtomicBool::new(false),
@@ -319,12 +415,23 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<Translation, String> + Send + Sync,
 ) -> Result<Translation, String> {
-    cached_by(cache, build, SOURCE, container, translate)
+    cached_by(cache, "shader.dxil", build, SOURCE, container, translate)
+}
+
+fn cached_id(
+    cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<Translation, String> + Send + Sync,
+) -> Result<Translation, String> {
+    cached_by(cache, id, build, SOURCE, container, translate)
 }
 
 /// [`cached`] with the build of the translator given (`source`).
 fn cached_by(
     cache: &Cache,
+    id: &'static str,
     build: &[u8; 32],
     source: &str,
     container: &[u8],
@@ -332,6 +439,7 @@ fn cached_by(
 ) -> Result<Translation, String> {
     let input = shader_input(build, container);
     let converter = Translate {
+        id,
         translate,
         source,
         ran: AtomicBool::new(false),
@@ -342,6 +450,9 @@ fn cached_by(
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
         if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+            if let Some(used) = USED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                used.insert(path.clone());
+            }
             let ran = converter.ran.load(Ordering::Relaxed);
             if !ran && made_by != source.as_bytes() {
                 STALE.fetch_add(1, Ordering::Relaxed);
@@ -755,7 +866,7 @@ mod tests {
             Ok(old())
         };
         assert_eq!(
-            cached_by(&cache, &build, "build a", container, first),
+            cached_by(&cache, "shader.dxil", &build, "build a", container, first),
             Ok(old())
         );
         let now = |_: &[u8]| {
@@ -765,16 +876,30 @@ mod tests {
         let (stale, refreshed, changed) = stale_counts();
         // The next build, same version: translated again and kept.
         assert_eq!(
-            cached_by(&cache, &build, "build b", container, now),
+            cached_by(&cache, "shader.dxil", &build, "build b", container, now),
             Ok(shader())
         );
         assert_eq!(runs.load(Ordering::Relaxed), 2);
         // Now the entry is this build's: served.
         assert_eq!(
-            cached_by(&cache, &build, "build b", container, now),
+            cached_by(&cache, "shader.dxil", &build, "build b", container, now),
             Ok(shader())
         );
         assert_eq!(runs.load(Ordering::Relaxed), 2);
+        // Quad-masked variant uses its own converter id and does not collide.
+        let mut q = shader();
+        q.0.dxil = b"quad mask variant".to_vec();
+        assert_eq!(
+            cached_by(
+                &cache,
+                "shader-quad-mask.dxil",
+                &build,
+                "build b",
+                container,
+                |_| Ok(q.clone())
+            ),
+            Ok(q)
+        );
         // (Other tests count too; these at least.)
         let (s, r, c) = stale_counts();
         assert!(s > stale && r > refreshed && c > changed, "{s} {r} {c}");
