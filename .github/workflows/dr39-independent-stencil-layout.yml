@@ -1,7 +1,7 @@
-name: DR XXXIX independently extracted stencil layout
+name: DR XL stencil-only layout metadata
 on:
   push:
-    branches: ['btd/dr39-independent-stencil-layout-20261207']
+    branches: ['btd/dr40-stencil-only-layout-20261207']
 jobs:
   host:
     runs-on: windows-latest
