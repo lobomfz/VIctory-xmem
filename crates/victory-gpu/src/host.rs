@@ -6450,7 +6450,13 @@ impl HostList {
     /// On a retained hit only exact record/coverage/identity proof is needed.
     pub(crate) fn prepare_native_raw_requests(&self, requests: &[(u64, victory_shader::ResourceType)]) -> Option<Vec<u32>> {
         use crate::records;
-        if requests.is_empty() || requests.len() > 8 { return None; }
+        if requests.is_empty() || requests.len() > records::NATIVE_RAW_MAX { return None; }
+        // Wider batches preflight every record before a single contiguous
+        // publication, then validate the whole selection before caching it.
+        if requests.len()>8 {
+            let prepared=requests.iter().map(|&(at,kind)|records::native_raw_snapshot(at,kind)).collect::<Option<Vec<_>>>()?;
+            return self.prepare_native_raw(&prepared);
+        }
         if Self::native_raw_cache_enabled() {
             if let Some(keys) = requests.iter().map(|&(at, kind)| records::native_raw_proof(at, kind))
                 .collect::<Option<Vec<_>>>()
@@ -6479,9 +6485,11 @@ impl HostList {
         let key = crate::records::native_raw_key(prepared);
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,"exact_key_validation",prepared.len(),key.is_some());
-        self.prepare_native_raw_keys(key?, Self::native_raw_cache_enabled(), |missing, _| {
+        self.prepare_native_raw_keys(key?, Self::native_raw_cache_enabled(), |missing, keys| {
             let selected: Vec<_> = missing.iter().map(|&i| &prepared[i]).collect();
-            crate::records::native_raw_publish_selected(&selected)
+            let lease=crate::records::native_raw_publish_selected(&selected)?;
+            if prepared.len()>8 && crate::records::native_raw_key(prepared).as_deref()!=Some(keys) {return None;}
+            Some(lease)
         })
     }
 
@@ -6489,7 +6497,7 @@ impl HostList {
         publish: impl FnOnce(&[usize], &[crate::records::NativeRawKey]) -> Option<crate::records::NativeRawLease>)
         -> Option<Vec<u32>>
     {
-        if key.is_empty() || key.len() > 8 { return None; }
+        if key.is_empty() || key.len() > crate::records::NATIVE_RAW_MAX { return None; }
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
         let mut deferred = self.deferred();
