@@ -1706,7 +1706,7 @@ extern "system" fn resolve_queries(
     // Preserve the guest-visible conservative results and identical
     // deferred entries; only avoid acquiring the list lock per result.
     #[cfg(windows)]
-    if count>1 && matches!(kind,OCCLUSION|BINARY) {
+    if count!=0 && matches!(kind,OCCLUSION|BINARY) {
         #[cfg(test)]
         let legacy=DR42_QUERY_LEGACY.load(std::sync::atomic::Ordering::Acquire);
         #[cfg(not(test))]
