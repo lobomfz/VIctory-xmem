@@ -2075,6 +2075,11 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
+    #[cfg(test)]
+    pub(crate) fn dr52_free_dynamic(&self)->u32 {
+        self.free.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;

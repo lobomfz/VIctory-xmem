@@ -3714,6 +3714,12 @@ impl Placed {
         Self(this as usize)
     }
 
+    // A wrapper alone cannot keep externally mapped title memory alive.
+    pub(crate) fn for_query_destination(this: This) -> Option<Self> {
+        matches!(&resource(this).backing, Backing::Committed(_) | Backing::Placed { .. })
+            .then(|| Self::retain(this))
+    }
+
     pub(crate) fn for_upload(this: This) -> Option<Self> {
         (resource(this)
             .host

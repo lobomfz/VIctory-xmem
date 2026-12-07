@@ -856,8 +856,9 @@ mod tests {
             assert_eq!(unsafe {data.add(8+i*8).cast::<u64>().read_unaligned()},v);
         }
         assert!(unsafe {std::slice::from_raw_parts(data.add(40),88)}.iter().all(|v|*v==0xa5));
+        if crate::query::guest::enabled() {crate::host::dr52_wait_query_retirement(buffer);}
         for o in [buffer,allocator,q,fence] {assert_eq!(release(o),0);}
-        println!("DR46_GUEST_BINARY actual queue submit/reset/release/fence retirement exact");
+        println!("DR46_GUEST_BINARY actual queue submit/reset/release/fence and safety-lag retirement exact");
     }
 
     #[cfg(windows)]
@@ -893,8 +894,9 @@ mod tests {
         assert_eq!(unsafe {data.add(8).cast::<u64>().read_unaligned()},0);
         assert!(unsafe {std::slice::from_raw_parts(data,8)}.iter().all(|b|*b==0xa5));
         assert!(unsafe {std::slice::from_raw_parts(data.add(16),16)}.iter().all(|b|*b==0xa5));
+        crate::host::dr52_wait_query_retirement(buffer);
         for o in [buffer,allocator,q,fence] {assert_eq!(release(o),0);}
-        println!("DR50_GUEST_DUPLICATE two retired submissions, early release exact");
+        println!("DR50_GUEST_DUPLICATE two retired submissions, early release and safety-lag retirement exact");
     }
 
     #[cfg(windows)]
@@ -919,7 +921,7 @@ mod tests {
         resolve(list,heap,1,1,1,buffer,24);
         resolve(list,heap,1,3,1,buffer,8);
         assert_eq!(slot::<extern "system" fn(This)->HRESULT>(list,0x48)(list),S_OK);
-        for _ in 0..3 {
+        for occurrence in 0..3 {
             unsafe {data.write_bytes(0xa5,64);}
             dr50_submit_wait(list);
             for (offset,expected) in [(8,1u64),(16,0),(24,0)] {
@@ -927,9 +929,51 @@ mod tests {
             }
             assert!(unsafe {std::slice::from_raw_parts(data,8)}.iter().all(|b|*b==0xa5));
             assert!(unsafe {std::slice::from_raw_parts(data.add(32),32)}.iter().all(|b|*b==0xa5));
+            if occurrence==0 {
+                // Both translated parts must own the destination after the
+                // title releases its reference, including subsequent replays.
+                assert_eq!(release(buffer),2);
+            }
         }
-        for o in [list,heap,buffer,allocator] {assert_eq!(release(o),0);}
-        println!("DR51_GUEST_SPLIT_REPLAY three exact native wait/overlap executions");
+        for o in [list,heap,allocator] {assert_eq!(release(o),0);}
+        println!("DR51_GUEST_SPLIT_REPLAY three exact native wait/overlap executions, early destination release");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dr51_guest_binary_early_destination_before_close() {
+        if !crate::query::guest::enabled() {return;}
+        let heap=crate::query::guest::test_heap(4);
+        let native=crate::resource::test_buffer(64);
+        let fallback=crate::resource::test_buffer(64);
+        let (native_data,_)=crate::resource::buffer_bytes(native).unwrap();
+        let (fallback_data,_)=crate::resource::buffer_bytes(fallback).unwrap();
+        let (list,allocator)=crate::list::dr46_thin_guest_list();
+        let begin=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe0);
+        let end=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe8);
+        let resolve=slot::<extern "system" fn(This,This,u32,u32,u32,This,u64)>(list,0xf0);
+        let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        // The small stream is still held by the front, not the translator.
+        // Include adjacent plain fallback resolves before the native query.
+        resolve(list,std::ptr::null(),0,0,1,fallback,0);
+        resolve(list,std::ptr::null(),0,0,1,fallback,8);
+        begin(list,heap,1,0);end(list,heap,1,0);
+        resolve(list,heap,1,0,1,native,0);
+        assert_eq!(release(fallback),1);
+        assert_eq!(release(native),1);
+        assert_eq!(slot::<extern "system" fn(This)->HRESULT>(list,0x48)(list),S_OK);
+        for _ in 0..3 {
+            unsafe {native_data.write_bytes(0xa5,64);fallback_data.write_bytes(0xa5,64);}
+            dr50_submit_wait(list);
+            assert_eq!(unsafe {native_data.cast::<u64>().read_unaligned()},0);
+            for offset in [0,8] {
+                assert_eq!(unsafe {fallback_data.add(offset).cast::<u64>().read_unaligned()},1<<20);
+            }
+            assert!(unsafe {std::slice::from_raw_parts(native_data.add(8),56)}.iter().all(|b|*b==0xa5));
+            assert!(unsafe {std::slice::from_raw_parts(fallback_data.add(16),48)}.iter().all(|b|*b==0xa5));
+        }
+        for o in [list,heap,allocator] {assert_eq!(release(o),0);}
+        println!("DR51_QUERY_FRONT_OWNER native and plain fallback early release exact");
     }
 
     #[test]

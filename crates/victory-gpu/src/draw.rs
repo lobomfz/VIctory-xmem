@@ -597,6 +597,13 @@ impl State {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn dr52_hold_dynamic(&mut self,heap:&crate::descriptor::Heap,n:u32)->Option<u32> {
+        let first=heap.host()?.dynamic(n)?;
+        self.dynamic.push((std::ptr::from_ref(heap) as usize,first,n));
+        Some(first)
+    }
+
     pub(crate) fn tables_done(&mut self) {
         self.counted();
         if self.tables_gone && self.dynamic.is_empty() {

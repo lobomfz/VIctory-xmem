@@ -60,6 +60,7 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    last_query_buffer: usize,
 }
 
 impl Drop for Front {
@@ -78,6 +79,19 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.last_query_buffer=0;
+    }
+
+    // The thin command stream must keep its buffer wrapper alive until the
+    // translated host part has taken ownership or rejected the replay.
+    fn keep_query_buffer(&mut self,buffer:This) {
+        if self.closed || buffer.is_null() || self.last_query_buffer==buffer as usize {return;}
+        let Some(recording)=&self.recording else {return;};
+        let mut inner=held(&recording.inner);
+        if !inner.query_destinations.iter().any(|owner|owner.this()==buffer) {
+            inner.query_destinations.push(crate::resource::Placed::retain(buffer));
+        }
+        self.last_query_buffer=buffer as usize;
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -194,6 +208,7 @@ struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
+    query_destinations: Vec<crate::resource::Placed>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
     /// The title needs the open back list for a synchronous host API call.
@@ -262,6 +277,9 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                // All query commands have been translated; retained host
+                // parts now independently own their admitted destinations.
+                inner.query_destinations.clear();
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
@@ -294,8 +312,14 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            // Flights retain the replay owner independently of this front.
-            unsafe { (*(inner.back as *mut List)).replay=None; }
+            // Flights retain detached bodies independently of this front.
+            // Any host parts still on this back were never detached (or
+            // were synchronously executed); their CPU destination leases
+            // must not persist in the idle translator pool.
+            let back=unsafe {&mut *(inner.back as *mut List)};
+            back.replay=None;
+            if let Some(host)=&back.host {host.release_query_destinations();}
+            for part in &back.earlier {part.host.release_query_destinations();}
             held(&BACKS).push(inner.back);
         }
     }
@@ -517,7 +541,7 @@ plain! {
     COPY_RESOURCE_X copy_resource_x = super::copy_resource_x, (dst: This, src: This, flags: u32);
     COPY_MEMORY copy_memory = super::copy_memory, (dst: u64, src: u64, len: u64, flags: u32);
     RESOLVE resolve = super::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32);
-    RESOLVE_QUERIES resolve_queries = super::resolve_queries_legacy, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
+    RESOLVE_QUERIES resolve_queries_full = super::resolve_queries_legacy, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
@@ -548,6 +572,24 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const GUEST_QUERY_MARK:u64=after(17);
 const GUEST_QUERY_RESOLVE:u64=after(18);
+const QUERY_SINGLE_COUNT:u64=after(19);
+const QUERY_SINGLE_BINARY:u64=after(20);
+
+#[inline]
+fn singleton_query_op(kind:u32,count:u32)->Option<u64> {
+    if count!=1 {return None;}
+    match kind {0=>Some(QUERY_SINGLE_COUNT),1=>Some(QUERY_SINGLE_BINARY),_=>None}
+}
+
+extern "system" fn resolve_queries(this:This,heap:This,kind:u32,first:u32,count:u32,buffer:This,offset:u64) {
+    // The conservative singleton result depends on neither heap nor first.
+    // Keep the full encoding for every other query and the reference arm.
+    if super::query_batch_enabled() && let Some(op)=singleton_query_op(kind,count) {
+        front(this).put(op,&[buffer as u64,offset]);
+    } else {
+        resolve_queries_full(this,heap,kind,first,count,buffer,offset);
+    }
+}
 
 extern "system" fn guest_begin(this:This,heap:This,kind:u32,index:u32) {
     if crate::query::guest::enabled() && kind==1 {
@@ -562,6 +604,7 @@ extern "system" fn guest_end(this:This,heap:This,kind:u32,index:u32) {
     }
 }
 extern "system" fn guest_resolve(this:This,heap:This,kind:u32,first:u32,count:u32,buffer:This,offset:u64) {
+    if count!=0 && crate::query::guest::enabled() {front(this).keep_query_buffer(buffer);}
     if let Some((id,_))=crate::query::guest::token(heap,kind) {
         front(this).put(GUEST_QUERY_RESOLVE,&[id,u64::from(first),u64::from(count),buffer as u64,offset]);
     } else {resolve_queries(this,heap,kind,first,count,buffer,offset);}
@@ -892,12 +935,48 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
+        // Compact singleton commands have only a buffer and an offset.
+        // Each command still produces its own checked, ordered write.
+        if matches!(op,QUERY_SINGLE_COUNT|QUERY_SINGLE_BINARY) && len==2 {
+            let kind=u32::from(op==QUERY_SINGLE_BINARY);
+            let buffer=w[0] as This;
+            if let Some(host)=super::host_list(list)
+                && let Some(bytes)=crate::resource::buffer_bytes(buffer)
+                && let Some(first)=super::query_range_from(kind,1,bytes,w[1])
+            {
+                let mut last_buffer=w[0];
+                let mut last_bytes=bytes;
+                let ranges=std::iter::once((first,buffer)).chain(std::iter::from_fn(||{
+                    if calls%64==63 || calls%64==0 {return None;}
+                    let header=*stream.get(i)?;
+                    let kind=match header {
+                        h if h==QUERY_SINGLE_COUNT|(2<<16)=>0,
+                        h if h==QUERY_SINGLE_BINARY|(2<<16)=>1,
+                        _=>return None,
+                    };
+                    let args=stream.get(i+1..i+3)?;
+                    if args[0]!=last_buffer {
+                        last_bytes=crate::resource::buffer_bytes(args[0] as This)?;
+                        last_buffer=args[0];
+                    }
+                    let range=super::query_range_from(kind,1,last_bytes,args[1])?;
+                    i+=3;
+                    calls+=1;
+                    Some((range,args[0] as This))
+                }));
+                if crate::query::guest::enabled() {host.defer_query_ranges::<true>(ranges);}
+                else {host.defer_query_ranges::<false>(ranges);}
+            } else {
+                super::resolve_queries_legacy(list,std::ptr::null(),kind,0,1,buffer,w[1]);
+            }
+            continue;
+        }
         // Batch only adjacent valid occlusion resolves on the same
         // translated list. Never cross an abandonment check, another
         // command, a stream boundary or a non-occlusion resolve.
         const QUERY_HEADER:u64=Plain::RESOLVE_QUERIES as u64 | (6<<16);
         if op==Plain::RESOLVE_QUERIES as u64 && len==6
-            && calls%64!=63 && stream.get(i)==Some(&QUERY_HEADER)
+            && w[3] as u32!=0 && calls%64!=63 && stream.get(i)==Some(&QUERY_HEADER)
             && super::query_batch_enabled()
             && let Some(host)=super::host_list(list)
             && let Some(bytes)=crate::resource::buffer_bytes(w[4] as This)
@@ -905,9 +984,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         {
             let mut last_buffer=w[4];
             let mut last_bytes=bytes;
-            let ranges=std::iter::once(first).chain(std::iter::from_fn(||{
+            let ranges=std::iter::once((first,w[4] as This)).chain(std::iter::from_fn(||{
                 if calls%64==63 || stream.get(i)!=Some(&QUERY_HEADER) {return None;}
                 let w=stream.get(i+1..i+7)?;
+                if w[3] as u32==0 {return None;}
                 // No intervening command can mutate this buffer's mapping.
                 // Recheck identity before using the validated range metadata.
                 if w[4]!=last_buffer {
@@ -917,9 +997,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 let range=super::query_range_from(w[1] as u32,w[3] as u32,last_bytes,w[5])?;
                 i+=7;
                 calls+=1;
-                Some(range)
+                Some((range,w[4] as This))
             }));
-            host.defer_query_ranges(ranges);
+            if crate::query::guest::enabled() {host.defer_query_ranges::<true>(ranges);}
+            else {host.defer_query_ranges::<false>(ranges);}
             continue;
         }
         if run_plain(op, list, w) {
@@ -1146,6 +1227,23 @@ mod tests {
             assert_eq!(native[30],guest_resolve as *const ());
         }
         println!("DR47_LEGACY_TABLE exact original query dispatch");
+    }
+
+    #[test]
+    fn dr53_guest_binary_compact_singleton_encoding() {
+        let mut f=Front::default();
+        f.recording=Some(Arc::new(Recording::new(0)));
+        for kind in 0..8 {
+            for count in [0,1,2,u32::MAX] {
+                assert_eq!(singleton_query_op(kind,count).is_some(),kind<2 && count==1);
+            }
+        }
+        for (kind,offset) in [(0,8),(1,16),(0,u64::MAX-7)] {
+            f.put(singleton_query_op(kind,1).unwrap(),&[123,offset]);
+        }
+        assert_eq!(f.words,[QUERY_SINGLE_COUNT|(2<<16),123,8,
+            QUERY_SINGLE_BINARY|(2<<16),123,16,QUERY_SINGLE_COUNT|(2<<16),123,u64::MAX-7]);
+        println!("DR53_COMPACT_QUERY 7 to 3 words, exact kind/count/offset");
     }
 
     /// Arguments come out of a stream as they went in.

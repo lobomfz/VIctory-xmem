@@ -239,7 +239,7 @@ impl State {
             self.active=None;self.ended[index as usize]=true;
         } else {self.finish(list);self.invalid=true;}
     }
-    pub(crate) fn resolve(&mut self,list:&HostList,id:u64,first:u32,count:u32,dst:*mut u8)->bool {
+    pub(crate) fn resolve(&mut self,list:&HostList,id:u64,first:u32,count:u32,buffer:This,dst:*mut u8)->bool {
         let Some(end)=first.checked_add(count) else {return false;};
         if self.invalid || id==0 || self.identity!=id || self.active.is_some() || count==0 ||
             count>CAPACITY || end>self.count || !self.ended[first as usize..end as usize].iter().all(|v|*v) {return false;}
@@ -250,7 +250,7 @@ impl State {
         if count>CAPACITY-at {return false;}
         unsafe {list.list.ResolveQueryData(heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,first,count,&readback.resource,u64::from(at)*8);}
         readback.used=at+count;
-        list.defer_native_query_words(dst,u64::from(at),count);
+        list.defer_native_query_words(buffer,dst,u64::from(at),count);
         true
     }
 }

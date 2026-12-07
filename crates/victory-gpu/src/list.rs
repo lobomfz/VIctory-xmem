@@ -192,15 +192,42 @@ pub(crate) enum Detached {
         owner: std::sync::Arc<Replay>,
         part: usize,
     },
+    // The flight has landed and all ordered writes are published. Retain
+    // the GPU body through the normal device-safety lag, not a replay lease.
+    Retired {
+        body: std::sync::Arc<ReplayBody>,
+        part: usize,
+    },
 }
 
 // A closed native recording owns every part and the descriptor/upload
 // storage used by all of them. The front and each flight retain this owner.
 #[cfg(windows)]
 pub(crate) struct Replay {
+    body: std::sync::Arc<ReplayBody>,
+}
+
+#[cfg(windows)]
+pub(crate) struct ReplayBody {
     parts: Vec<Part>,
     _uploads: Vec<Upload>,
-    _state: crate::draw::State,
+    state: std::sync::Mutex<crate::draw::State>,
+}
+
+#[cfg(windows)]
+impl std::ops::Deref for Replay {
+    type Target=ReplayBody;
+    fn deref(&self)->&ReplayBody {&self.body}
+}
+
+#[cfg(windows)]
+impl Drop for Replay {
+    fn drop(&mut self) {
+        // Only the front and live flights own replay leases. Descriptor
+        // slots can return after the last such lease; GPU objects, uploads
+        // and destination storage remain in the body through the safety lag.
+        self.body.state.lock().unwrap_or_else(|e|e.into_inner()).tables_done();
+    }
 }
 
 #[cfg(windows)]
@@ -209,6 +236,7 @@ impl Detached {
         match self {
             Self::Owned {host,..} => host,
             Self::Shared {owner,part} => &owner.parts[*part].host,
+            Self::Retired {body,part} => &body.parts[*part].host,
         }
     }
 
@@ -217,6 +245,12 @@ impl Detached {
     /// after (`crate::host::BURY_LAG`): the slots ran out at ~10k draws a frame.
     pub(crate) fn release_tables(&mut self) {
         if let Self::Owned {_state,..}=self { _state.tables_done(); }
+    }
+
+    pub(crate) fn retire_replay_lease(&mut self) {
+        if let Self::Shared {owner,part}=self {
+            *self=Self::Retired {body:owner.body.clone(),part:*part};
+        }
     }
 }
 
@@ -448,11 +482,11 @@ fn reusable(list:&mut List)->Option<std::sync::Arc<Replay>> {
     let mut parts=std::mem::take(&mut list.earlier);
     parts.push(Part {waits:std::mem::take(&mut list.gate),host});
     for part in &parts {part.host.mark_reusable();}
-    let replay=std::sync::Arc::new(Replay {
+    let replay=std::sync::Arc::new(Replay {body:std::sync::Arc::new(ReplayBody {
         parts,
         _uploads:std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e|e.into_inner())),
-        _state:std::mem::take(&mut *list.state.lock().unwrap_or_else(|e|e.into_inner())),
-    });
+        state:std::sync::Mutex::new(std::mem::take(&mut *list.state.lock().unwrap_or_else(|e|e.into_inner()))),
+    })});
     list.replay=Some(replay.clone());
     Some(replay)
 }
@@ -1771,11 +1805,13 @@ fn guest_query_mark(this:This,id:u64,count:u32,index:u32,begin:bool) {
 }
 #[cfg(windows)]
 fn guest_query_resolve(this:This,id:u64,first:u32,count:u32,buffer:This,offset:u64) {
+    if count==0 {return;}
     if id!=0 && list_type(this)==0 && let Some(list)=host_list(this)
         && let Some((data,size))=crate::resource::buffer_bytes(buffer)
         && offset.checked_add(u64::from(count)*8).is_some_and(|end|end<=size)
-        && list.guest_query_resolve(id,first,count,unsafe {data.add(offset as usize)})
-    {return;}
+    {
+        if list.guest_query_resolve(id,first,count,buffer,unsafe {data.add(offset as usize)}) {return;}
+    }
     resolve_queries_legacy(this,std::ptr::null(),1,first,count,buffer,offset);
 }
 
@@ -1808,6 +1844,7 @@ extern "system" fn resolve_queries_legacy(this:This,_heap:This,kind:u32,_first:u
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
     const PIPELINE_STATISTICS: u32 = 3;
+    if count==0 {return;}
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
@@ -1827,15 +1864,18 @@ extern "system" fn resolve_queries_legacy(this:This,_heap:This,kind:u32,_first:u
     // Preserve the guest-visible conservative results and identical
     // deferred entries; only avoid acquiring the list lock per result.
     #[cfg(windows)]
-    if count!=0 && matches!(kind,OCCLUSION|BINARY) {
-        if query_batch_enabled() && let Some(list)=host_list(this) {
+    if count!=0 && let Some(list)=host_list(this) {
+        let owner=crate::query::guest::enabled().then_some(buffer);
+        if matches!(kind,OCCLUSION|BINARY) && query_batch_enabled() {
             // SAFETY: the complete range was checked above.
             let dst=unsafe {data.add(offset as usize)};
             if !dst.is_null() {
-                list.defer_query_values(dst,what,count);
+                list.defer_query_values(dst,what,count,owner);
                 return;
             }
         }
+        // Every query write in an eligible replay needs a live destination.
+        if let Some(buffer)=owner {list.keep_query_destination(buffer);}
     }
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
@@ -2821,6 +2861,52 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dr52_guest_binary_descriptor_pressure_retirement() {
+        if !crate::query::guest::enabled() {return;}
+        let host=crate::host::host().expect("WARP host");
+        let heap=crate::descriptor::canon_heap(4).expect("canonical view heap");
+        let views=heap.host().expect("host view heap");
+        let free=views.dr52_free_dynamic();
+        assert!(free>=64);
+        let bulk=views.dynamic(free-64).unwrap();
+        let query=crate::query::guest::test_heap(4);
+        let buffer=crate::resource::test_buffer(64);
+        let list=dr46_direct_guest_list();
+        with_state(list,|_,state| {
+            assert!(state.dr52_hold_dynamic(heap,64).is_some());
+        });
+        assert_eq!(views.dr52_free_dynamic(),0);
+        query_begin(list,query,1,0);query_end(list,query,1,0);
+        resolve_queries(list,query,1,0,1,buffer,0);
+        assert_eq!(close(list),S_OK);
+        let (detached,order)=detach(&[list]);
+        let Detached::Shared {owner,..}=&detached[0] else {panic!("missing replay lease");};
+        let active=std::sync::Arc::downgrade(owner);
+        let body=std::sync::Arc::downgrade(&owner.body);
+        host.execute_late(detached,order);
+        crate::host::settle_for_fence();
+        assert_eq!(views.dynamic(1),None);
+        assert_eq!(active.strong_count(),1);
+        // Replay with the same body: descriptors cannot be overwritten.
+        let (detached,order)=detach(&[list]);
+        host.execute_late(detached,order);
+        crate::host::settle_for_fence();
+        assert_eq!(views.dr52_free_dynamic(),0);
+        assert_eq!(list_release(list),0);
+        assert!(active.upgrade().is_none());
+        assert!(body.upgrade().is_some(),"GPU safety lag lost");
+        assert_eq!(views.dr52_free_dynamic(),64);
+        let returned=views.dynamic(64).unwrap();
+        views.release(returned,64);
+        views.release(bulk,free-64);
+        assert_eq!(views.dr52_free_dynamic(),free);
+        crate::host::dr52_wait_query_retirement(buffer);
+        for o in [query,buffer] {assert_eq!(slot::<extern "system" fn(This)->u32>(o,0x10)(o),0);}
+        println!("DR52_DESCRIPTOR_PRESSURE exhausted heap, active replay and final slot reuse exact");
     }
 
     #[cfg(windows)]

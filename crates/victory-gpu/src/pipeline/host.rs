@@ -1636,6 +1636,7 @@ mod tests {
             assert_eq!(release(guest),0);
             assert_eq!(release(allocator),0);
         }
+        if enabled {crate::host::dr52_wait_query_retirement(result);}
         for o in [depth,color,heap,result,pipeline] {assert_eq!(release(o),0);}
     }
 

@@ -2463,6 +2463,9 @@ struct Deferred {
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    // Native query destination storage stays alive with the recorded body.
+    query_destinations: Vec<crate::resource::Placed>,
+    external_query_destination: bool,
     /// Textures read back (texture to buffer copies), done once the list
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
@@ -3485,6 +3488,29 @@ fn land() {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn dr52_wait_query_retirement(buffer:crate::object::This) {
+    let host=host().expect("WARP host");
+    // Run enough real queue flights to advance the existing device-safety
+    // lag; never bypass it or manually discard a not-yet-landed recording.
+    for _ in 0..=BURY_LAG {
+        let list=host.new_list().unwrap();
+        list.close();
+        host.execute_late(vec![crate::list::Detached::Owned {
+            host:list,_uploads:Vec::new(),_state:Default::default()
+        }],vec![0]);
+    }
+    settle_for_fence();
+    let release=crate::object::slot::<extern "system" fn(crate::object::This)->u32>(buffer,0x10);
+    for _ in 0..1000 {
+        land();
+        crate::object::add_ref(buffer);
+        if release(buffer)==1 {return;}
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("query destination did not retire after the GPU safety lag");
+}
+
 /// The thread that, whenever flights have landed ([`relay_worker`] pokes
 /// it), resets their lists and looks at what queues stand at: both take locks
 /// that a thread waiting for a landing may hold, so the landing thread
@@ -4301,6 +4327,11 @@ impl Host {
             };
         }
         drop(native_queries);
+        // Every ordered write in these positively completed flights is
+        // published. Keep their GPU bodies, but not their replay leases.
+        for (lists,_) in &mut landed {
+            for detached in lists {detached.retire_replay_lease();}
+        }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
             if let Some(at) = landed_at {
@@ -6218,10 +6249,31 @@ impl HostList {
     }
 
     // Native query writes remain individual and in the original order.
-    pub(crate) fn defer_native_query_words(&self,dst:*mut u8,first:u64,count:u32) {
+    pub(crate) fn defer_native_query_words(&self,buffer:crate::object::This,dst:*mut u8,first:u64,count:u32) {
         let mut deferred=self.deferred();
+        Self::retain_query_destination(&mut deferred,buffer);
         deferred.writes.extend((0..count).map(|i|(dst as usize+i as usize*8,
             crate::queue::Written::NativeBinary(first+u64::from(i)),8)));
+    }
+
+    fn retain_query_destination(deferred:&mut Deferred,buffer:crate::object::This) {
+        if deferred.query_destinations.iter().any(|owner|owner.this()==buffer) {return;}
+        if let Some(owner)=crate::resource::Placed::for_query_destination(buffer) {
+            deferred.query_destinations.push(owner);
+        } else {
+            deferred.external_query_destination=true;
+        }
+    }
+
+    pub(crate) fn keep_query_destination(&self,buffer:crate::object::This) {
+        Self::retain_query_destination(&mut self.deferred(),buffer);
+    }
+
+    pub(crate) fn release_query_destinations(&self) {
+        // Only an abandoned or synchronously completed recording without a
+        // detached flight reaches this path. Never release a live body here.
+        let owners=std::mem::take(&mut self.deferred().query_destinations);
+        drop(owners);
     }
 
     pub(crate) fn has_native_query(&self)->bool {
@@ -6230,7 +6282,7 @@ impl HostList {
 
     pub(crate) fn replay_safe(&self)->bool {
         let d=self.deferred();
-        !self.arena_uses.load(Ordering::Acquire) && d.after_gpu.is_empty()
+        !self.arena_uses.load(Ordering::Acquire) && d.after_gpu.is_empty() && !d.external_query_destination
             && !d.copies.iter().any(|s|matches!(s,Step::Run(_)|Step::Host(..)))
     }
 
@@ -6244,10 +6296,10 @@ impl HostList {
         state.get_or_insert_with(Default::default).mark(self,id,count,index,begin);
     }
 
-    pub(crate) fn guest_query_resolve(&self,id:u64,first:u32,count:u32,dst:*mut u8)->bool {
+    pub(crate) fn guest_query_resolve(&self,id:u64,first:u32,count:u32,buffer:crate::object::This,dst:*mut u8)->bool {
         if dst.is_null() {return false;}
         self.guest_queries.lock().unwrap_or_else(|e|e.into_inner()).as_mut()
-            .is_some_and(|state|state.resolve(self,id,first,count,dst))
+            .is_some_and(|state|state.resolve(self,id,first,count,buffer,dst))
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -6257,19 +6309,26 @@ impl HostList {
 
     /// A contiguous resolved occlusion range, with the same individual
     /// writes and ordering as defer_write, under a single list lock.
-    pub(crate) fn defer_query_values(&self,dst:*mut u8,what:crate::queue::Written,count:u32) {
-        Self::append_query_values(&mut self.deferred().writes,dst,what,count);
+    pub(crate) fn defer_query_values(&self,dst:*mut u8,what:crate::queue::Written,count:u32,owner:Option<crate::object::This>) {
+        let mut deferred=self.deferred();
+        if let Some(buffer)=owner {Self::retain_query_destination(&mut deferred,buffer);}
+        Self::append_query_values(&mut deferred.writes,dst,what,count);
     }
 
     /// The translator has verified adjacent commands and their ranges.
     /// Preserve each individual deferred write, including overlaps.
-    pub(crate) fn defer_query_ranges(&self,ranges:impl Iterator<Item=(*mut u8,crate::queue::Written,u32)>) {
+    pub(crate) fn defer_query_ranges<const OWN:bool>(&self,ranges:impl Iterator<Item=((*mut u8,crate::queue::Written,u32),crate::object::This)>) {
         let mut deferred=self.deferred();
         // One contiguous copy for a run of singleton entries. Flush before
         // every wider resolve so overlapping write order is unchanged.
         let mut singles=[(0usize,crate::queue::Written::Value(0),8usize);64];
         let mut used=0usize;
-        for (dst,what,count) in ranges {
+        let mut last_owner=std::ptr::null();
+        for ((dst,what,count),buffer) in ranges {
+            if OWN && buffer!=last_owner {
+                Self::retain_query_destination(&mut deferred,buffer);
+                last_owner=buffer;
+            }
             if count==1 {
                 singles[used]=(dst as usize,what,8);
                 used+=1;
