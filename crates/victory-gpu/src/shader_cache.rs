@@ -888,7 +888,7 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 2);
         // Quad-masked variant uses its own converter id and does not collide.
         let mut q = shader();
-        q.dxil = b"quad mask variant".to_vec();
+        q.0.dxil = b"quad mask variant".to_vec();
         assert_eq!(
             cached_by(
                 &cache,
