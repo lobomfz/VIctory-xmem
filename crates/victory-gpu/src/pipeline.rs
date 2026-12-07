@@ -526,6 +526,22 @@ pub(crate) fn host_pipeline_for_dispatch<'a>(this: This) -> Option<&'a host::Hos
 
 /// Opt-in alternate pipeline. The normal pipeline remains available for
 /// every draw and every resource set not admitted by the native binder.
+// Wide admission uses one bounded, atomic raw lease. Mixed native texture
+// publication retains the existing cap until its transaction is qualified.
+#[cfg(windows)]
+fn native_word_admitted(count:usize, textures:usize)->bool {
+    count != 0 && (count <= 8 || (count <= crate::records::NATIVE_RAW_MAX && textures == 0))
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn dr30_native_word_admission_bounds() {
+    for count in [1,8,9,16,19,20,22,24] {assert!(native_word_admitted(count,0));}
+    for count in [0,25,64,usize::MAX] {assert!(!native_word_admitted(count,0));}
+    assert!(native_word_admitted(8,1));
+    assert!(!native_word_admitted(9,1));
+}
+
 #[cfg(windows)]
 pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::HostPipeline> {
     use victory_shader::{RootType, ResourceType};
@@ -550,7 +566,7 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
             u.root == RootType::Other(USER_NATIVE_TEXTURE_SRV)).count();
         let dynamic:Vec<_>=native.user_data.iter().filter(|u|matches!(u.root,RootType::Other(USER_NATIVE_DYNAMIC_CBV|USER_NATIVE_DYNAMIC_TEXTURE))).collect();
         let count=words.len()+textures+dynamic.len();
-        if count==0||count>8||native.user_data_dwords()>64{return None;}
+        if !native_word_admitted(count,textures + dynamic.iter().filter(|u|u.root==RootType::Other(USER_NATIVE_DYNAMIC_TEXTURE)).count()) || native.user_data_dwords()>64{return None;}
         if dynamic.iter().any(|u|native.root_indexed_views.get(u.dword as usize)
             .is_none_or(|v|v.table_slot!=u.slot||v.shift!=5)){return None;}
         let specialized = |slot| words.iter().any(|&(s, _)| s == slot);
