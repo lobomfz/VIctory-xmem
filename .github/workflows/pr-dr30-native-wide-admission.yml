@@ -1,7 +1,7 @@
-name: PR DR32 wide native preparation qualification
+name: PR DR33 lazy native group cache qualification
 on:
   push:
-    branches: ['pr/dr32-native-wide-timing-20261207']
+    branches: ['pr/dr33-native-wide-first-group-20261207']
 permissions:
   contents: read
 jobs:
@@ -28,6 +28,10 @@ jobs:
 
   wide-timing:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        block: [0,1,2]
     env:
       VICTORY_D3D12_WARP: '1'
       VICTORY_RECORD_RANGES: '1'
