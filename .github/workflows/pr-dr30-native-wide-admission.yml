@@ -1,7 +1,7 @@
-name: PR DR30 bounded native admission
+name: PR DR32 wide native preparation qualification
 on:
   push:
-    branches: ['pr/dr30-native-wide-admission-20261207']
+    branches: ['pr/dr32-native-wide-timing-20261207']
 permissions:
   contents: read
 jobs:
@@ -25,3 +25,34 @@ jobs:
           set -o pipefail
           cargo test --locked -p victory-gpu --release --lib native_recording_table_publication_paired -- --ignored --nocapture --test-threads=1 | tee cache.log
           test "$(grep -c DR14_RAW_INCREMENTAL_EXACT cache.log)" -eq 2
+
+  wide-timing:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+      VICTORY_RECORD_RANGES: '1'
+      VICTORY_NATIVE_ABI_CACHE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr32_wide_native_prepare_timing -- --nocapture --test-threads=1 | tee wide.log
+          python - <<'PY'
+          import re, statistics
+          from collections import defaultdict
+          groups = defaultdict(list)
+          for c, n, pair, b, a in re.findall(r"DR32_WIDE_PREPARE count=(\d+) operations=(\d+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)", open("wide.log").read()):
+              groups[int(c), int(n)].append((int(pair), int(b), int(a)))
+          assert len(groups) == 16 and all(sorted(p for p,_,_ in values)==list(range(16)) for values in groups.values()), groups
+          failed = []
+          for (c,n), values in sorted(groups.items()):
+              delta = statistics.median((a/b-1)*100 for _,b,a in values)
+              print(f"DR32_WIDE_GATE count={c} operations={n} baseline_ns={statistics.median(b for _,b,_ in values)} candidate_ns={statistics.median(a for _,_,a in values)} pct={delta:+.6f}")
+              if delta > 0: failed.append((c,n,delta))
+          assert not failed, failed
+          PY
