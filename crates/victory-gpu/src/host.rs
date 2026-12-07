@@ -6454,8 +6454,17 @@ impl HostList {
         // Wider batches preflight every record before a single contiguous
         // publication, then validate the whole selection before caching it.
         if requests.len()>8 {
-            let prepared=requests.iter().map(|&(at,kind)|records::native_raw_snapshot(at,kind)).collect::<Option<Vec<_>>>()?;
-            return self.prepare_native_raw(&prepared);
+            let keys=requests.iter().map(|&(at,kind)|records::native_raw_proof(at,kind)).collect::<Option<Vec<_>>>()?;
+            return self.prepare_native_raw_keys(keys,Self::native_raw_cache_enabled(),|missing,keys| {
+                let prepared=missing.iter().map(|&i|records::native_raw_materialize(&keys[i],requests[i].1)).collect::<Option<Vec<_>>>()?;
+                let lease=records::native_raw_publish(&prepared)?;
+                // Check the entire selection, including retained entries,
+                // before committing the newly allocated lease/cache entries.
+                if !requests.iter().zip(keys).all(|(&(at,kind),key)|records::native_raw_proof(at,kind).as_ref()==Some(key)) {
+                    return None;
+                }
+                Some(lease)
+            });
         }
         if Self::native_raw_cache_enabled() {
             if let Some(keys) = requests.iter().map(|&(at, kind)| records::native_raw_proof(at, kind))
