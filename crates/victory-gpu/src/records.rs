@@ -983,6 +983,80 @@ void main() {{ {} }}
         }
     }
 
+    // Measures the wide preparation boundary independently. WARP models the guest mirror.
+    #[test]
+    fn dr32_wide_native_prepare_timing() {
+        let _turn=crate::indirect::tests::warp_turn();
+        let host=crate::host::host().expect("WARP host");
+        let (buffer,_)=host.shared_buffer(64<<10).expect("mapped buffer");
+        let _=canon();
+        for count in [1usize,8,9,16,19,20,22,24] {
+            let mut slots = vec![[0u64; 4]; count];
+            let mut prepared = Vec::new();
+            for (i, slot) in slots.iter_mut().enumerate() {
+                let handle = slot.as_mut_ptr() as u64;
+                let resource: [u32; 14] = std::array::from_fn(|k| match k {
+                    0 => 1, 1 | 13 => 0, _ => 0x3a00 + k as u32,
+                });
+                let start = 0x32_2100_0000u64 + (i as u64)*128;
+                let mut desc = [0u32; 16];
+                (desc[1], desc[2], desc[6], desc[8]) = (1, 0x1688, 32, 1);
+                (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+                crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+                let words = read_native_record(handle).expect("record");
+                // WARP cannot open the title's unified mirror here. Model
+                // its covered record explicitly, while keeping the real
+                // descriptor shape, range encoding and descriptor lease.
+                let (tail, high) = victory_shader::emit::record_range_words(words[1], words[2], start, 128);
+                crate::descriptor::put_record_range(handle, tail);
+                crate::descriptor::put_record(handle, [VIEW_TAG, words[1], words[2], BUFFER | high]);
+                let words = read_native_record(handle).expect("covered test record");
+                let view = crate::descriptor::view_of(words[1], words[2]).expect("view");
+                assert_eq!(crate::descriptor::host::buffer_range(&view), Some((start, 128)));
+                prepared.push(NativeRawPrepared {handle, words, view, buffer: buffer.clone(),
+                    offset: i as u64*128, len: 128});
+            }
+
+            let run=|cached:bool, operations:usize|{
+                let list=host.new_list().expect("recording");
+                let mut retained=Vec::with_capacity(operations);
+                let mut indices=Vec::with_capacity(operations);
+                let begin=std::time::Instant::now();
+                for _ in 0..operations {
+                    let result=if cached {
+                        list.prepare_native_raw(std::hint::black_box(&prepared)).expect("native preparation")
+                    } else {
+                        std::hint::black_box(native_raw_key(&prepared).expect("exact record"));
+                        let lease=native_raw_publish(&prepared).expect("uncached publication");
+                        let first=lease.index();
+                        retained.push(lease);
+                        (0..count as u32).map(|i|first+i).collect::<Vec<_>>()
+                    };
+                    assert_eq!(result.len(),count);
+                    indices.push(result);
+                }
+                let ns=begin.elapsed().as_nanos();
+                assert!(indices.iter().all(|v|v.windows(2).all(|p|p[1]==p[0]+1)));
+                let unique=indices.into_iter().collect::<std::collections::HashSet<_>>().len();
+                assert_eq!(unique,if cached {1} else {operations});
+                drop(retained);
+                drop(list);
+                ns
+            };
+            for operations in [1usize,32] {
+                for _ in 0..4 {run(false,operations);run(true,operations);}
+                for pair in 0..16 {
+                    let (baseline,candidate)=if pair%2==0 {
+                        (run(false,operations),run(true,operations))
+                    } else {
+                        let c=run(true,operations);(run(false,operations),c)
+                    };
+                    println!("DR32_WIDE_PREPARE count={count} operations={operations} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn native_recording_table_publication_paired() {
