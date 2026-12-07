@@ -277,8 +277,10 @@ timestamps, capture/replay, shader optimization switches and the Xbox frame
 comparison are documented in
 [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md).
 
-`tools/session-fps.sh [log] [min-draws]` summarizes in-world `stats: frame`
-samples.
+`tools/session-fps.sh [log]` summarizes the per-frame `present timing` samples
+(written when `VICTORY_PRESENT_TIMING=1`): frametime average, median, min, max
+and the 1% low. `tools/fps-stats.py` adds percentiles, a histogram and fps
+over time windows.
 
 ## Troubleshooting: Wine crashes and freezes
 
