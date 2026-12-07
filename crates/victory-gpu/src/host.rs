@@ -1989,11 +1989,12 @@ fn record_twin_copy(
     if colour && twin.plane.is_some() {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
-    let Some(through) = &twin.through else {
+    let Some(stencil) = &twin.through else {
         // SAFETY: an open list and two live textures.
         unsafe { list.CopyResource(to, from) };
         return;
     };
+    let through = &stencil.buffer;
     // A stencil plane and its twin: each mip and slice of the plane goes
     // into the buffer, laid out as the host lays the plane out for copies,
     // and from the buffer into the other texture, whole subresources both
@@ -2001,7 +2002,7 @@ fn record_twin_copy(
     // the depth plane's; the twin has the one plane.
     // The twin and this buffer are created for this exact immutable depth
     // description. No host lookup, allocation or layout query at submission.
-    let rows = &twin.stencil_rows;
+    let rows = &stencil.rows;
     #[cfg(test)]
     let old_rows = if DR38_LAYOUT_LEGACY.get() || option_env!("VICTORY_DR35_COMPILE_ARM")==Some("baseline") {
         let Some(host) = host() else { return };
