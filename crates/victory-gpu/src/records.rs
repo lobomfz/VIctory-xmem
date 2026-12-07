@@ -888,6 +888,102 @@ mod native_record_tests {
     // The fixture starts at the prepared-record boundary: it is not a
     // guest dispatch, UM admission, or a physical GPU timing.
     #[test]
+    fn dr30_wide_native_recording_exact() {
+        use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::s;
+        let _turn=crate::indirect::tests::warp_turn();
+        let host=crate::host::host().expect("WARP host");
+        let (buffer,data)=host.shared_buffer(64<<10).expect("mapped buffer");
+        let _=canon();
+        for count in [8usize,9,16,19,20,22,24,25] {
+            let mut slots = vec![[0u64; 4]; count];
+            let mut prepared = Vec::new();
+            for (i, slot) in slots.iter_mut().enumerate() {
+                let handle = slot.as_mut_ptr() as u64;
+                let resource: [u32; 14] = std::array::from_fn(|k| match k {
+                    0 => 1, 1 | 13 => 0, _ => 0x3a00 + k as u32,
+                });
+                let start = 0x32_2100_0000u64 + (i as u64)*128;
+                let mut desc = [0u32; 16];
+                (desc[1], desc[2], desc[6], desc[8]) = (1, 0x1688, 32, 1);
+                (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+                crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+                let words = read_native_record(handle).expect("record");
+                // WARP cannot open the title's unified mirror here. Model
+                // its covered record explicitly, while keeping the real
+                // descriptor shape, range encoding and descriptor lease.
+                let (tail, high) = victory_shader::emit::record_range_words(words[1], words[2], start, 128);
+                crate::descriptor::put_record_range(handle, tail);
+                crate::descriptor::put_record(handle, [VIEW_TAG, words[1], words[2], BUFFER | high]);
+                let words = read_native_record(handle).expect("covered test record");
+                let view = crate::descriptor::view_of(words[1], words[2]).expect("view");
+                assert_eq!(crate::descriptor::host::buffer_range(&view), Some((start, 128)));
+                prepared.push(NativeRawPrepared {handle, words, view, buffer: buffer.clone(),
+                    offset: i as u64*128, len: 128});
+            }
+
+            let list=host.new_list().unwrap();
+            let key=native_raw_key(&prepared);
+            if count==25 {assert!(key.is_none());assert!(list.prepare_native_raw(&prepared).is_none());continue;}
+            let key=key.unwrap();
+            assert!(list.prepare_native_raw_keys(key.clone(),true,|_,_|None).is_none());
+            let first=list.prepare_native_raw_keys(key.clone(),true,|missing,_|{
+                assert_eq!(missing.len(),count);
+                native_raw_publish(&prepared)
+            }).unwrap();
+            assert_eq!(first.len(),count);
+            assert!(first.windows(2).all(|p|p[1]==p[0]+1));
+            assert_eq!(list.prepare_native_raw_keys(key.clone(),true,|_,_|panic!("re-published exact key")).unwrap(),first);
+            let mut corrupt=prepared[count-1].words;
+            corrupt[7]^=1;
+            crate::descriptor::put_record_range(prepared[count-1].handle,corrupt[4..].try_into().unwrap());
+            assert!(native_raw_key(&prepared).is_none());
+            crate::descriptor::put_record_range(prepared[count-1].handle,prepared[count-1].words[4..].try_into().unwrap());
+            assert_eq!(native_raw_key(&prepared).unwrap(),key);
+            for (i,p) in prepared.iter().enumerate(){
+                unsafe{data.add(p.offset as usize).cast::<u32>().write(0x72100000|i as u32);}
+            }
+            // Exercise the real GPU descriptors, not just integer slot indices.
+            let source=format!(r#"
+#define RS "DescriptorTable(SRV(t0,numDescriptors={})),UAV(u0)"
+ByteAddressBuffer input[{}]:register(t0);
+RWByteAddressBuffer output:register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() {{ {} }}
+"#,count,count,(0..count).map(|i|format!("output.Store({}, input[{}].Load(0));",i*4,i)).collect::<Vec<_>>().join("\n"));
+            let (output,out)=host.shared_buffer(4096).unwrap();
+            unsafe{
+                let mut code:Option<ID3DBlob>=None;
+                D3DCompile(source.as_ptr().cast(),source.len(),s!("dr30-wide"),None,None,s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+                let code=code.unwrap();
+                let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+                let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+                let pso:ID3D12PipelineState=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+                    pRootSignature:std::mem::transmute_copy(&root),
+                    CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},..Default::default()
+                }).unwrap();
+                list.list.SetDescriptorHeaps(&[Some(canon().host.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootDescriptorTable(0,canon().host.gpu_handle(first[0]));
+                list.list.SetComputeRootUnorderedAccessView(1,output.GetGPUVirtualAddress());
+                list.list.Dispatch(1,1,1);
+                list.close();host.execute(&[&list]);
+                assert_eq!(std::slice::from_raw_parts(out.cast::<u32>(),count),
+                    (0..count).map(|i|0x72100000|i as u32).collect::<Vec<_>>().as_slice());
+                assert!(host.device.GetDeviceRemovedReason().is_ok());
+            }
+            list.reset();
+            let second=list.prepare_native_raw(&prepared).unwrap();
+            assert_eq!(second.len(),count);
+            list.close();
+            println!("DR30_WIDE_EXACT count={count} gpu_words={count}");
+        }
+    }
+
+    #[test]
     #[ignore]
     fn native_recording_table_publication_paired() {
         let host = crate::host::host().expect("D3D12 host");
