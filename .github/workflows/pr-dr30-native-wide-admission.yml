@@ -1,7 +1,7 @@
-name: PR DR33 lazy native group cache qualification
+name: PR DR34 allocation-free native group selection qualification
 on:
   push:
-    branches: ['pr/dr33-native-wide-first-group-20261207']
+    branches: ['pr/dr34-wide-bounded-preparation-20261207']
 permissions:
   contents: read
 jobs:
