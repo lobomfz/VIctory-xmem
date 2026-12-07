@@ -2762,6 +2762,38 @@ mod tests {
                 if r>0.0||t>0.0 {failures.push((kind,count,r,t));}
             }
         }
+        // Exact mixed-range boundary test on the actual thin stream:
+        // non-occlusion, invalid, zero count and overlapping resolves
+        // must not change the order or the originally deferred values.
+        for legacy in [true,false] {
+            DR42_QUERY_LEGACY.store(legacy,std::sync::atomic::Ordering::Release);
+            unsafe {data.write_bytes(0xa5,4096);}
+            for _ in 0..65 {
+                resolve(list,null,0,0,1,buffer,8);
+                resolve(list,null,0,0,2,buffer,u64::MAX-7);
+                resolve(list,null,1,0,2,buffer,8);
+                resolve(list,null,3,0,1,buffer,24);
+                resolve(list,null,0,0,1,buffer,32);
+                resolve(list,null,1,0,0,buffer,112);
+            }
+            assert_eq!(close_guest(list),S_OK);
+            let translated=thin::submitted(&[list]);
+            assert_eq!(translated.len(),1);
+            translated[0].wait();
+            assert!(unsafe {std::slice::from_raw_parts(data,4096)}.iter().all(|&b|b==0xa5));
+            let back=translated[0].back();
+            host.execute(&[host_list(back).expect("translated mixed query list")]);
+            let mut expected=vec![0xa5u8;4096];
+            expected[8..16].copy_from_slice(&1u64.to_le_bytes());
+            expected[16..24].copy_from_slice(&1u64.to_le_bytes());
+            expected[24..112].fill(0);
+            expected[32..40].copy_from_slice(&(1u64<<20).to_le_bytes());
+            assert_eq!(unsafe {std::slice::from_raw_parts(data,4096)},expected.as_slice());
+            drop(translated);
+            assert_eq!(reset_guest(list,allocator,null),S_OK);
+        }
+        DR42_QUERY_LEGACY.store(false,std::sync::atomic::Ordering::Release);
+        println!("DR45_QUERY_MIXED_BOUNDARIES 2/2 exact");
         let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
         for object in [buffer,list,allocator] {assert_eq!(release(object),0);}
         assert!(failures.is_empty(),"positive medians {failures:?}");
