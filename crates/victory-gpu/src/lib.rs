@@ -17,6 +17,7 @@
 
 #[cfg(windows)]
 mod ambient;
+mod send_stats;
 #[cfg(windows)]
 mod bench;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -101,6 +102,7 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
+pub(crate) mod queuestats;
 pub(crate) mod signature;
 mod switch;
 #[cfg(windows)]
