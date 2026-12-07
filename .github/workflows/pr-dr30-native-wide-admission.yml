@@ -1,7 +1,7 @@
-name: PR DR34 allocation-free native group selection qualification
+name: PR DR36 reserved native descriptor publication qualification
 on:
   push:
-    branches: ['pr/dr34-wide-bounded-preparation-20261207']
+    branches: ['pr/dr36-wide-reserved-descriptors-20261207']
 permissions:
   contents: read
 jobs:
