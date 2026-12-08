@@ -377,9 +377,15 @@ unsafe fn wait_before_copy(
         } else {
             D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
         };
-        let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+            | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT;
+        if (ran | dirty) & crate::waits::DRAWS != 0 {
+            access_before |= D3D12_BARRIER_ACCESS_INDEX_BUFFER;
+        }
         if (ran | dirty) & crate::waits::COPIES != 0 {
             sync_before |= D3D12_BARRIER_SYNC_COPY;
+            access_before |= D3D12_BARRIER_ACCESS_COPY_SOURCE;
         }
         if dirty & crate::waits::COPIES != 0 {
             access_before |= D3D12_BARRIER_ACCESS_COPY_DEST;
