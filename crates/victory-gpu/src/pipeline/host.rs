@@ -2231,7 +2231,7 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
             let p = crate::draw::b9_select_static_mask_for_test(this, mask, ordinary);
             assert!(!std::ptr::eq(p, ordinary));
             assert_eq!(p.sample_mask & all, static_mask);
-            let (param, dwords) = p.stages[1].user_data.expect("coverage root");
+            let (_param, dwords) = p.stages[1].user_data.expect("coverage root");
             assert_eq!(dwords, 4); // root constants are padded to four dwords
             let words = &p.stages[1].translated().host.user_data;
             assert_eq!(words.len(), 2);
@@ -2240,6 +2240,10 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
                 assert_eq!((word.index, word.dword), (i as u32, i as u32));
             }
             let list = host.new_list().unwrap();
+            let mut state = crate::draw::State::default();
+            state.set_pipeline(this);
+            state.set_quad_mask(mask);
+            state.set_topology(&list, 4);
             let rtv = host.rtv(Some(&color), None);
             let vp = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 4.0, Height: 4.0, MinDepth: 0.0, MaxDepth: 1.0 };
             let rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 4, bottom: 4 };
@@ -2248,14 +2252,8 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
                 list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
                 list.list.RSSetViewports(&[vp]);
                 list.list.RSSetScissorRects(&[rect]);
-                list.list.SetGraphicsRootSignature(&p.root);
-                list.list.SetPipelineState(&p.pso);
-                for dword in 0..dwords {
-                    let value = if dword < 2 { crate::draw::b9_coverage_word_for_test(mask, dword) } else { 0 };
-                    list.list.SetGraphicsRoot32BitConstant(param, value, dword);
-                }
-                list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                list.list.DrawInstanced(3, 1, 0, 0);
+                // The actual draw path selects the variant and binds its root constants.
+                state.draw(&list, 3, 1, 0, 0);
                 let moved = crate::host::transition;
                 list.list.ResourceBarrier(&[moved(&color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE)]);
                 list.list.ResolveSubresource(&resolved, 0, &color, 0, DXGI_FORMAT_R32_FLOAT);
@@ -2283,6 +2281,7 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
                 list.list.ResourceBarrier(&[moved(&resolved, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST)]);
             }
             list.close();
+            for replay in 0..2 {
             host.execute(&[&list]);
             let mut ptr = std::ptr::null_mut();
             let pixels: [u32; 16] = unsafe {
@@ -2293,8 +2292,10 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
                 pixels
             };
             let expected: [u32;16] = std::array::from_fn(|i| u32::from(fields[(i%2)+2*((i/4)%2)] & static_mask != 0));
-            println!("B9_NONUNIFORM_EXACT samples={samples} sample={sample} fields={fields:?}");
             assert_eq!(pixels, expected);
+            println!("B9_DIRECT_REPLAY_EXACT samples={samples} sample={sample} replay={replay} fields={fields:?}");
+            }
+            list.reset();
         };
         for bits in 1..15u32 {
             render(std::array::from_fn(|i| if bits & (1<<i) != 0 { all } else { all & !static_mask }));
@@ -2302,7 +2303,7 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
         });
         }
         }
-        println!("B9_NONUNIFORM_RENDER_COMPLETE");
+        println!("B9_DIRECT_REPLAY_COMPLETE");
     }
 
 
