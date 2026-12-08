@@ -1960,6 +1960,12 @@ mod tests {
         let device = &host.device;
         let dxc = dxc().expect("SDK dxc");
         let dir = tempfile::tempdir().unwrap();
+        // Pending::make uses the prepared PSO cache; unit tests do not initialize it.
+        let cache = dir.path().join("pipeline-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        super::super::library::use_pipeline_cache(cache.clone());
+        assert_eq!(super::super::library::folder().as_deref(), Some(cache.as_path()));
+
         let vs = compile(&dxc, dir.path(), VS, "vs_6_6");
         let ps = compile(&dxc, dir.path(),
             "float main(uint sample_id : SV_SampleIndex) : SV_Target { return float(1u << sample_id); }",
