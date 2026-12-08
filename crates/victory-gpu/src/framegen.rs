@@ -421,12 +421,161 @@ pub(crate) fn proxy_failed() -> bool {
     PROXY_FAILED.load(Ordering::Acquire)
 }
 
-pub(crate) fn hud_tag() -> &'static str {
+/// Frames AMD frame generation made so far, on either path, for the panel's generated rate.
+static GENERATED_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn generated_frames() -> u64 {
+    GENERATED_FRAMES.load(Ordering::Relaxed)
+}
+
+/// A frame generator outside the game: the Vulkan layer run.sh started it with, which `run` names
+/// in `VICTORY_FG_LAYER`. Its frames are made after the game's present and never seen here.
+#[derive(Clone, Copy)]
+enum Layer {
+    Mako,
+    Lsfg,
+}
+
+fn layer() -> Option<Layer> {
+    static LAYER: OnceLock<Option<Layer>> = OnceLock::new();
+    *LAYER.get_or_init(|| match std::env::var("VICTORY_FG_LAYER").ok()?.as_str() {
+        "mako" => Some(Layer::Mako),
+        "lsfg" => Some(Layer::Lsfg),
+        _ => None,
+    })
+}
+
+/// MAKO Renderer's applied rate (its multiplier: 2 to 5 frames shown to each rendered one) and
+/// whether it generates. Read on a thread of its own, first when asked and then every 2 s, as MAKO
+/// applies setting changes while the game runs: no file is read on the way to a present.
+fn mako_state() -> Option<(u32, bool)> {
+    // 0: none; else 1 << 16, whether it generates << 8, and the rate.
+    static STATE: AtomicU32 = AtomicU32::new(0);
+    static WATCH: OnceLock<()> = OnceLock::new();
+    let pack = |state: Option<(u32, bool)>| {
+        state.map_or(0, |(rate, on)| {
+            (1 << 16) | (u32::from(on) << 8) | rate.min(0xff)
+        })
+    };
+    WATCH.get_or_init(|| {
+        STATE.store(pack(current_mako_state()), Ordering::Relaxed);
+        let _ = std::thread::Builder::new()
+            .name("mako state".to_owned())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(2));
+                    STATE.store(pack(current_mako_state()), Ordering::Relaxed);
+                }
+            });
+    });
+    let state = STATE.load(Ordering::Relaxed);
+    (state >> 16 == 1).then_some((state & 0xff, (state >> 8) & 1 == 1))
+}
+
+/// From the runtime state MAKO keeps beside its settings, the newest `runtime-state/*.json` next to
+/// `MAKO_CONFIG`; without that file, the rate run.sh asked for (`VICTORY_MAKO`).
+fn current_mako_state() -> Option<(u32, bool)> {
+    read_mako_state().or_else(|| {
+        let rate: u32 = std::env::var("VICTORY_MAKO").ok()?.parse().ok()?;
+        (2..=5).contains(&rate).then_some((rate, true))
+    })
+}
+
+fn read_mako_state() -> Option<(u32, bool)> {
+    // A Unix path (run.sh's), here on Wine's Z: drive.
+    let config = std::env::var("MAKO_CONFIG").ok()?;
+    let config = if config.starts_with('/') {
+        format!("Z:{}", config.replace('/', "\\"))
+    } else {
+        config
+    };
+    let dir = Path::new(&config).parent()?.join("runtime-state");
+    let newest = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .max_by_key(|e| e.metadata().ok()?.modified().ok())?;
+    parse_mako_state(&std::fs::read_to_string(newest.path()).ok()?)
+}
+
+/// The applied multiplier and `frame_generation_active` of MAKO's runtime state (JSON).
+fn parse_mako_state(json: &str) -> Option<(u32, bool)> {
+    let applied = &json[json.find("\"applied\"")?..];
+    let rate = value_after(applied, "\"multiplier\"")?;
+    let digits = rate
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rate.len());
+    let rate = rate[..digits].parse().ok()?;
+    let active = value_after(json, "\"frame_generation_active\"")?.starts_with("true");
+    Some((rate, active))
+}
+
+/// The text after `key` and its colon.
+fn value_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let rest = text[text.find(key)? + key.len()..].trim_start();
+    Some(rest.strip_prefix(':')?.trim_start())
+}
+
+/// What generates frames, for the panel.
+pub(crate) struct Generation {
+    /// "AMD direct", "AMD", "AMD idle", "MAKO 3x", "MAKO off", "lsfg-vk" or "Off".
+    pub(crate) name: String,
+    /// Frames are being generated.
+    pub(crate) on: bool,
+    /// They are counted here (AMD's: `generated_frames`).
+    pub(crate) counted: bool,
+    /// Generated frames to each rendered one, for a generator outside the game: MAKO's applied
+    /// rate less the rendered frame. None when counted, or not known (lsfg-vk).
+    pub(crate) per_real: Option<u32>,
+}
+
+pub(crate) fn generation() -> Generation {
+    let armed = ARMED.load(Ordering::Relaxed);
+    let (name, on, counted, per_real) = if enabled() {
+        let name = match (armed, direct()) {
+            (false, _) => "AMD idle",
+            (true, true) => "AMD direct",
+            (true, false) => "AMD",
+        };
+        (name.to_owned(), armed, true, None)
+    } else {
+        match layer() {
+            Some(Layer::Mako) => match mako_state() {
+                Some((rate, true)) => (
+                    format!("MAKO {rate}x"),
+                    true,
+                    false,
+                    Some(rate.saturating_sub(1)),
+                ),
+                Some((_, false)) => ("MAKO off".to_owned(), false, false, None),
+                None => ("MAKO".to_owned(), true, false, None),
+            },
+            Some(Layer::Lsfg) => ("lsfg-vk".to_owned(), true, false, None),
+            None => ("Off".to_owned(), false, false, None),
+        }
+    };
+    Generation {
+        name,
+        on,
+        counted,
+        per_real,
+    }
+}
+
+pub(crate) fn hud_tag() -> String {
     match (enabled(), ARMED.load(Ordering::Relaxed)) {
-        (false, _) => "FG:OFF",
-        (true, false) => "FG:IDLE",
-        (true, true) if direct() => "FG:DIRECT",
-        (true, true) => "FG:ON",
+        (false, _) => match layer() {
+            Some(Layer::Mako) => match mako_state() {
+                Some((rate, true)) => format!("FG:MAKO {rate}x"),
+                Some((_, false)) => "FG:MAKO OFF".to_owned(),
+                None => "FG:MAKO".to_owned(),
+            },
+            Some(Layer::Lsfg) => "FG:LSFG".to_owned(),
+            None => "FG:OFF".to_owned(),
+        },
+        (true, false) => "FG:IDLE".to_owned(),
+        (true, true) if direct() => "FG:DIRECT".to_owned(),
+        (true, true) => "FG:ON".to_owned(),
     }
 }
 
@@ -798,6 +947,7 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
         // SAFETY: as above; the SDK may have updated the count.
         let count = unsafe { std::ptr::addr_of!((*desc).count).read() };
         g.generated.fetch_add(u64::from(count), Ordering::Relaxed);
+        GENERATED_FRAMES.fetch_add(u64::from(count), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::GeneratedFrames, u64::from(count));
     } else {
@@ -1597,6 +1747,7 @@ impl Presentation {
             return false;
         }
         g.generated.fetch_add(1, Ordering::Relaxed);
+        GENERATED_FRAMES.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::GeneratedFrames, 1);
         if reset {
@@ -2016,6 +2167,20 @@ fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mako_state_gives_the_applied_rate_not_the_requested_one() {
+        // As MAKO Renderer 5.5 writes it: compact, the requested settings before the applied ones.
+        let compact = r#"{"schema_version":5,"phase":"active","applied_generated_capacity":2,"frame_generation_active":true,"requested":{"name":"VIctory MAKO FG","multiplier":5,"target_fps":90},"applied":{"name":"VIctory MAKO FG","multiplier":3,"target_fps":90}}"#;
+        assert_eq!(parse_mako_state(compact), Some((3, true)));
+        let pretty = "{\n  \"frame_generation_active\": false,\n  \"requested\": { \"multiplier\": 4 },\n  \"applied\": {\n    \"multiplier\" : 4\n  }\n}";
+        assert_eq!(parse_mako_state(pretty), Some((4, false)));
+        assert_eq!(
+            parse_mako_state(r#"{"frame_generation_active":true}"#),
+            None
+        );
+        assert_eq!(parse_mako_state(""), None);
+    }
 
     #[test]
     fn callback_failure_stays_latched_until_the_generator_is_recreated() {

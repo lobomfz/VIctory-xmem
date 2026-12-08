@@ -208,7 +208,7 @@ if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
   if [ "${BENCH_USE_CONF:-0}" != 1 ]; then
     unset VICTORY_FIDELITYFX_FRAMEGEN VICTORY_FSR_HOST VICTORY_UI_PLANE VICTORY_RENDER_SCALE VICTORY_PILLARBOX \
       VICTORY_LOD_SCALE VICTORY_SMALL_CULL VICTORY_VEHICLE_LOD_BIAS VICTORY_QUAD_GUARD VICTORY_BVH_HARDWARE \
-      VICTORY_PLACED_COPIED VICTORY_KEEP_GPU_WRITTEN VICTORY_WARM LSFGVK_PROFILE LSFG_PROCESS
+      VICTORY_PLACED_COPIED VICTORY_KEEP_GPU_WRITTEN VICTORY_WARM LSFGVK_PROFILE LSFG_PROCESS VICTORY_MAKO
     if [ "$bench_profile" = buildwatch ]; then
       export CONSOLE=series-x VICTORY_FSR=quality VICTORY_OUTPUT=2560x1440 VICTORY_SKIP_BINK=1 VICTORY_PANEL=full
     else
@@ -234,6 +234,32 @@ if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
   mkdir -p "$benchdir"
   export VICTORY_BENCH_DIR=$(win "$benchdir")
   echo "Benchmark (ray tracing $([ "$bench" = rt ] && echo on || echo off)${VICTORY_BENCH_ROUTE:+, route $VICTORY_BENCH_ROUTE}${bench_desc}): the game closes itself after $VICTORY_BENCH_MINUTES min of frames. Results: $benchdir"
+fi
+# MAKO Renderer's frame generation (MAKO FG, a Vulkan layer) when VICTORY_MAKO=2..5: the game starts
+# through mako-launch with local/mako.toml (MAKO_CONFIG, made from config/mako.default.toml), whose
+# "VIctory MAKO FG" profile gets VICTORY_MAKO as its multiplier, the total output rate. AMD frame
+# generation and lsfg-vk are off for the run: frame generators do not stack. victory.exe keeps the
+# layer off in its pipeline workers (run.rs).
+mako=()
+if [ -n "${VICTORY_MAKO:-}" ] && [ "$mode" = play ]; then
+  if [[ ! $VICTORY_MAKO =~ ^[2-5]$ ]]; then
+    stop "VICTORY_MAKO must be 2, 3, 4 or 5 (got '$VICTORY_MAKO')" "Change it in run.conf, or take it out to play without MAKO."
+  fi
+  mako_launch=$(command -v mako-launch 2>/dev/null || echo "$HOME/.local/bin/mako-launch")
+  if [ ! -x "$mako_launch" ]; then
+    stop "MAKO Renderer is not installed" "Install it (it puts mako-launch in ~/.local/bin), or take VICTORY_MAKO out of run.conf."
+  fi
+  export MAKO_CONFIG=${MAKO_CONFIG:-$state/mako.toml}
+  [ -f "$MAKO_CONFIG" ] || cp "$root/config/mako.default.toml" "$MAKO_CONFIG"
+  export MAKO_PROFILE=${MAKO_PROFILE:-VIctory MAKO FG}
+  # The multiplier line of that profile: from its name line to the next table.
+  sed -i -E "/^name = \"$MAKO_PROFILE\"/,/^\[/ s/^multiplier = .*/multiplier = $VICTORY_MAKO/" "$MAKO_CONFIG"
+  if [ "${VICTORY_FIDELITYFX_FRAMEGEN:-}" = 1 ]; then
+    echo "MAKO is on: AMD frame generation (VICTORY_FIDELITYFX_FRAMEGEN) is off for this run."
+  fi
+  unset VICTORY_FIDELITYFX_FRAMEGEN VICTORY_FIDELITYFX_FRAMEGEN_DIRECT LSFGVK_PROFILE LSFG_PROCESS
+  mako=("$mako_launch")
+  echo "MAKO frame generation ${VICTORY_MAKO}x (profile \"$MAKO_PROFILE\" in $MAKO_CONFIG)"
 fi
 if [ "${VICTORY_FIDELITYFX_FRAMEGEN:-}" = 1 ] && [ "$mode" = play ] && [ ! -f "$root/deps/fsr4/amd_fidelityfx_framegeneration_dx12.dll" ]; then
   stop "frame generation is not installed" "Run ./setup.sh fsr4 in $root, then start again. (Or take VICTORY_FIDELITYFX_FRAMEGEN out of run.conf.)"
@@ -287,7 +313,7 @@ inhibit=()
 if command -v systemd-inhibit >/dev/null && systemd-inhibit --what=sleep:idle true 2>/dev/null; then
   inhibit=(systemd-inhibit --what=sleep:idle --who=VIctory "--why=game running ($mode)")
 fi
-"${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+"${inhibit[@]}" "${mako[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
   unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 code=$?
 next=

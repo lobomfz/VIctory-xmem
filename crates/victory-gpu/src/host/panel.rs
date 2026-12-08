@@ -809,9 +809,17 @@ impl Counters {
 }
 
 struct Snapshot {
+    /// Rendered frames a second; `ms` and the 1% low are of these too.
     fps: f64,
     ms: f64,
     low_1pct_fps: f64,
+    /// What generates frames (`framegen::generation`), and whether it does.
+    fg_name: String,
+    fg_on: bool,
+    /// Generated frames a second: AMD's counted, an outside generator's worked out from its rate
+    /// (`gen_from_rate`). None when frames are generated but how many is not known.
+    gen_fps: Option<f64>,
+    gen_from_rate: bool,
     worst_ms: f64,
     hitches_10s: usize,
     last_hitch: Option<(f64, u64)>,
@@ -1146,12 +1154,15 @@ impl GdiSurface {
             COL_BG,
         );
 
+        // The frames shown: the rendered ones and the generated ones. Coloured by the rendered
+        // ones, which are what the game responds at.
+        let total_fps = s.fps + s.gen_fps.unwrap_or(0.0);
         if mode == MODE_FPS {
-            let head = format!("{:5.1} FPS", s.fps);
+            let head = format!("{:5.1} FPS", total_fps);
             self.text(self.font_head, 9, 6, self.wide - 18, &head, fps_col(s.fps));
             return;
         }
-        let head = format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms);
+        let head = format!("{:5.1} FPS  {:5.1} ms", total_fps, s.ms);
         self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(s.fps));
         // The size the title renders at, the output size, and what scales it;
         // just the size when it renders at the output size.
@@ -1293,17 +1304,29 @@ impl GdiSurface {
             &format!("{:.1} ms", s.worst_ms),
             ms_col(s.worst_ms),
         );
+        // The output size is in the badge; this row says what generates frames instead.
         self.kv(
             c1,
             r(3),
             col_w,
-            "Output",
-            &format!("{}x{}", s.output_size[0], s.output_size[1]),
-            COL_TEXT,
+            "Frame gen",
+            &s.fg_name,
+            if s.fg_on { COL_GREEN } else { COL_DIM },
         );
+        // "~": worked out from the generator's rate, its frames not being seen here.
+        let real_gen = match s.gen_fps {
+            Some(generated) => format!(
+                "{:.1} + {}{:.1} FPS",
+                s.fps,
+                if s.gen_from_rate { "~" } else { "" },
+                generated
+            ),
+            None => format!("{:.1} + ? FPS", s.fps),
+        };
+        self.kv(c1, r(4), col_w, "Real + gen", &real_gen, COL_TEXT);
         self.kv(
             c1,
-            r(4),
+            r(5),
             col_w,
             "Dropped",
             &format!("{} draws", count(s.dropped)),
@@ -2046,6 +2069,8 @@ pub(super) struct Panel {
     notice: Option<(GpuHud, u64)>,
     keys: Hotkeys,
     menu_keys: MenuKeys,
+    /// `framegen::generated_frames` at the last snapshot.
+    generated_before: u64,
 }
 
 impl Panel {
@@ -2072,6 +2097,7 @@ impl Panel {
             notice: None,
             keys: Hotkeys::default(),
             menu_keys: MenuKeys::default(),
+            generated_before: crate::framegen::generated_frames(),
         }
     }
 
@@ -2128,6 +2154,17 @@ impl Panel {
         let ms = secs * 1e3 / frames;
         let fps = 1e3 / ms.max(0.001);
 
+        let generated = crate::framegen::generated_frames();
+        let counted_fps = generated.saturating_sub(self.generated_before) as f64 / secs;
+        self.generated_before = generated;
+        let generation = crate::framegen::generation();
+        let (gen_fps, gen_from_rate) = match generation.per_real {
+            _ if !generation.on => (Some(0.0), false),
+            _ if generation.counted => (Some(counted_fps), false),
+            Some(per_real) => (Some(fps * f64::from(per_real)), true),
+            None => (None, false),
+        };
+
         let counters = Counters::now();
         let c = counters.since(self.before, frames);
         self.before = counters;
@@ -2180,6 +2217,10 @@ impl Panel {
             fps,
             ms,
             low_1pct_fps,
+            fg_name: generation.name,
+            fg_on: generation.on,
+            gen_fps,
+            gen_from_rate,
             worst_ms: self.worst.max(ms),
             hitches_10s: self.hitches.len(),
             last_hitch: self
@@ -2411,6 +2452,10 @@ mod tests {
             fps: if stress { 9.4 } else { 7.8 },
             ms: if stress { 106.7 } else { 128.4 },
             low_1pct_fps: if stress { 4.1 } else { 8.3 },
+            fg_name: if stress { "MAKO 3x" } else { "AMD direct" }.to_owned(),
+            fg_on: true,
+            gen_fps: Some(if stress { 18.8 } else { 7.8 }),
+            gen_from_rate: stress,
             worst_ms: if stress { 1250.3 } else { 238.5 },
             hitches_10s: if stress { 120 } else { 15 },
             last_hitch: Some(if stress { (1250.0, 3) } else { (239.0, 0) }),

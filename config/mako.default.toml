@@ -1,0 +1,17 @@
+# MAKO Renderer's settings for VIctory (MAKO_CONFIG), copied to local/mako.toml
+# by run.sh the first time the game starts with VICTORY_MAKO set in run.conf.
+# run.sh then sets one value in that copy at every start, from VICTORY_MAKO:
+#   multiplier   the total output rate, 2 to 5 (2x to 5x the rendered frames)
+# Everything else in local/mako.toml is yours: edit it there, or with
+#   MAKO_CONFIG=local/mako.toml ~/.local/bin/mako-ui
+version = 2
+
+[[profile]]
+name = "VIctory MAKO FG"
+active_in = ["victory.exe"]
+frame_generation_provisioned = true
+frame_generation_enabled = true
+multiplier = 2
+# MAKO Overlay: MAKO's own live panel, which counts the frames it generates
+# (the game's F3 panel works them out from the rate MAKO applies).
+overlay = false

@@ -106,6 +106,20 @@ pub fn run(
             std::env::remove_var("LSFGVK_PROFILE");
             std::env::remove_var("LSFG_PROCESS");
             std::env::set_var("VICTORY_LSFG", "1");
+            // For the overlay's frame generation tag (framegen::hud_tag).
+            std::env::set_var("VICTORY_FG_LAYER", "lsfg");
+        }
+    }
+    // MAKO Renderer (run.sh's VICTORY_MAKO: started through mako-launch, which sets ENABLE_MAKO), the same
+    // way: its layer in this process alone, and the native pipeline key saved by the last run without a
+    // frame generation layer (`VICTORY_LSFG`), for the workers' pipelines to keep matching.
+    if std::env::var_os("ENABLE_MAKO").is_some_and(|v| v == "1") {
+        // SAFETY: as above, before any thread of ours is started.
+        unsafe {
+            std::env::set_var("DISABLE_MAKO", "1");
+            std::env::remove_var("ENABLE_MAKO");
+            std::env::set_var("VICTORY_LSFG", "1");
+            std::env::set_var("VICTORY_FG_LAYER", "mako");
         }
     }
     if execute {

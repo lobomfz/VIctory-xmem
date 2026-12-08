@@ -72,6 +72,15 @@ VICTORY_FIDELITYFX_FRAMEGEN=
 # label: Direct frame generation
 VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=
 
+# MAKO frame generation (MAKO Renderer's MAKO FG, outside the game, with or
+# without FSR): the total output rate, 2x to 5x the rendered frames. Needs
+# MAKO Renderer installed (mako-launch in ~/.local/bin). AMD frame generation
+# is off while it is on: the two do not stack. Its other settings are in
+# local/mako.toml, made on first use.
+# choices: 2|3|4|5
+# label: MAKO frame generation
+VICTORY_MAKO=
+
 # Separate 4K HUD plane, including with host FSR. Set it whenever frame
 # generation is on: without it the interface glitches.
 # choices: 3840x2160

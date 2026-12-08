@@ -313,6 +313,25 @@ _CURATED: dict[str, SettingMeta] = {
             "1": "On — Direct queue (required for good Frame Gen FPS)",
         },
     ),
+    "VICTORY_MAKO": SettingMeta(
+        key="VICTORY_MAKO",
+        title="MAKO Frame Generation",
+        group="Upscaling & Display",
+        summary=(
+            "Generates frames outside the game with MAKO Renderer's MAKO FG, multiplying the displayed FPS by "
+            "2× to 5×; the game still responds at the rendered frame rate. Turns AMD Frame Generation off while "
+            "on, since the two do not stack. Needs MAKO Renderer installed (mako-launch in ~/.local/bin); its "
+            "other settings live in local/mako.toml."
+        ),
+        default_label="Default (Off)",
+        choice_labels={
+            "2": "2× — One generated frame per rendered frame",
+            "3": "3× — Two generated frames per rendered frame",
+            "4": "4× — Three generated frames per rendered frame",
+            "5": "5× — Four generated frames per rendered frame",
+        },
+        impacts=("Smoothness: Very High", "Requires MAKO Renderer"),
+    ),
     "VICTORY_UI_PLANE": SettingMeta(
         key="VICTORY_UI_PLANE",
         title="Separate 4K HUD Plane",
