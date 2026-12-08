@@ -3813,8 +3813,9 @@ impl HostHeap {
             self.unmake(index);
             return;
         };
-        if let Some(kept) =
-            make_descriptor(&view, self.at(index), self.twin(index), true, false)
+        if !sampler_in_views(&view, "a slot refreshed")
+            && let Some(kept) =
+                make_descriptor(&view, self.at(index), self.twin(index), true, false)
         {
             self.put(index);
             self.twin_made(index, twinned(&view));
@@ -3847,8 +3848,9 @@ impl HostHeap {
                 self.unmake(slot);
                 continue;
             };
-            if let Some(kept) =
-                make_descriptor(&view, self.at(slot), self.twin(slot), true, false)
+            if !sampler_in_views(&view, "a placed slot refreshed")
+                && let Some(kept) =
+                    make_descriptor(&view, self.at(slot), self.twin(slot), true, false)
             {
                 self.put(slot);
                 self.twin_made(slot, twinned(&view));
@@ -7541,6 +7543,39 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn refreshing_a_resource_slot_rejects_a_sampler_record() {
+        let host = host().expect("a D3D12 adapter");
+        let heap = HostHeap::new(false, 4).expect("a resource view heap");
+        let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
+        let descriptor_bytes = |index| {
+            let mut bytes = [0u8; 32];
+            assert!(crate::host::read_into(heap.cpu(index).ptr as *const u8, &mut bytes));
+            bytes
+        };
+        heap.raw_at(1, &buffer, 0, 1024);
+        let neighbor = descriptor_bytes(1);
+        heap.make_null(2);
+        let null = descriptor_bytes(2);
+        assert_ne!(neighbor, null);
+
+        let mut words = [0u32; 8];
+        let handle = words.as_mut_ptr() as u64;
+        for sampler in [View::Sampler([0; 13]), View::ConsoleSampler([0; 27])] {
+            crate::descriptor::record(handle, sampler);
+            let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+            assert_ne!(key, 0);
+            heap.raw_at(0, &buffer, 0, 1024);
+            heap.made.set(0, key);
+            heap.refresh_slot(0, key, true);
+            assert_eq!(descriptor_bytes(0), null);
+            assert_eq!(descriptor_bytes(1), neighbor);
+        }
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
 
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in
