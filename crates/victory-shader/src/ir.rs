@@ -1264,15 +1264,25 @@ fn lookup(outs: &[(Reg, Value)], reg: Reg) -> Value {
 }
 
 pub(crate) fn reverse_postorder(blocks: &[Block]) -> Vec<usize> {
+    if blocks.len() <= 1 {
+        return (0..blocks.len()).collect();
+    }
     let mut seen = vec![false; blocks.len()];
     let mut post = Vec::with_capacity(blocks.len());
-    let mut stack = vec![(0, 0)];
+    let mut stack = Vec::with_capacity(blocks.len().min(64));
+    stack.push((0, 0));
     seen[0] = true;
     while let Some(top) = stack.last_mut() {
         let (b, i) = *top;
         top.1 += 1;
-        match blocks[b].exit.successors().get(i) {
-            Some(&s) if !seen[s] => {
+        // Avoid allocating a successor Vec for each DFS step.
+        let successor = match (blocks[b].exit, i) {
+            (Exit::Jump(s), 0) | (Exit::Branch { taken: s, .. }, 0)
+                | (Exit::Branch { not_taken: s, .. }, 1) => Some(s),
+            _ => None,
+        };
+        match successor {
+            Some(s) if !seen[s] => {
                 seen[s] = true;
                 stack.push((s, 0));
             }
