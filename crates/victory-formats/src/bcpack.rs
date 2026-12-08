@@ -309,7 +309,9 @@ fn packed_bc7_supported() -> bool {
             && std::arch::is_x86_feature_detected!("bmi2")
     }
     #[cfg(not(target_arch = "x86_64"))]
-    { false }
+    {
+        false
+    }
 }
 
 fn fast_bc7_enabled() -> bool {
@@ -322,7 +324,13 @@ fn fast_bc7_enabled() -> bool {
 }
 
 // Keep the current upstream lane decoder and all non-BC7 formats unchanged.
-fn decode_with_packing(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables, _packed: bool) -> Result<(), Error> {
+fn decode_with_packing(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    _packed: bool,
+) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -348,7 +356,11 @@ fn decode_with_packing(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables, _pac
     if bc == 7 && _packed && packed_bc7_supported() {
         #[cfg(test)]
         PACKED_BC7_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return packed_bc7(records.chunks_exact(stride), dst.chunks_exact_mut(block), tables);
+        return packed_bc7(
+            records.chunks_exact(stride),
+            dst.chunks_exact_mut(block),
+            tables,
+        );
     }
     let records = records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
@@ -1424,28 +1436,34 @@ mod tests {
         }
     }
 
-
     #[test]
     #[ignore = "explicit process-level BC7 production dispatch"]
     fn batch2_bc7_activation() {
         use std::sync::atomic::Ordering::Relaxed;
-        let expected = std::env::var("PRC_BC7_EXPECT_PACKED").unwrap().parse::<usize>().unwrap();
-        let widths = &[3,3,7,7,7,7,7,6,6,4,5,7,7,7,7,4];
+        let expected = std::env::var("PRC_BC7_EXPECT_PACKED")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let widths = &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
         let t = Tables::parse(&tables()).unwrap();
-        let n=300;
-        let records=random_records(widths,2,n,true);
-        let input=stream(&t,widths,2,&records);
-        let mut want=vec![0u8;n*16];
-        decode_with_packing(7,&input,&mut want,&t,false).unwrap();
-        let mut got=vec![0u8;n*16];
-        let before=PACKED_BC7_ACTIVATIONS.load(Relaxed);
-        decode(7,&input,&mut got,&t).unwrap();
-        assert_eq!(PACKED_BC7_ACTIVATIONS.load(Relaxed)-before,expected);
-        assert_eq!(got,want);
-        let short=&input[..input.len()/2];
-        got.fill(0);want.fill(0);
-        assert_eq!(decode(7,short,&mut got,&t),decode_with_packing(7,short,&mut want,&t,false));
-        assert_eq!(got,want);
+        let n = 300;
+        let records = random_records(widths, 2, n, true);
+        let input = stream(&t, widths, 2, &records);
+        let mut want = vec![0u8; n * 16];
+        decode_with_packing(7, &input, &mut want, &t, false).unwrap();
+        let mut got = vec![0u8; n * 16];
+        let before = PACKED_BC7_ACTIVATIONS.load(Relaxed);
+        decode(7, &input, &mut got, &t).unwrap();
+        assert_eq!(PACKED_BC7_ACTIVATIONS.load(Relaxed) - before, expected);
+        assert_eq!(got, want);
+        let short = &input[..input.len() / 2];
+        got.fill(0);
+        want.fill(0);
+        assert_eq!(
+            decode(7, short, &mut got, &t),
+            decode_with_packing(7, short, &mut want, &t, false)
+        );
+        assert_eq!(got, want);
         println!("BATCH2_BC7_ACTIVATION packed={expected} oracle=exact");
     }
 
@@ -1453,85 +1471,131 @@ mod tests {
     #[test]
     #[ignore = "paired reconstruction and full decode on current main"]
     fn batch2_bc7_paired() {
-        use std::{hint::black_box,time::Instant};
-        assert!(packed_bc7_supported(),"AVX2/SSE4.1/SSSE3/BMI2 required");
-        let widths=&[3,3,7,7,7,7,7,6,6,4,5,7,7,7,7,4];
-        let shipped=include_bytes!("bcpack-tables.bin");
-        let mut hybrid=tables();
+        use std::{hint::black_box, time::Instant};
+        assert!(packed_bc7_supported(), "AVX2/SSE4.1/SSSE3/BMI2 required");
+        let widths = &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        let shipped = include_bytes!("bcpack-tables.bin");
+        let mut hybrid = tables();
         // Keep the synthetic rANS model (fixture encoder uses it), but
         // use shipped controls and dictionaries for complete decode.
-        let offset=MODELS*BUCKETS*2+256+64+256+64+64;
+        let offset = MODELS * BUCKETS * 2 + 256 + 64 + 256 + 64 + 64;
         hybrid[offset..].copy_from_slice(&shipped[offset..]);
-        for dictionary in [false,true] {
-            let t=Tables::parse_with(shipped,dictionary).unwrap();
-            let codes:Vec<_>=t.ctrl7.iter().enumerate().filter_map(|(i,&v)|(v!=0).then_some(i)).collect();
-            assert_eq!(codes.len(),285);
-            for rounds in [4usize,32,256] {
-                let n=rounds*codes.len();
-                let mut records=random_records(widths,2,n,false);
-                for (i,r) in records.iter_mut().enumerate() {
-                    let code=codes[i%codes.len()];
-                    r[30]=(code&31) as u8;r[31]=(code>>5) as u8;
+        for dictionary in [false, true] {
+            let t = Tables::parse_with(shipped, dictionary).unwrap();
+            let codes: Vec<_> = t
+                .ctrl7
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &v)| (v != 0).then_some(i))
+                .collect();
+            assert_eq!(codes.len(), 285);
+            for rounds in [4usize, 32, 256] {
+                let n = rounds * codes.len();
+                let mut records = random_records(widths, 2, n, false);
+                for (i, r) in records.iter_mut().enumerate() {
+                    let code = codes[i % codes.len()];
+                    r[30] = (code & 31) as u8;
+                    r[31] = (code >> 5) as u8;
                 }
-                let records=records.concat();
-                let mut want=vec![0u8;n*16];
-                bc7(records.chunks_exact(32),want.chunks_exact_mut(16),&t).unwrap();
-                let mut got=vec![0u8;n*16];
-                let mut run=|candidate:bool| {
-                    let start=Instant::now();
-                    if candidate {packed_bc7(black_box(&records).chunks_exact(32),black_box(&mut got).chunks_exact_mut(16),&t).unwrap();}
-                    else {bc7(black_box(&records).chunks_exact(32),black_box(&mut got).chunks_exact_mut(16),&t).unwrap();}
-                    let ns=start.elapsed().as_nanos();assert_eq!(got,want);ns
+                let records = records.concat();
+                let mut want = vec![0u8; n * 16];
+                bc7(records.chunks_exact(32), want.chunks_exact_mut(16), &t).unwrap();
+                let mut got = vec![0u8; n * 16];
+                let mut run = |candidate: bool| {
+                    let start = Instant::now();
+                    if candidate {
+                        packed_bc7(
+                            black_box(&records).chunks_exact(32),
+                            black_box(&mut got).chunks_exact_mut(16),
+                            &t,
+                        )
+                        .unwrap();
+                    } else {
+                        bc7(
+                            black_box(&records).chunks_exact(32),
+                            black_box(&mut got).chunks_exact_mut(16),
+                            &t,
+                        )
+                        .unwrap();
+                    }
+                    let ns = start.elapsed().as_nanos();
+                    assert_eq!(got, want);
+                    ns
                 };
-                let _=(run(false),run(true));
+                let _ = (run(false), run(true));
                 for block in 0..8 {
-                    let order=if block%2==0 {[0,1,1,0]} else {[1,0,0,1]};
-                    let ns=order.map(|arm|run(arm==1));
-                    println!("BATCH2_BC7_PAIRED scope=pack dictionary={dictionary} count={n} block={block} order={order:?} ns={ns:?} oracle=exact");
+                    let order = if block % 2 == 0 {
+                        [0, 1, 1, 0]
+                    } else {
+                        [1, 0, 0, 1]
+                    };
+                    let ns = order.map(|arm| run(arm == 1));
+                    println!(
+                        "BATCH2_BC7_PAIRED scope=pack dictionary={dictionary} count={n} block={block} order={order:?} ns={ns:?} oracle=exact"
+                    );
                 }
             }
-            let t=Tables::parse_with(&hybrid,dictionary).unwrap();
-            for n in [300usize,4096,16384] {
-                let mut records=random_records(widths,2,n,false);
-                for (i,r) in records.iter_mut().enumerate() {
-                    let code=codes[i%codes.len()];
-                    r[30]=(code&31) as u8;r[31]=(code>>5) as u8;
+            let t = Tables::parse_with(&hybrid, dictionary).unwrap();
+            for n in [300usize, 4096, 16384] {
+                let mut records = random_records(widths, 2, n, false);
+                for (i, r) in records.iter_mut().enumerate() {
+                    let code = codes[i % codes.len()];
+                    r[30] = (code & 31) as u8;
+                    r[31] = (code >> 5) as u8;
                 }
-                let input=stream(&t,widths,2,&records);
-                let mut want=vec![0u8;n*16];
-                decode_with_packing(7,&input,&mut want,&t,false).unwrap();
-                let mut got=vec![0u8;n*16];
-                let mut run=|candidate:bool| {
-                    let start=Instant::now();
-                    decode_with_packing(7,black_box(&input),black_box(&mut got),&t,candidate).unwrap();
-                    let ns=start.elapsed().as_nanos();assert_eq!(got,want);ns
+                let input = stream(&t, widths, 2, &records);
+                let mut want = vec![0u8; n * 16];
+                decode_with_packing(7, &input, &mut want, &t, false).unwrap();
+                let mut got = vec![0u8; n * 16];
+                let mut run = |candidate: bool| {
+                    let start = Instant::now();
+                    decode_with_packing(7, black_box(&input), black_box(&mut got), &t, candidate)
+                        .unwrap();
+                    let ns = start.elapsed().as_nanos();
+                    assert_eq!(got, want);
+                    ns
                 };
-                let _=(run(false),run(true));
+                let _ = (run(false), run(true));
                 for block in 0..8 {
-                    let order=if block%2==0 {[0,1,1,0]} else {[1,0,0,1]};
-                    let ns=order.map(|arm|run(arm==1));
-                    println!("BATCH2_BC7_PAIRED scope=decode dictionary={dictionary} count={n} block={block} order={order:?} ns={ns:?} oracle=exact");
+                    let order = if block % 2 == 0 {
+                        [0, 1, 1, 0]
+                    } else {
+                        [1, 0, 0, 1]
+                    };
+                    let ns = order.map(|arm| run(arm == 1));
+                    println!(
+                        "BATCH2_BC7_PAIRED scope=decode dictionary={dictionary} count={n} block={block} order={order:?} ns={ns:?} oracle=exact"
+                    );
                 }
             }
         }
         // Unaffected format, actual dispatch must leave it on scalar.
-        let t=Tables::parse(&tables()).unwrap();
-        let widths=&[7,7,4,5,4,4,5,4,7,7,7,7];
-        let n=4096;
-        let input=stream(&t,widths,1,&random_records(widths,1,n,false));
-        let mut want=vec![0;n*8];
-        decode_with_packing(1,&input,&mut want,&t,false).unwrap();
-        let mut got=vec![0;n*8];
-        let mut run=|candidate:bool| {
-            let start=Instant::now();
-            decode_with_packing(1,black_box(&input),black_box(&mut got),&t,candidate).unwrap();
-            let ns=start.elapsed().as_nanos();assert_eq!(got,want);ns
+        let t = Tables::parse(&tables()).unwrap();
+        let widths = &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7];
+        let n = 4096;
+        let input = stream(&t, widths, 1, &random_records(widths, 1, n, false));
+        let mut want = vec![0; n * 8];
+        decode_with_packing(1, &input, &mut want, &t, false).unwrap();
+        let mut got = vec![0; n * 8];
+        let mut run = |candidate: bool| {
+            let start = Instant::now();
+            decode_with_packing(1, black_box(&input), black_box(&mut got), &t, candidate).unwrap();
+            let ns = start.elapsed().as_nanos();
+            assert_eq!(got, want);
+            ns
         };
-        let _=(run(false),run(true));
+        let _ = (run(false), run(true));
         for pair in 0..16 {
-            let (a,b)=if pair%2==0 {(run(false),run(true))} else {let b=run(true);(run(false),b)};
-            let (aa1,aa2)=(run(false),run(false));
-            println!("BATCH2_BC7_UNAFFECTED pair={pair} baseline_ns={a} candidate_ns={b} aa1_ns={aa1} aa2_ns={aa2} oracle=exact");
+            let (a, b) = if pair % 2 == 0 {
+                (run(false), run(true))
+            } else {
+                let b = run(true);
+                (run(false), b)
+            };
+            let (aa1, aa2) = (run(false), run(false));
+            println!(
+                "BATCH2_BC7_UNAFFECTED pair={pair} baseline_ns={a} candidate_ns={b} aa1_ns={aa1} aa2_ns={aa2} oracle=exact"
+            );
         }
     }
 
