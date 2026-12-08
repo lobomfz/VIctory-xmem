@@ -54,8 +54,9 @@ VICTORY_FSR_HOST=
 # label: FSR sharpening
 VICTORY_FSR_SHARPNESS=0.0
 
-# Internal render scale for the game's built-in upscaler when VICTORY_FSR is off
-# (0.5 to 1.0; unset is 2/3, 1.0 renders at true native VICTORY_OUTPUT).
+# Internal render scale for the game's built-in upscaler on Series X when
+# VICTORY_FSR is off (0.5 to 1.0; unset is 2/3, 1.0 is native VICTORY_OUTPUT).
+# Series S keeps its default scale; explicit overrides are ignored for that run.
 # choices: 0.5|0.67|0.75|0.85|1.0
 # label: Built-in render scale
 VICTORY_RENDER_SCALE=
