@@ -338,6 +338,12 @@ VICTORY_DUALSENSE=
 # label: DualShock 4 light bar
 VICTORY_DUALSHOCK=
 
+# On Xbox 1.0.2.1, show PlayStation glyphs for DualShock 4 or DualSense.
+# Keyboard shows keys for the default keyboard-as-gamepad layout.
+# choices: xbox|playstation|keyboard
+# label: Button prompts
+VICTORY_PROMPTS=xbox
+
 # Sony pad rumble strength, 0.5 to 8.
 # label: Rumble strength
 VICTORY_RUMBLE_GAIN=2

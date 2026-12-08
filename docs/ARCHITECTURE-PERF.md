@@ -4758,3 +4758,15 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
 
 - **Additional telemetry (`02:44:08..02:45:32`):** `picked_textures` max `touch_wait/settle/page_move = 0.0 / 0.0 / 0.0 ms`; `texture_late` deltas `new_texture 37.69 ms` (`0` `>50 ms`), `sharper_level 38.82 ms` (`0` `>50 ms`), `written_to_shown 16.69 ms` (`1` `>50 ms`, peak `78.7 ms`), `away_to_upload 147.02 ms`; second half (`42 s`, `1,848` frames) had `0` frames `>= 45 ms` (`max 44.8 ms`, worst 1 s `34.6 fps`). Clean `2560×1440` `screenshot.png`.
 - **Expectation vs. measured:** Matched expectation — zero steady-state regression (`41.6` avg / `29.0` 1% low / `24.2` 0.1% low vs `40.1 / 28.8 / 21.8`; draw-normalized `4–6k / 6–8k / 8–10k` flat within `0.4 fps`). The single `69.6 ms` frame at `02:44:36–37` coincided with a one-time uncached mesh PSO compile (`9aff566ca0fa7c98` / `ade80bd3184e52df`) and a 10-source decoration bake burst (`frame=21214..21224`), unrelated to `image_fence` or RADV image wait. Live existing-save-load check remains for manual play confirmation.
+
+### 2026-12-08 — Button prompts (issue #872)
+
+Ported the GFx reader, vector glyphs, and keyboard mapping from ReVictory through
+[ReVictory-RDNA3 #75](https://github.com/VGLALALA/ReVictory-RDNA3/pull/75). The xmem
+DirectStorage path recognizes the Series prompt movie after zlib inflation and
+replaces its shapes in place. Both Sony controllers use the same prompt set.
+
+The installed Xbox 1.0.2.1 movie is 28,148 bytes with 38 sprites. Under Wine,
+PlayStation redrew 20 sprites in 25,839 bytes and keyboard redrew 38 in 23,867
+bytes. Xbox mode produced byte-identical output. The shared movie uses gamepad
+control IDs, so native PC actions require a separate lookup.

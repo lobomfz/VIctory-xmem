@@ -4,6 +4,29 @@
 
 A connected controller works, as does the keyboard while the window has focus.
 
+### Button prompts
+
+On Xbox 1.0.2.1, select PlayStation prompts for either DualShock 4 or DualSense.
+
+```sh
+./run.sh play VICTORY_PROMPTS=playstation
+```
+
+Options opens the menu. The touchpad prompt uses the touchpad click or
+Share on DualShock 4 and the touchpad click or Create on DualSense.
+
+To see keycaps for the default keyboard-as-gamepad bindings, start with
+those bindings selected.
+
+```sh
+./run.sh play VICTORY_PROMPTS=keyboard VICTORY_NATIVE_INPUT=0 VICTORY_PC_CONTROLS=0 VICTORY_KBM_PC=0
+```
+
+The shared prompt movie selects icons by gamepad button. Keycaps therefore
+use the default keyboard pad bindings. Native keyboard and mouse controls
+need an action-specific prompt lookup. The setting covers the shared movie
+and takes effect at startup. The default is `VICTORY_PROMPTS=xbox`.
+
 ### Default keyboard layout
 
 | Keys | Controller |
