@@ -2125,4 +2125,178 @@ float main(float4 pos : SV_Position, uint sample_id : SV_SampleIndex) : SV_Targe
         println!("B9_UNIFORM_RENDER_COMPLETE");
     }
 
+
+
+    #[test]
+    #[ignore = "requires WARP and SDK dxc"]
+    fn b9_nonuniform_sample_mask_selector_exact() {
+        let host = host().expect("WARP host");
+        let device = &host.device;
+        let dxc = dxc().expect("SDK dxc");
+        let dir = tempfile::tempdir().unwrap();
+        // Pending::make uses the prepared PSO cache; unit tests do not initialize it.
+        let cache = dir.path().join("pipeline-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        super::super::library::use_pipeline_cache(cache.clone());
+        assert_eq!(super::super::library::folder().as_deref(), Some(cache.as_path()));
+
+        let vs = compile(&dxc, dir.path(), VS, "vs_6_6");
+        let ps = compile(&dxc, dir.path(),
+            "float main() : SV_Target { return 1.0; }",
+            "ps_6_6");
+        let masked = compile(&dxc, dir.path(), &format!(r#"
+cbuffer Mask : register(b0, space{}) {{ uint lo; uint hi; }}
+float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Target {{
+    uint2 xy = (uint2)pos.xy & 1;
+    coverage = ((xy.y == 0 ? lo : hi) >> (xy.x * 16)) & 65535;
+    return 1.0;
+}}
+"#, USER_DATA_SPACE), "ps_6_6");
+        let translated = |stage, dxil, user_data| Translated {
+            host: victory_shader::emit::HostShader {
+                stage, dxil, user_data, samplers: Vec::new(), static_samplers: Vec::new(),
+                root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(), half_views: Vec::new(),
+            },
+            threads: None, used: Vec::new(), tables: crate::draw::TablePlan::new(&[], &[]),
+            stores: false, writes_uav: false, stores_by_address: false,
+        };
+        let stage = |name, normal, quad| Arc::new(Shader {
+            stage: name, hash: format!("b9-nonuniform-{name}"), material_fields: None,
+            container: Vec::new(), ambient: None, probe: None, bake: false,
+            translated: std::sync::OnceLock::from(Some(normal)),
+            quad: std::sync::OnceLock::from(quad), coverage: std::sync::OnceLock::new(),
+        });
+        let vs = stage("vertex", translated(victory_shader::HwStage::Vs, vs, Vec::new()), None);
+        let ps = stage("pixel", translated(victory_shader::HwStage::Ps, ps, Vec::new()), None);
+        let coverage = stage("pixel", translated(victory_shader::HwStage::Ps, masked, (0..2).map(|dword|
+            victory_shader::emit::UserData { index: dword, slot: 0,
+                root: victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_SAMPLES), dword }
+        ).collect()), None);
+        assert!(ps.coverage.set(Some(coverage)).is_ok());
+        let shaders = [vs, ps];
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.rasterizer.MultisampleEnable = true.into();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R32_FLOAT;
+        for samples in [4u32, 2, 8] {
+        let mut quality = D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS {
+            Format: DXGI_FORMAT_R32_FLOAT, SampleCount: samples,
+            Flags: D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE, NumQualityLevels: 0,
+        };
+        let support = unsafe { device.CheckFeatureSupport(
+            D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+            (&raw mut quality).cast(), size_of_val(&quality) as u32,
+        ) };
+        println!("B9_MSAA_CAPABILITY samples={samples} levels={} status={support:?}", quality.NumQualityLevels);
+        support.expect("MSAA quality query");
+        assert!(quality.NumQualityLevels > 0, "required MSAA count {samples} unsupported by this runner");
+        let all = (1u32 << samples) - 1;
+        for sample in 0..samples {
+        let static_mask = 1u32 << sample;
+        g.samples = DXGI_SAMPLE_DESC { Count: samples, Quality: 0 };
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.sample_mask = static_mask;
+        let sample_desc = g.samples;
+        println!("B9_MSAA_BASE_CREATE samples={samples} static={static_mask:#x}");
+        let direct = HostPipeline::new(&shaders, Some(&g), false);
+        assert!(direct.is_some(), "ordinary host PSO refused for samples={samples} static={static_mask:#x}");
+        drop(direct);
+        super::super::b9_with_sample_pipeline(shaders.to_vec(), &g, |this, ordinary| {
+        let make_texture = |samples, flags, state| {
+            let mut r: Option<ID3D12Resource> = None;
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 4, Height: 4, DepthOrArraySize: 1, MipLevels: 1,
+                        Format: DXGI_FORMAT_R32_FLOAT, SampleDesc: samples, Flags: flags,
+                        ..Default::default()
+                    }, state, None, &mut r).unwrap();
+            }
+            r.unwrap()
+        };
+        let one = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+        let color = make_texture(sample_desc, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let resolved = make_texture(one, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        let readback = host.read_back_buffer(1024).expect("readback");
+        let render = |fields: [u32; 4]| {
+            assert!(fields.iter().any(|&f| f & static_mask == 0));
+            assert!(fields.iter().any(|&f| f & static_mask != 0));
+            super::super::b9_prewarm_sample_coverage(this);
+            let mask = fields.into_iter().enumerate().fold(0u64, |m,(i,f)| m | (u64::from(f) << (16*i)));
+            let p = crate::draw::b9_select_static_mask_for_test(this, mask, ordinary);
+            assert!(!std::ptr::eq(p, ordinary));
+            assert_eq!(p.sample_mask & all, static_mask);
+            let (param, dwords) = p.stages[1].user_data.expect("coverage root");
+            assert_eq!(dwords, 2);
+            let list = host.new_list().unwrap();
+            let rtv = host.rtv(Some(&color), None);
+            let vp = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 4.0, Height: 4.0, MinDepth: 0.0, MaxDepth: 1.0 };
+            let rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 4, bottom: 4 };
+            unsafe {
+                list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.list.RSSetViewports(&[vp]);
+                list.list.RSSetScissorRects(&[rect]);
+                list.list.SetGraphicsRootSignature(&p.root);
+                list.list.SetPipelineState(&p.pso);
+                for dword in 0..2 {
+                    list.list.SetGraphicsRoot32BitConstant(param, crate::draw::b9_coverage_word_for_test(mask, dword), dword);
+                }
+                list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.list.DrawInstanced(3, 1, 0, 0);
+                let moved = crate::host::transition;
+                list.list.ResourceBarrier(&[moved(&color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE)]);
+                list.list.ResolveSubresource(&resolved, 0, &color, 0, DXGI_FORMAT_R32_FLOAT);
+                list.list.ResourceBarrier(&[
+                    moved(&color, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                    moved(&resolved, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                ]);
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&readback),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32_FLOAT, Width: 4, Height: 4, Depth: 1, RowPitch: 256
+                            }
+                        }
+                    }
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&resolved),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.list.ResourceBarrier(&[moved(&resolved, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST)]);
+            }
+            list.close();
+            host.execute(&[&list]);
+            let mut ptr = std::ptr::null_mut();
+            let pixels: [u32; 16] = unsafe {
+                device.GetDeviceRemovedReason().unwrap();
+                readback.Map(0, None, Some(&mut ptr)).unwrap();
+                let pixels = std::array::from_fn(|i| ptr.cast::<f32>().add((i / 4) * 64 + i % 4).read_volatile().mul_add(samples as f32, 0.0) as u32);
+                readback.Unmap(0, None);
+                pixels
+            };
+            let expected: [u32;16] = std::array::from_fn(|i| u32::from(fields[(i%2)+2*((i/4)%2)] & static_mask != 0));
+            println!("B9_NONUNIFORM_EXACT samples={samples} sample={sample} fields={fields:?}");
+            assert_eq!(pixels, expected);
+        };
+        for bits in 1..15u32 {
+            render(std::array::from_fn(|i| if bits & (1<<i) != 0 { all } else { all & !static_mask }));
+        }
+        });
+        }
+        }
+        println!("B9_NONUNIFORM_RENDER_COMPLETE");
+    }
+
+
 }
