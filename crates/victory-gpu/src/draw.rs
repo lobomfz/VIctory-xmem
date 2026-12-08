@@ -5297,6 +5297,9 @@ impl State {
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
+        if role == Role::ResolveCheckerboard {
+            return self.ambient_checkerboard(list, t);
+        }
         if role == Role::ScreenHits {
             return false;
         }
@@ -5401,6 +5404,28 @@ impl State {
         )
     }
 
+    #[inline(never)]
+    fn ambient_checkerboard(&self, list: &HostList, t: &crate::pipeline::Translated) -> bool {
+        use crate::ambient::{DEPTH, LIGHT_CB, Role, Views};
+        let (Some((of, image)), Some((seen, depth))) = (
+            self.checkerboard_view(t, ResourceType::Uav, LIGHT_CB),
+            self.checkerboard_view(t, ResourceType::Srv, DEPTH),
+        ) else { return false; };
+        if of.Format.0 != 42
+            || of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || seen.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || of.DepthOrArraySize != 1 || seen.DepthOrArraySize != 1
+            || of.SampleDesc.Count != 1 || seen.SampleDesc.Count != 1
+            || image.ptr == depth.ptr
+            || (seen.Width, seen.Height) != (of.Width, of.Height)
+        { return false; }
+        crate::ambient::after(list, Role::ResolveCheckerboard, &Views {
+            image, depth, size: [of.Width as u32, of.Height],
+            slices: u32::from(of.DepthOrArraySize),
+            depth_size: [seen.Width as u32, seen.Height],
+        })
+    }
+
     fn bound_reflection(
         &self,
         t: &crate::pipeline::Translated,
@@ -5496,6 +5521,35 @@ impl State {
     /// (root parameter, dwords into the table): its texture's or buffer's
     /// description and its place in the bound view heap. Tables made afresh
     /// for the draw are found where they were made (`ambient_tables`).
+    fn checkerboard_view(
+        &self,
+        t: &crate::pipeline::Translated,
+        kind: ResourceType,
+        (slot, offset): (u8, u32),
+    ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        t.used.iter().find(|u| u.kind == kind && u.root == RootType::Table
+            && (u.slot, u.table_offset_dwords) == (slot, offset))?;
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+        let resource = match &view {
+            View::Unordered(r, _, _) if kind == ResourceType::Uav => *r,
+            View::Shader(r, _) if kind == ResourceType::Srv => *r,
+            _ => return None,
+        };
+        let host = crate::resource::host_resource(resource as This)?;
+        let heap = self.view_heap().1;
+        let index = self.entry_index(true, slot, offset)?;
+        let kept = heap.kept_in(index)?;
+        if kept.as_raw() != host.as_raw() { return None; }
+        let d = unsafe { host.GetDesc() };
+        if !crate::descriptor::host::checkerboard_view_contract(&view, &d) {
+            return None;
+        }
+        Some((d, heap.gpu_handle(index)))
+    }
+
     fn table_view(
         &self,
         t: &crate::pipeline::Translated,
