@@ -1284,3 +1284,25 @@ mod tests {
         }
     }
 }
+
+
+#[cfg(all(test,windows))]
+pub(crate) fn batch12_test_ambient_pipeline(mut translated:Translated, name:&str)->host::HostPipeline {
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    use windows::core::s;
+    let source="[numthreads(1,1,1)] void main() {}";
+    let mut code:Option<ID3DBlob>=None;
+    unsafe {
+        D3DCompile(source.as_ptr().cast(),source.len(),s!("dr19-ambient"),None,None,
+            s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+        let code=code.unwrap();
+        translated.host.dxil=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),
+            code.GetBufferSize()).to_vec();
+    }
+    let shader=Arc::new(Shader {
+        stage:"compute",hash:name.to_owned(),material_fields:None,container:name.as_bytes().to_vec(),
+        ambient:crate::ambient::role(name.as_bytes()),probe:None,bake:false,
+        translated:OnceLock::from(Some(translated)),quad:OnceLock::new(),
+    });
+    host::HostPipeline::new(&[shader],None,false).expect("actual ambient control dispatch PSO")
+}
