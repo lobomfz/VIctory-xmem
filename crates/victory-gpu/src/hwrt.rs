@@ -5568,11 +5568,19 @@ pub(crate) fn report_line(frames: f64) {
         tracing::error!("hardware RT: no DXR 1.1 manager (the card lacks tier 1.1, or it failed to start)");
         return;
     };
-    if std::env::var_os("VICTORY_HW_RT_BOUNDED_DECODE").is_some_and(|v| v == "1") {
-        let (entries, cache_charge, evictions, bypasses) =
-            mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).stats();
-        tracing::info!(entries, cache_charge, evictions, bypasses, "hardware RT bounded decoded upload ownership");
-    }
+    let (cache_stats, expired) = {
+        let mut cache = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+        let expired = cache.trim_idle(now_ms());
+        (cache.stats(), expired)
+    };
+    drop(expired);
+    tracing::info!(
+        entries = cache_stats.entries, charged_bytes = cache_stats.bytes, peak_charged_bytes = cache_stats.peak,
+        budget_bytes = decoded_cache::BUDGET, hits = cache_stats.hits, misses = cache_stats.misses,
+        evicted = cache_stats.evicted, expired = cache_stats.expired, freed = cache_stats.freed,
+        oversized = cache_stats.oversized, stale = cache_stats.stale,
+        "hardware RT decoded meshlet upload cache (cache ownership only; 64 KiB allocation charge)"
+    );
     let (blas, tlas) = {
         let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
         map.values()
@@ -6517,13 +6525,7 @@ impl HwRtManager {
             registry: RwLock::new(HashMap::new()),
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
-            decoded_ibs: RwLock::new(DecodedCache::new(
-                if std::env::var_os("VICTORY_HW_RT_BOUNDED_DECODE").is_some_and(|v| v == "1") {
-                    512 << 20
-                } else {
-                    u64::MAX
-                },
-            )),
+            decoded_ibs: RwLock::new(DecodedCache::new(decoded_cache::BUDGET)),
             validated_ibs: RwLock::new(HashMap::new()),
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
             compactions: Mutex::new(HashMap::new()),
@@ -8071,7 +8073,7 @@ impl HwRtManager {
         let key = (ib_va & !3, icount, flip_winding);
         let epoch = {
             let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = cache.get(&key) {
+            if let Some(entry) = cache.get(&key, now_ms()) {
                 list.keep(&entry.buffer);
                 return Ok((entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone()));
             }
@@ -8099,7 +8101,8 @@ impl HwRtManager {
         let entry = Arc::new(DecodedIb { buffer, gpu_va, icount: decoded.icount, max_index: decoded.max_index });
         list.keep(&entry.buffer);
         let ret = (entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone());
-        self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).insert(epoch, key, entry, width.next_multiple_of(64 << 10));
+        let evicted = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).insert(epoch, key, entry, width.next_multiple_of(64 << 10), now_ms());
+        drop(evicted);
         STATS[9].fetch_add(1, Ordering::Relaxed);
         Ok(ret)
     }
@@ -9787,7 +9790,8 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
             );
         }
     }
-    mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).forget(lo, hi);
+    let evicted = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).forget(lo, hi);
+    drop(evicted);
     mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner()).retain(|&(ib, ..), _| !inside(ib));
     if removed > 0 {
         STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
