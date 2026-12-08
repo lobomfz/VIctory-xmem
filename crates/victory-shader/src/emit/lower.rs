@@ -486,6 +486,9 @@ fn lower_mode(
     loop_probe: bool,
     fault_tag: Option<u32>,
 ) -> Result<Lowered, ShaderError> {
+    if SAMPLE_COVERAGE.get() && (parts.native.stage != HwStage::Ps || early_depth || pages || ray_probe || sick || loop_probe || fault_tag.is_some()) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "sample coverage with incompatible stage or instrumentation" });
+    }
     let idx = LowerIndex::build(parts);
     let mut bad = HashMap::new();
     loop {
@@ -2291,6 +2294,19 @@ pub(super) fn with_quad_mask<R>(translate: impl FnOnce() -> R) -> R {
 }
 
 thread_local! {
+    static SAMPLE_COVERAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn with_sample_coverage<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { SAMPLE_COVERAGE.set(self.0); }
+    }
+    let _restore = Restore(SAMPLE_COVERAGE.replace(true));
+    f()
+}
+
+thread_local! {
     /// Whether a mask operation on numbers read as data is the number it
     /// computes ([`with_mask_ops_on_numbers`]).
     static MASK_OPS_ON_NUMBERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3582,6 +3598,32 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
+    fn sample_coverage(&mut self) -> Result<V, Stop> {
+        if self.x.native.used.iter().any(|u| u.kind == ResourceType::Uav)
+            || self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                let name = i.name();
+                name.is_empty() || name.contains("store") || name.contains("atomic")
+            })
+            || self.s.flags & flags::EARLY_DEPTH_STENCIL != 0
+            || self.s.outputs.iter().any(|e| matches!(e.kind, 14 | 17..=20))
+            || self.s.inputs.iter().any(|e| e.kind == 12 || matches!(e.interp, 3 | 5 | 6 | 7))
+            || !self.x.io.interps.is_empty()
+            || self.x.io.inputs.iter().any(|(_,input)| matches!(input, Input::SampleCoverage | Input::Barycentric { .. }))
+            || self.exports.values().any(|e| e.target == Target::Depth)
+        {
+            return Err(unsupported(0, "sample coverage with incompatible shader behavior"));
+        }
+        let position = self.s.inputs.iter().position(|e| e.kind == 3 && e.row.is_some() && e.col == 0 && e.cols >= 2)
+            .ok_or_else(|| unsupported(0, "sample coverage requires linked pixel position"))?;
+        self.s.outputs.push(SigElement {
+            name: "SV_Coverage".into(), index: 0, kind: 14, comp: 5, interp: 0,
+            row: None, col: 0, cols: 1, usage: 1, half: false,
+        });
+        let low = self.host_word(RootType::Other(super::shader::USER_PIXEL_SAMPLES), 0, 0);
+        let high = self.host_word(RootType::Other(super::shader::USER_PIXEL_SAMPLES), 0, 1);
+        Ok(self.s.quad_sample_field(self.s.entry, position, low, high))
+    }
+
     fn run(mut self, counted: bool, exits: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
@@ -3665,6 +3707,9 @@ impl<'a> Lower<'a> {
             let entry = self.s.entry;
             self.s.kill_by_quad_mask(entry, position, mask);
         }
+        let sample_coverage = if SAMPLE_COVERAGE.get() {
+            Some(self.sample_coverage()?)
+        } else { None };
         if self.loop_probe {
             self.loop_probe_count(super::loop_probe::STARTED);
         }
@@ -3732,9 +3777,12 @@ impl<'a> Lower<'a> {
                 self.lds_meeting();
             }
             self.tail[b] = Some(self.cur);
-            self.exit(b)?;
+            self.exit(b, sample_coverage)?;
         }
         self.fill_phis()?;
+        if sample_coverage.is_some() && (self.s.flags & flags::WAVE_OPS != 0 || !self.s.root_uavs.is_empty() || self.abort.is_some()) {
+            return Err(unsupported(0, "sample coverage with wave, UAV or abort behavior"));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -19246,7 +19294,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn exit(&mut self, b: usize) -> Result<(), Stop> {
+    fn exit(&mut self, b: usize, sample_coverage: Option<V>) -> Result<(), Stop> {
         let offset = self.x.p.blocks[b]
             .insts
             .last()
@@ -19393,6 +19441,12 @@ impl<'a> Lower<'a> {
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
         let _ = Exit::End;
+        if matches!(&term, Term::Ret) && let Some(mask) = sample_coverage {
+            let id = self.s.m.i32((self.s.outputs.len() - 1) as u32);
+            let row = self.s.m.i32(0);
+            let col = self.s.m.i8(0);
+            self.s.op(self.cur, "storeOutput.i32", Attr::NoUnwind, self.s.t.void, 5, &[id, row, col, mask]);
+        }
         self.s.m.terminate(self.cur, term);
         Ok(())
     }
