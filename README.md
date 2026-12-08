@@ -616,7 +616,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_FIDELITYFX_FRAMEGEN_DEBUG=<flags>` | Frame generation's debug flags; the log counts replaced and missing inputs |
 | `VICTORY_PRESENT_TIMING=1` | Logs each present: time in Present, generated frames, display timestamps |
 | `VICTORY_FSR_HOST=1` | Without `VICTORY_FSR`: PC FSR 4 serves the title's own upscaling at its own sizes, on any profile |
-| `VICTORY_UI_PLANE=3840x2160` | The interface on a 4K plane of its own over the scene, with FSR too. **Set it whenever frame generation is on**: without it the interface glitches. At `VICTORY_OUTPUT=1920x1080` without FSR a split plane is on by default (`VICTORY_UI_PLANE=0` for none) |
+| `VICTORY_UI_PLANE=3840x2160` | The interface on a 4K plane of its own over the scene, with FSR too. **Set it whenever frame generation is on**: without it the interface glitches. Regular Series X play at `2560x1440` defaults to the 4K plane to keep map selections aligned (#887), including with FSR. Fixed benchmark profiles retain their previous defaults. At `1920x1080` without FSR a split plane is on by default. `VICTORY_UI_PLANE=0` opts out. |
 | `VICTORY_PILLARBOX=1` | With `VICTORY_FULLSCREEN=1`: black bars on a screen that is not 16:9 |
 | `VICTORY_HDR=1` | HDR10 output: the game is told the display is HDR (`VICTORY_HDR_NITS`, 1000, is the peak brightness it is told) and presents PQ/BT.2020. Needs an HDR display and a surface that presents HDR (e.g. `gamescope --hdr-enabled`); without one the log says so and the frame goes out as SDR. Off by default; not tried on the test machine |
 | `VICTORY_KBM_PC=1` | PC-style keyboard and mouse layout (`VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y=1`); see [docs/CONTROLS.md](docs/CONTROLS.md) |
