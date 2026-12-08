@@ -1502,6 +1502,10 @@ impl State {
             (1u32 << p.samples) - 1
         };
         let fields = [0, 1, 2, 3].map(|i| ((mask >> (16 * i)) as u32) & all);
+        // Preserve the original whole-quad fast path before MSAA specialization.
+        if fields.iter().all(|&f| f == p.sample_mask & all) {
+            return Quad::Whole;
+        }
         if matches!(p.samples, 2 | 4 | 8) && !p.mesh && !p.rects {
             let effective = fields.map(|f| f & p.sample_mask);
             if effective.iter().all(|&f| f == p.sample_mask & all) {
@@ -1510,9 +1514,6 @@ impl State {
             if effective.iter().all(|&f| f == effective[0]) {
                 return Quad::Uniform(effective[0]);
             }
-        }
-        if fields.iter().all(|&f| f == p.sample_mask & all) {
-            return Quad::Whole;
         }
         let pixels = fields
             .iter()
