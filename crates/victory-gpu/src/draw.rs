@@ -7891,3 +7891,11 @@ fn builder_burst(nanos: u64) {
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
 }
+
+#[cfg(test)]
+pub(crate) fn b9_select_static_mask_for_test<'a>(this: This, mask: u64, p: &'a HostPipeline) -> &'a HostPipeline {
+    let mut state = State::default();
+    state.pipeline = this as usize;
+    state.set_quad_mask(mask);
+    state.quad_pipeline(p)
+}

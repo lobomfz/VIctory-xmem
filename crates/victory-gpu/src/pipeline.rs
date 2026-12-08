@@ -1310,3 +1310,37 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+pub(crate) fn b9_with_sample_pipeline(
+    shaders: Vec<Arc<Shader>>,
+    graphics: &host::GraphicsState,
+    f: impl FnOnce(This, &host::HostPipeline),
+) {
+    // Fixture owns no vertex input semantics; retain all ordinary raster state.
+    assert!(graphics.inputs.is_empty() && graphics.names.is_empty());
+    let g = host::GraphicsState {
+        blend: graphics.blend, sample_mask: graphics.sample_mask,
+        rasterizer: graphics.rasterizer, depth: graphics.depth,
+        depth_bounds: graphics.depth_bounds, inputs: Vec::new(), names: Vec::new(),
+        strip_cut: graphics.strip_cut, topology: graphics.topology,
+        targets: graphics.targets, depth_format: graphics.depth_format, samples: graphics.samples,
+    };
+    let p = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS), packet: [0; 8],
+        host: Arc::new(make::Pending::new(shaders.clone(), Some(Box::new(g)))),
+        quad: OnceLock::new(), sample_masks: OnceLock::new(), builder: false,
+        native: None, shaders, bound: std::sync::atomic::AtomicBool::new(false),
+    });
+    let this = std::ptr::from_ref(p.as_ref()).cast_mut().cast();
+    assert!(make::now(&p.host));
+    let ordinary = host_pipeline(this).expect("base pipeline");
+    f(this, ordinary);
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn b9_prewarm_static_sample(this: This, mask: u32) {
+    let _ = static_sample_pipeline(this, mask);
+    let p = pipeline(this);
+    assert!(make::now(p.sample_masks.get().unwrap()[mask as usize].get().unwrap()));
+}
