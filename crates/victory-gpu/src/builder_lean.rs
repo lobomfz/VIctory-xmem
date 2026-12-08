@@ -31,7 +31,9 @@
 //! kept or skipped, never single stages, and a kept stage reads only what a
 //! kept one wrote ([`Lean::real`]).
 
-use std::collections::HashSet;
+#[cfg(test)]
+use std::collections::BTreeSet;
+use crate::hwrt::lean_real::LeanReal;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -108,7 +110,7 @@ enum Verdict {
 /// as the title's calls came.
 #[derive(Default)]
 struct Lean {
-    real: HashSet<u64>,
+    real: LeanReal,
 }
 
 impl Lean {
@@ -154,6 +156,11 @@ impl Lean {
         (runs, lost)
     }
 
+    /// Forget real builder outputs when their title allocation is freed.
+    fn forget(&mut self, lo: u64, hi: u64) -> usize {
+        self.real.forget(lo, hi)
+    }
+
     /// A copy of the structure at `src` to `dest`: kept if the source is
     /// real, and then the destination is.
     fn copy(&mut self, dest: u64, src: u64) -> bool {
@@ -180,22 +187,44 @@ fn with<R>(f: impl FnOnce(&mut Lean) -> R) -> R {
 /// 10 dispatches that read title memory by address with the switch on
 /// ([`walked`]).
 static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static FREED_REAL: AtomicU64 = AtomicU64::new(0);
+
+/// The title frees memory before any subsequent builder decision can use it.
+pub(crate) fn title_memory_freed(lo: u64, hi: u64) {
+    if !on() || lo >= hi { return; }
+    let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lean) = lean.as_mut() {
+        FREED_REAL.fetch_add(lean.forget(lo, hi) as u64, Ordering::Relaxed);
+    }
+}
 
 fn count(i: usize, n: u64) {
     COUNTS[i].fetch_add(n, Ordering::Relaxed);
+}
+
+// Runs partition requests in order. Count each skipped request once,
+// rather than searching every run and issuing an atomic per request.
+fn plan_counts(requests: &[Request], runs: &[Run]) -> [u64; 4] {
+    let mut counts = [0; 4];
+    for run in runs {
+        if run.keep {
+            counts[0] += run.len as u64;
+        } else {
+            for r in &requests[run.start..run.start + run.len] {
+                counts[if r.is_tlas { 3 } else if r.is_update { 2 } else { 1 }] += 1;
+            }
+        }
+    }
+    counts
 }
 
 /// The build requests of one tapped call, in the title's order: the runs
 /// to give the title's export, kept or between [`skipping`]'s marks.
 pub fn plan(requests: &[Request]) -> Vec<Run> {
     let (runs, lost) = with(|l| l.plan(requests));
-    let kept: usize = runs.iter().filter(|r| r.keep).map(|r| r.len).sum();
-    count(0, kept as u64);
-    for (i, r) in requests.iter().enumerate() {
-        if runs.iter().any(|run| run.keep && (run.start..run.start + run.len).contains(&i)) {
-            continue;
-        }
-        count(if r.is_tlas { 3 } else if r.is_update { 2 } else { 1 }, 1);
+    let counts = plan_counts(requests, &runs);
+    for (i, n) in counts.into_iter().enumerate() {
+        if n != 0 { count(i, n); }
     }
     if runs.len() > 1 {
         count(9, 1);
@@ -260,6 +289,7 @@ pub(crate) fn report(frames: f64) {
     let c = |i: usize| COUNTS[i].load(Ordering::Relaxed);
     let dropped = COUNTS[8].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0);
     let real = with(|l| l.real.len());
+    tracing::info!(freed_real = FREED_REAL.load(Ordering::Relaxed), "lean builder: real structures invalidated by title frees");
     tracing::info!(
         "lean builder: requests kept {} (they ask a size), skipped builds {} / updates {} / top-level {} / \
          rehydrates {}, copies kept {} / skipped {}, lost {} (a bug if not 0), dispatches that read title memory \
@@ -310,6 +340,86 @@ mod tests {
     }
 
     #[test]
+    fn lean_plan_counts_match_original() {
+        for n in [0,1,16,257,4096] {
+            let requests:Vec<_>=(0..n).map(|i| match i%4 {
+                0=>blas(256+i as u64*256,true),
+                1=>tlas(256+i as u64*256,false),
+                2=>update(256+i as u64*256,0,false),
+                _=>blas(256+i as u64*256,false),
+            }).collect();
+            let (runs,_)=Lean::default().plan(&requests);
+            let mut expected=[0u64;4];
+            for (i,r) in requests.iter().enumerate() {
+                let k=if runs.iter().any(|run|run.keep&&(run.start..run.start+run.len).contains(&i)) {0}
+                    else if r.is_tlas {3} else if r.is_update {2} else {1};
+                expected[k]+=1;
+            }
+            assert_eq!(plan_counts(&requests,&runs),expected);
+        }
+    }
+
+    #[test]
+    #[ignore="paired lean plan benchmark"]
+    fn lean_plan_accounting_bench() {
+        use std::{hint::black_box,time::Instant};
+        for (scenario,n) in [("single",1),("uniform",128),("alternating",128),("long_alternating",2048)] {
+            let requests:Vec<_>=(0..n).map(|i|blas(256+i as u64*256,scenario=="uniform"||i%2==0)).collect();
+            let (runs,_)=Lean::default().plan(&requests);
+            let original=||{
+                let mut counts=[0u64;4];
+                for (i,r) in requests.iter().enumerate() {
+                    let k=if runs.iter().any(|run|run.keep&&(run.start..run.start+run.len).contains(&i)) {0}
+                        else if r.is_tlas {3} else if r.is_update {2} else {1};
+                    counts[k]+=1;
+                }
+                counts
+            };
+            assert_eq!(original(),plan_counts(&requests,&runs));
+            let iterations=if n>1024 {32} else {4096};
+            for block in 0..8 {
+                for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let start=Instant::now();
+                    for _ in 0..iterations {
+                        if new {black_box(plan_counts(black_box(&requests),black_box(&runs)));}
+                        else {black_box(original());}
+                    }
+                    println!("lean_plan_counts,{scenario},{block},{new},{}",start.elapsed().as_nanos());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn freed_real_structures_are_not_used_as_builder_sources() {
+        let mut l = Lean::default();
+        l.plan(&[blas(0x100, true), blas(0x200, true), blas(0x300, true)]);
+        assert_eq!(l.forget(0x100, 0x300), 2);
+        assert!(!l.copy(0x400, 0x100));
+        assert!(l.copy(0x500, 0x300));
+        assert_eq!(l.plan(&[update(0x200, 0x200, true)]).1, 1);
+        assert_eq!(l.plan(&[blas(0x200, true)]).1, 0);
+        assert!(l.copy(0x600, 0x200));
+        assert_eq!(l.forget(0x200, 0x200), 0);
+        assert!(l.real.contains(&0x200));
+    }
+
+    #[test]
+    fn repeated_streaming_laps_reclaim_lean_addresses() {
+        let mut l = Lean::default();
+        for lap in 0..8u64 {
+            let lo = 0x10000 + lap * 4096 * 256;
+            let hi = lo + 4096 * 256;
+            for va in (lo..hi).step_by(256) {
+                assert_eq!(l.build(blas(va, true)), Verdict::Keep);
+            }
+            assert_eq!(l.real.len(), 4096);
+            assert_eq!(l.forget(lo, hi), 4096);
+            assert!(l.real.is_empty());
+        }
+    }
+
+    #[test]
     fn a_request_is_read_from_the_titles_description() {
         // SAFETY: plain data.
         let mut d: XboxBuildDesc = unsafe { std::mem::zeroed() };
@@ -352,7 +462,7 @@ mod tests {
         );
         // Every request is in one run, once.
         assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), batch.len());
-        assert_eq!(l.real, HashSet::from([0x200, 0x300, 0x600]));
+        assert_eq!(l.real.snapshot(), BTreeSet::from([0x200, 0x300, 0x600]));
         // A call that asks nothing is one skipped run; an empty one, none.
         assert_eq!(l.plan(&[blas(0x700, false), tlas(0x800, false)]).0, [Run { start: 0, len: 2, keep: false }]);
         assert_eq!(l.plan(&[]).0, []);
@@ -403,6 +513,6 @@ mod tests {
         let (runs, lost) = l.plan(&[blas(0x400, true), update(0x400, 0x400, true), update(0x500, 0x400, true)]);
         assert_eq!(lost, 0);
         assert_eq!(runs, [Run { start: 0, len: 3, keep: true }]);
-        assert_eq!(l.real, HashSet::from([0x400, 0x500]));
+        assert_eq!(l.real.snapshot(), BTreeSet::from([0x400, 0x500]));
     }
 }
