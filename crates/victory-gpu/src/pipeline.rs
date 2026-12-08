@@ -65,6 +65,9 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Full immutable container identity, already computed by interning.
+    #[cfg(windows)]
+    digest: [u8;32],
     #[cfg(windows)]
     pub(crate) material_fields: Option<&'static [u32]>,
     container: Vec<u8>,
@@ -129,6 +132,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                #[cfg(windows)]
+                digest: *full.as_bytes(),
                 #[cfg(windows)]
                 material_fields: (stage == "pixel")
                     .then(|| crate::material_demand::fields(&full.to_hex()[..16]))
@@ -276,6 +281,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     Some(Arc::new(Shader {
         stage: "pixel",
         hash: format!("{}-quad-mask", first.hash),
+        digest: *blake3::hash(&[]).as_bytes(),
         material_fields: None,
         container: Vec::new(),
         ambient: None,
