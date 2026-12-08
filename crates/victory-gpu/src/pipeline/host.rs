@@ -2232,7 +2232,13 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
             assert!(!std::ptr::eq(p, ordinary));
             assert_eq!(p.sample_mask & all, static_mask);
             let (param, dwords) = p.stages[1].user_data.expect("coverage root");
-            assert_eq!(dwords, 2);
+            assert_eq!(dwords, 4); // root constants are padded to four dwords
+            let words = &p.stages[1].translated().host.user_data;
+            assert_eq!(words.len(), 2);
+            for (i,word) in words.iter().enumerate() {
+                assert_eq!(word.root, victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_SAMPLES));
+                assert_eq!((word.index, word.dword), (i as u32, i as u32));
+            }
             let list = host.new_list().unwrap();
             let rtv = host.rtv(Some(&color), None);
             let vp = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 4.0, Height: 4.0, MinDepth: 0.0, MaxDepth: 1.0 };
@@ -2244,8 +2250,9 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
                 list.list.RSSetScissorRects(&[rect]);
                 list.list.SetGraphicsRootSignature(&p.root);
                 list.list.SetPipelineState(&p.pso);
-                for dword in 0..2 {
-                    list.list.SetGraphicsRoot32BitConstant(param, crate::draw::b9_coverage_word_for_test(mask, dword), dword);
+                for dword in 0..dwords {
+                    let value = if dword < 2 { crate::draw::b9_coverage_word_for_test(mask, dword) } else { 0 };
+                    list.list.SetGraphicsRoot32BitConstant(param, value, dword);
                 }
                 list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 list.list.DrawInstanced(3, 1, 0, 0);
