@@ -88,6 +88,8 @@ use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::This;
 
 pub(crate) mod lean_real;
+mod decoded_cache;
+use decoded_cache::DecodedCache;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
 /// `XboxBvhBuilder` calls are tapped (`victory-hle`'s `xboxbvh`) and become
@@ -5372,7 +5374,7 @@ struct HwRtManager {
     /// Decoded title meshlet indices (`(ib, icount, flip)`): a skinned BLAS
     /// is built again every frame from the same ones. (Before, the vertex
     /// count was part of the key: the decoding no longer depends on it.)
-    decoded_ibs: RwLock<HashMap<(u64, u32, bool), Arc<DecodedIb>>>,
+    decoded_ibs: RwLock<DecodedCache<Arc<DecodedIb>>>,
     /// The largest index of a title index buffer seen (a hint only for
     /// widening the vertex view: the indices a build reads are copied on
     /// the card against the count given, and what that changes is counted
@@ -5566,6 +5568,11 @@ pub(crate) fn report_line(frames: f64) {
         tracing::error!("hardware RT: no DXR 1.1 manager (the card lacks tier 1.1, or it failed to start)");
         return;
     };
+    if std::env::var_os("VICTORY_HW_RT_BOUNDED_DECODE").is_some_and(|v| v == "1") {
+        let (entries, cache_charge, evictions, bypasses) =
+            mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).stats();
+        tracing::info!(entries, cache_charge, evictions, bypasses, "hardware RT bounded decoded upload ownership");
+    }
     let (blas, tlas) = {
         let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
         map.values()
@@ -6510,7 +6517,13 @@ impl HwRtManager {
             registry: RwLock::new(HashMap::new()),
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
-            decoded_ibs: RwLock::new(HashMap::new()),
+            decoded_ibs: RwLock::new(DecodedCache::new(
+                if std::env::var_os("VICTORY_HW_RT_BOUNDED_DECODE").is_some_and(|v| v == "1") {
+                    512 << 20
+                } else {
+                    u64::MAX
+                },
+            )),
             validated_ibs: RwLock::new(HashMap::new()),
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
             compactions: Mutex::new(HashMap::new()),
@@ -8056,10 +8069,14 @@ impl HwRtManager {
         flip_winding: bool,
     ) -> Result<(u64, u32, u32, ID3D12Resource), &'static str> {
         let key = (ib_va & !3, icount, flip_winding);
-        if let Some(entry) = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            list.keep(&entry.buffer);
-            return Ok((entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone()));
-        }
+        let epoch = {
+            let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(&key) {
+                list.keep(&entry.buffer);
+                return Ok((entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone()));
+            }
+            cache.epoch()
+        };
         let mut bytes = Vec::new();
         let decoded = decode_title_meshlet_ib(ib_va, icount, flip_winding, &mut bytes)?;
         STATS[15].fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -8071,6 +8088,10 @@ impl HwRtManager {
         let gpu_va = unsafe {
             let mut ptr = std::ptr::null_mut();
             buffer.Map(0, None, Some(&mut ptr)).map_err(|_| NO_MEMORY)?;
+            if ptr.is_null() {
+                buffer.Unmap(0, None);
+                return Err(NO_MEMORY);
+            }
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
             buffer.Unmap(0, None);
             buffer.GetGPUVirtualAddress()
@@ -8078,7 +8099,7 @@ impl HwRtManager {
         let entry = Arc::new(DecodedIb { buffer, gpu_va, icount: decoded.icount, max_index: decoded.max_index });
         list.keep(&entry.buffer);
         let ret = (entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone());
-        self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
+        self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).insert(epoch, key, entry, width.next_multiple_of(64 << 10));
         STATS[9].fetch_add(1, Ordering::Relaxed);
         Ok(ret)
     }
@@ -9766,7 +9787,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
             );
         }
     }
-    mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).retain(|&(ib, ..), _| !inside(ib));
+    mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).forget(lo, hi);
     mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner()).retain(|&(ib, ..), _| !inside(ib));
     if removed > 0 {
         STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
