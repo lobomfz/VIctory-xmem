@@ -1480,6 +1480,7 @@ impl State {
     }
 
     /// Classifies the active quad sample mask against `p`'s sample count and mask.
+    #[inline(always)]
     fn quad_class(&mut self, p: &HostPipeline) -> Quad {
         let Some(mask) = self.quad_mask else {
             return Quad::Whole;
@@ -1495,17 +1496,24 @@ impl State {
         class
     }
 
+    #[inline(always)]
     fn quad_class_of(mask: u64, p: &HostPipeline) -> Quad {
         let all = if p.samples >= 16 {
             0xffff
         } else {
             (1u32 << p.samples) - 1
         };
-        let fields = [0, 1, 2, 3].map(|i| ((mask >> (16 * i)) as u32) & all);
-        // Preserve the original whole-quad fast path before MSAA specialization.
-        if fields.iter().all(|&f| f == p.sample_mask & all) {
+        const REPEAT: u64 = 0x0001_0001_0001_0001;
+        if mask & (u64::from(all) * REPEAT) == u64::from(p.sample_mask & all) * REPEAT {
             return Quad::Whole;
         }
+        Self::quad_partial_class(mask, p, all)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn quad_partial_class(mask: u64, p: &HostPipeline, all: u32) -> Quad {
+        let fields = [0, 1, 2, 3].map(|i| ((mask >> (16 * i)) as u32) & all);
         if matches!(p.samples, 2 | 4 | 8) && !p.mesh && !p.rects {
             let effective = fields.map(|f| f & p.sample_mask);
             if effective.iter().all(|&f| f == p.sample_mask & all) {
@@ -1545,11 +1553,22 @@ impl State {
     /// mask omits pixels of the 2x2 quad (setting `self.quad_bits` for
     /// `USER_QUAD_MASK`), or falls back to `p` while the variant compiles or if
     /// `VICTORY_QUAD_MASK=0`.
+    #[inline(always)]
     fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
-        if !quad_mask_on() {
+        if !quad_mask_on() || self.quad_mask.is_none() {
             return p;
         }
-        let pixels = match self.quad_class(p) {
+        let class = self.quad_class(p);
+        if class == Quad::Whole {
+            return p;
+        }
+        self.quad_partial_pipeline(p, class)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn quad_partial_pipeline<'p>(&mut self, p: &'p HostPipeline, class: Quad) -> &'p HostPipeline {
+        let pixels = match class {
             Quad::Whole => return p,
             Quad::Pixels(pixels) => {
                 if matches!(p.samples, 1 | 2 | 4 | 8) && !p.mesh && !p.rects {
