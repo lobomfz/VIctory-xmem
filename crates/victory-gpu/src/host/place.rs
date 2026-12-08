@@ -780,3 +780,66 @@ mod tests {
         drop((card, pc));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn batch12_copy_barrier_sync_access_exact() {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    let host = host().expect("native D3D12 host");
+    assert!(enhanced_barriers(host) && crate::waits::precise());
+    let pass = compute_copy_pass(host).expect("compute producer");
+    for bytes in [4096u64,16384,32768] {
+        let expected:Vec<u8> = (0..bytes).map(|i| (i.wrapping_mul(17) ^ (i>>7) ^ 0xA5) as u8).collect();
+        for (case,ran,dirty,compute) in [
+            ("copy",crate::waits::COPIES,crate::waits::COPIES,false),
+            ("compute",crate::waits::COMPUTE,crate::waits::COMPUTE,true),
+            ("conservative-draw-mask",crate::waits::DRAWS|crate::waits::COMPUTE,crate::waits::COMPUTE,true),
+        ] {
+            let list=host.new_list().unwrap();
+            assert!(list.list.cast::<ID3D12GraphicsCommandList7>().is_ok());
+            let (upload,ptr)=list.upload(host,bytes).expect("source upload");
+            let source=host.uav_buffer(bytes).expect("producer destination");
+            let dest=host.uav_buffer(bytes).expect("copy destination");
+            let mut readback:Option<ID3D12Resource>=None;
+            unsafe {
+                std::ptr::copy_nonoverlapping(expected.as_ptr(),ptr,bytes as usize);
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_READBACK,..Default::default()},
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:bytes,Height:1,
+                        DepthOrArraySize:1,MipLevels:1,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+                        Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,..Default::default()
+                    },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut readback).unwrap();
+                if compute {
+                    list.list.SetComputeRootSignature(&pass.root);
+                    list.list.SetPipelineState(&pass.pso);
+                    list.list.SetComputeRootShaderResourceView(0,upload.GetGPUVirtualAddress());
+                    list.list.SetComputeRootUnorderedAccessView(1,source.GetGPUVirtualAddress());
+                    let dwords=(bytes/4) as u32;
+                    let args=[0u32,0,dwords];
+                    list.list.SetComputeRoot32BitConstants(2,3,args.as_ptr().cast(),0);
+                    list.list.Dispatch(((dwords>>2)+1).div_ceil(64),1,1);
+                } else {
+                    list.list.CopyBufferRegion(&source,0,&upload,0,bytes);
+                }
+                wait_before_copy(host,&list.list,ran,dirty,&source,Some(&dest));
+                list.list.CopyBufferRegion(&dest,0,&source,0,bytes);
+                wait_after_copy(host,&list.list,&dest);
+                list.list.CopyBufferRegion(readback.as_ref().unwrap(),0,&dest,0,bytes);
+            }
+            list.close();
+            host.execute(&[&list]);
+            let readback=readback.unwrap();
+            unsafe {
+                host.device.GetDeviceRemovedReason().unwrap();
+                let mut ptr=std::ptr::null_mut();
+                readback.Map(0,None,Some(&mut ptr)).unwrap();
+                assert!(!ptr.is_null());
+                assert_eq!(std::slice::from_raw_parts(ptr.cast::<u8>(),bytes as usize),expected.as_slice(),"{case} {bytes}");
+                readback.Unmap(0,None);
+            }
+            println!("BATCH12_BARRIER_EXACT case={case} bytes={bytes}");
+        }
+    }
+}
