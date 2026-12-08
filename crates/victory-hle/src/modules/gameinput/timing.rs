@@ -26,7 +26,7 @@ pub(super) struct Probe {
 }
 
 impl Probe {
-    pub(super) fn poll(&mut self, start: u64, sampled: u64, published: u64, finished: u64) {
+    pub(super) fn publish(&mut self, start: u64, sampled: u64, published: u64) {
         let w = &mut self.window;
         w.polls += 1;
         if let Some(last) = self.last_poll.replace(start) {
@@ -35,7 +35,10 @@ impl Probe {
         self.last_publish = Some(published);
         w.max_source_us = w.max_source_us.max(sampled.saturating_sub(start));
         w.max_publish_us = w.max_publish_us.max(published.saturating_sub(sampled));
-        w.max_callback_us = w.max_callback_us.max(finished.saturating_sub(published));
+    }
+
+    pub(super) fn callback(&mut self, elapsed: u64) {
+        self.window.max_callback_us = self.window.max_callback_us.max(elapsed);
     }
 
     pub(super) fn current(&mut self, start: u64, acquired: u64) {
@@ -85,8 +88,10 @@ mod tests {
     #[test]
     fn distinguishes_source_lock_callback_and_history_delays() {
         let mut probe = Probe::default();
-        probe.poll(10, 30, 70, 150);
-        probe.poll(210, 230, 270, 350);
+        probe.publish(10, 30, 70);
+        probe.callback(80);
+        probe.publish(210, 230, 270);
+        probe.callback(80);
         probe.current(280, 300);
         probe.current(510, 560);
         probe.next(7);
@@ -106,7 +111,7 @@ mod tests {
     #[test]
     fn concurrent_read_completions_do_not_underflow_or_rewind_clock() {
         let mut probe = Probe::default();
-        probe.poll(100, 120, 140, 150);
+        probe.publish(100, 120, 140);
         probe.current(200, 220);
         probe.current(130, 180);
         probe.current(250, 260);
@@ -121,7 +126,7 @@ mod tests {
         let mut probe = Probe::default();
         for n in 0..125 {
             let at = n * 8_000;
-            probe.poll(at, at + 100, at + 200, at + 300);
+            probe.publish(at, at + 100, at + 200);
             probe.current(at + 400, at + 500);
         }
         let w = probe.report(1_000_000).unwrap();
