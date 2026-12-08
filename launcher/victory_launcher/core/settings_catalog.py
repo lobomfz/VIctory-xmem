@@ -322,10 +322,10 @@ _CURATED: dict[str, SettingMeta] = {
             "Set to On (3840×2160) when playing below 4K (1440p, 1080p with FSR, 720p) so menus "
             "and HUD scale properly, and whenever Frame Generation is enabled."
         ),
-        default_label="Default (Off — only 1080p without FSR; pick On below 4K)",
+        default_label="Default (Auto at 1440p play and 1080p without FSR)",
         choice_labels={
             "3840x2160": "On (3840×2160) — Separate 4K HUD layer (recommended below 4K & for Frame Gen)",
-            "0": "Force Off — Disable even at 1080p without FSR",
+            "0": "Force Off — Disable automatic UI plane",
         },
     ),
     "VICTORY_FULLSCREEN_RES": SettingMeta(
