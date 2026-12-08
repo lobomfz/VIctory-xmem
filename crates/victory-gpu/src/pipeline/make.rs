@@ -47,6 +47,7 @@ pub(crate) struct Pending {
     /// When `Some`, this is the quad sample mask variant of `base` and reuses
     /// its graphics state.
     base: Option<Arc<Pending>>,
+    static_mask: Option<u32>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -79,6 +80,7 @@ impl Pending {
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             base: None,
+            static_mask: None,
         }
     }
 
@@ -98,7 +100,28 @@ impl Pending {
             key: h.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             base: Some(base.clone()),
+            static_mask: None,
         }
+    }
+
+    pub(super) fn static_mask_of(base: &Arc<Pending>, mask: u32) -> Option<Pending> {
+        let g = base.graphics.as_ref()?;
+        if !matches!(g.samples.Count, 2 | 4 | 8)
+            || g.topology != windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            || base.shaders.iter().any(|s| s.stage == "mesh")
+            || mask & !g.sample_mask != 0
+            || mask >= (1 << g.samples.Count)
+        {
+            return None;
+        }
+        let mut p = Self::quad_of(base);
+        let mut key = blake3::Hasher::new();
+        key.update(b"victory static sample mask ");
+        key.update(base.key.as_bytes());
+        key.update(&mask.to_le_bytes());
+        p.key = key.finalize().to_hex()[..32].to_owned();
+        p.static_mask = Some(mask);
+        Some(p)
     }
 
     pub(crate) fn without_host() -> Pending {
@@ -126,7 +149,9 @@ impl Pending {
                 let began = Instant::now();
                 let made = super::prepared::restoring(&self.key, || match &self.base {
                     None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-                    Some(base) => HostPipeline::new(&self.shaders, base.graphics.as_deref(), true),
+                    Some(base) => HostPipeline::new_with_sample_mask(
+                        &self.shaders, base.graphics.as_deref(), self.static_mask.is_none(), self.static_mask,
+                    ),
                 });
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made

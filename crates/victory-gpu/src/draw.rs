@@ -190,6 +190,8 @@ enum Quad {
     Whole,
     /// 4-bit enable mask (bits 0..3 = TL, TR, BL, BR) when any pixel differs.
     Pixels(u32),
+    /// A uniform effective MSAA mask, represented exactly by a static PSO.
+    Uniform(u32),
 }
 
 /// Enables per-quad pixel discarding (`USER_QUAD_MASK`) for partial
@@ -1500,6 +1502,15 @@ impl State {
             (1u32 << p.samples) - 1
         };
         let fields = [0, 1, 2, 3].map(|i| ((mask >> (16 * i)) as u32) & all);
+        if matches!(p.samples, 2 | 4 | 8) && !p.mesh && !p.rects {
+            let effective = fields.map(|f| f & p.sample_mask);
+            if effective.iter().all(|&f| f == p.sample_mask & all) {
+                return Quad::Whole;
+            }
+            if effective.iter().all(|&f| f == effective[0]) {
+                return Quad::Uniform(effective[0]);
+            }
+        }
         if fields.iter().all(|&f| f == p.sample_mask & all) {
             return Quad::Whole;
         }
@@ -1537,8 +1548,20 @@ impl State {
         if !quad_mask_on() {
             return p;
         }
-        let Quad::Pixels(pixels) = self.quad_class(p) else {
-            return p;
+        let pixels = match self.quad_class(p) {
+            Quad::Whole => return p,
+            Quad::Pixels(pixels) => pixels,
+            Quad::Uniform(mask) => {
+                if let Some(v) = crate::pipeline::static_sample_pipeline(self.pipeline as This, mask) {
+                    if v.rects == p.rects && v.mesh == p.mesh && v.sample_mask == mask {
+                        return v;
+                    }
+                }
+                // Preserve the original quad fallback when the variant is unavailable.
+                let raw = self.quad_mask.unwrap_or(u64::MAX);
+                let all = (1u32 << p.samples) - 1;
+                (0..4).fold(0u32, |bits, i| bits | (u32::from(((raw >> (16*i)) as u32 & all) != 0) << i))
+            }
         };
         match crate::pipeline::quad_pipeline(self.pipeline as This) {
             Some(v) if v.rects == p.rects && v.mesh == p.mesh => {

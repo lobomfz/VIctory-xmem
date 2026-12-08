@@ -554,6 +554,8 @@ struct Pipeline {
     /// Quad sample mask variant of its host pipeline, queued lazily on first use.
     #[cfg(windows)]
     quad: OnceLock<Arc<make::Pending>>,
+    #[cfg(windows)]
+    sample_masks: OnceLock<Box<[OnceLock<Arc<make::Pending>>; 256]>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -625,6 +627,26 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready_nonblocking(p.quad.get_or_init(|| make::shared_quad(base)))
 }
 
+/// Static per-sample PSO variants for uniform effective MSAA masks.
+#[cfg(windows)]
+pub(crate) fn static_sample_pipeline<'a>(this: This, mask: u32) -> Option<&'a host::HostPipeline> {
+    if this.is_null() || mask > 255 {
+        return None;
+    }
+    let p = pipeline(this);
+    let base = if let Some(n) = &p.native {
+        n.made.get()?.1.as_ref().ok()?
+    } else {
+        &p.host
+    };
+    let slot = &p.sample_masks.get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())))[mask as usize];
+    if slot.get().is_none() {
+        let candidate = Arc::new(make::Pending::static_mask_of(base, mask)?);
+        let _ = slot.set(candidate);
+    }
+    make::ready_nonblocking(slot.get()?)
+}
+
 #[cfg(windows)]
 pub(crate) fn host_pipeline_for_dispatch<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
@@ -655,6 +677,7 @@ pub(crate) fn create_native_graphics(
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         quad: OnceLock::new(),
+        sample_masks: OnceLock::new(),
         builder: false,
         native: Some(Box::new(NativeGraphics {
             key,
@@ -878,6 +901,8 @@ fn hand_out(
         #[cfg(windows)]
         quad: OnceLock::new(),
         #[cfg(windows)]
+        sample_masks: OnceLock::new(),
+        #[cfg(windows)]
         builder,
         #[cfg(windows)]
         native: None,
@@ -946,6 +971,7 @@ pub(crate) fn create_probe(key: u64, iid: *const Iid, out: *mut This) -> HRESULT
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         quad: OnceLock::new(),
+        sample_masks: OnceLock::new(),
         builder: false,
         native: None,
         shaders: Vec::new(),

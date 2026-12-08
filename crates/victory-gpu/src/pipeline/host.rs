@@ -602,6 +602,18 @@ impl HostPipeline {
         g: Option<&GraphicsState>,
         quad: bool,
     ) -> Option<HostPipeline> {
+        Self::new_with_sample_mask(shaders, g, quad, None)
+    }
+
+    pub(super) fn new_with_sample_mask(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        static_mask: Option<u32>,
+    ) -> Option<HostPipeline> {
+        if static_mask.is_some() && (quad || g.is_none()) {
+            return None;
+        }
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -908,8 +920,10 @@ impl HostPipeline {
         };
         // Under a quad mask variant, enable all host samples and let the pixel
         // stage's `USER_QUAD_MASK` discard enforce per-quad coverage.
-        let sample_mask = if quad { u32::MAX } else { g.sample_mask };
-        let state = if quad {
+        let sample_mask = static_mask.unwrap_or(if quad { u32::MAX } else { g.sample_mask });
+        let state = if let Some(mask) = static_mask {
+            format!("{} static sample mask {mask:#x}", g.describe())
+        } else if quad {
             format!("{} quad mask", g.describe())
         } else {
             g.describe()
@@ -960,7 +974,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 samples: g.samples.Count.max(1),
-                sample_mask: g.sample_mask,
+                sample_mask: static_mask.unwrap_or(g.sample_mask),
                 state: String::new(),
             });
         }
@@ -1096,7 +1110,7 @@ impl HostPipeline {
             inputs: g.elements(),
             rects: rect_gs.is_some(),
             samples: g.samples.Count.max(1),
-            sample_mask: g.sample_mask,
+            sample_mask: static_mask.unwrap_or(g.sample_mask),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
