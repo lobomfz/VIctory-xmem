@@ -3686,6 +3686,19 @@ pub(crate) fn late_signal(
     Ok(())
 }
 
+pub(crate) fn late_signal_borrowed(fence: crate::object::This, value: u64) -> bool {
+    let mut line = line();
+    if line.line.is_empty() && !line.settling {
+        return false;
+    }
+    line.line.push(Late::Signal(crate::fence::FenceRef::new(fence), value));
+    LATE_SENT[2].fetch_add(1, Ordering::Relaxed);
+    drop(line);
+    LINE_MOVED.notify_one();
+    RELAY_MOVED.notify_one();
+    true
+}
+
 /// A queue stands at `wait`, which memory does not meet now ([`Flight`]):
 /// whether it is met once the flights in the air have run. A flight's
 /// bottom-of-pipe write of a value that meets it says yes without a wait
