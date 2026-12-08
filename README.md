@@ -589,7 +589,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_TEXTURE_KEEP=line` | Idle texture copies are let go by the room line instead of at a fixed 80/86/92 %. Needed with a room line under 80. Off by default |
 | `VICTORY_LATE_MOST=<n>` | Host lists in flight before a submission waits for them (512; 64 to 1024) |
 | `VICTORY_PRESENT_PACE=0` | On by default. Paces each non-framegen `Present` against the prior presented frame's GPU landing (after submitting the current frame's copy list) to prevent back-to-back 2x frame-time combs while keeping the GPU fed |
-| `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
+| `VICTORY_SKIP_BINK=1` | Legacy alias for intro-only skipping (`all` also falls back to intro-only). Broad skipping can crash in-game videos (#358); prefer `VICTORY_SKIP_INTRO=1`. Off by default |
 | `VICTORY_SKIP_INTRO=1` | Skip only the intro movie, straight to the menu (the other movies play) |
 | `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
 | `VICTORY_MESH_ONE_DIM=0` | Indirect mesh records with a zero second or third count run no group, as before (beaches shaded black). By default they run as their first count alone |
