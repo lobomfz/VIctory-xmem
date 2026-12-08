@@ -44,7 +44,7 @@ pub(super) struct DecodedCache<T> {
     stale: u64,
 }
 
-impl<T> MeshletCache<T> {
+impl<T> DecodedCache<T> {
     pub(super) fn new(budget: u64) -> Self {
         Self {
             map: HashMap::new(), budget, bytes: 0, peak: 0,
