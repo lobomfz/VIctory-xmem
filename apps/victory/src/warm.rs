@@ -43,6 +43,19 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
+// The same scope is used when queuing work and checking its completion.
+fn requested_keys<'a>(
+    keys: &'a [String],
+    early: &HashSet<&str>,
+    used: bool,
+) -> Vec<(usize, &'a str)> {
+    keys.iter()
+        .enumerate()
+        .map(|(n, key)| (n, key.as_str()))
+        .filter(|&(_, key)| !used || early.contains(key))
+        .collect()
+}
+
 pub fn run(
     jobs: Option<usize>,
     limit: Option<usize>,
@@ -97,19 +110,21 @@ pub fn run(
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
     // Those earlier runs drew with first, the others in no order (by key).
-    let mut all: Vec<usize> = (0..keys.len())
-        .filter(|&n| {
-            let key = keys[n].as_str();
+    let requested = requested_keys(&keys, &early, used);
+    let mut all: Vec<usize> = requested
+        .iter()
+        .copied()
+        .filter(|&(n, key)| {
             if bad.contains(key) || given_up.contains(key) {
                 return false;
             }
             if let Some(native) = &native {
                 !native.contains(key)
             } else {
-                (again || !done.contains(&(stamp(n).as_str(), key)))
-                    && (!used || early.contains(key))
+                again || !done.contains(&(stamp(n).as_str(), key))
             }
         })
+        .map(|(n, _)| n)
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
@@ -227,9 +242,9 @@ pub fn run(
             .collect();
         let refused_now = std::fs::read_to_string(&refused_file).unwrap_or_default();
         let refused_now = refusals(&refused_now, &revision);
-        let absent: Vec<&str> = keys
+        let absent: Vec<&str> = requested
             .iter()
-            .map(String::as_str)
+            .map(|&(_, key)| key)
             .filter(|k| !durable.contains(*k) && !bad_now.contains(k))
             .collect();
         let missing = absent
@@ -241,13 +256,19 @@ pub fn run(
             "{missing} native pipelines still missing; rerun play to resume"
         );
         println!(
-            "{} of {} native pipelines on disk ({} skipped as bad/hung, {} refused by the host)",
-            keys.iter().filter(|k| durable.contains(k.as_str())).count(),
-            keys.len(),
-            bad_now.len(),
+            "{} of {} {}native pipelines on disk ({} skipped as bad/hung, {} refused by the host)",
+            requested.iter().filter(|&&(_, k)| durable.contains(k)).count(),
+            requested.len(),
+            if used { "requested " } else { "" },
+            if used {
+                requested.iter().filter(|&&(_, k)| bad_now.contains(k)).count()
+            } else {
+                bad_now.len()
+            },
             absent.len() - missing
         );
-        if missing == 0 && limit.is_none() {
+        // A successful partial warm is not proof that the full cache is complete.
+        if !used && missing == 0 && limit.is_none() {
             prune_sets(&dir);
         }
     }
@@ -606,6 +627,26 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::windows::process::CommandExt;
+
+    #[test]
+    fn used_warm_scope_covers_queue_and_native_completion() {
+        let keys = ["unused", "drawn", "cached", "bad", "refused"].map(String::from);
+        let early = HashSet::from(["drawn", "cached", "bad", "refused", "obsolete"]);
+        let durable = HashSet::from(["cached"]);
+        let bad = HashSet::from(["bad"]);
+        let refused = HashSet::from(["refused"]);
+        let requested = requested_keys(&keys, &early, true);
+        assert_eq!(requested, [(1, "drawn"), (2, "cached"), (3, "bad"), (4, "refused")]);
+        let queued: Vec<_> = requested.iter().copied()
+            .filter(|&(_, k)| !durable.contains(k) && !bad.contains(k) && !refused.contains(k))
+            .collect();
+        assert_eq!(queued, [(1, "drawn")]);
+        let durable = HashSet::from(["cached", "drawn"]);
+        assert!(requested.iter().all(|&(_, k)| durable.contains(k) || bad.contains(k) || refused.contains(k)));
+        assert_eq!(requested_keys(&keys, &early, false).len(), keys.len());
+        assert!(requested_keys(&keys, &HashSet::new(), true).is_empty());
+        assert_eq!(requested_keys(&keys, &HashSet::new(), false).len(), keys.len());
+    }
 
     fn fake_child(script: &str, stdout: Stdio) -> Result<Child> {
         let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
