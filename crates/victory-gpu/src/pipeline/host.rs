@@ -1077,6 +1077,8 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
+                #[cfg(test)]
+                eprintln!("B9_HOST_PIPELINE_REFUSED {e:?}");
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                 host.log_messages();
                 return None;
@@ -2002,13 +2004,28 @@ float main(float4 pos : SV_Position, uint sample_id : SV_SampleIndex) : SV_Targe
         g.rasterizer.MultisampleEnable = true.into();
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R32_FLOAT;
-        for samples in [2u32, 4, 8] {
+        for samples in [4u32, 2, 8] {
+        let mut quality = D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS {
+            Format: DXGI_FORMAT_R32_FLOAT, SampleCount: samples,
+            Flags: D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE, NumQualityLevels: 0,
+        };
+        let support = unsafe { device.CheckFeatureSupport(
+            D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+            (&raw mut quality).cast(), size_of_val(&quality) as u32,
+        ) };
+        println!("B9_MSAA_CAPABILITY samples={samples} levels={} status={support:?}", quality.NumQualityLevels);
+        support.expect("MSAA quality query");
+        assert!(quality.NumQualityLevels > 0, "required MSAA count {samples} unsupported by this runner");
         let all = (1u32 << samples) - 1;
         for static_mask in [all, all & 0x55] {
         g.samples = DXGI_SAMPLE_DESC { Count: samples, Quality: 0 };
         g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         g.sample_mask = static_mask;
         let sample_desc = g.samples;
+        println!("B9_MSAA_BASE_CREATE samples={samples} static={static_mask:#x}");
+        let direct = HostPipeline::new(&shaders, Some(&g), false);
+        assert!(direct.is_some(), "ordinary host PSO refused for samples={samples} static={static_mask:#x}");
+        drop(direct);
         super::super::b9_with_sample_pipeline(shaders.to_vec(), &g, |this, ordinary| {
         let make_texture = |samples, flags, state| {
             let mut r: Option<ID3D12Resource> = None;
