@@ -1991,7 +1991,7 @@ float main(float4 pos : SV_Position, uint sample_id : SV_SampleIndex) : SV_Targe
             stage: name, hash: format!("b9-coverage-{name}"), material_fields: None,
             container: Vec::new(), ambient: None, probe: None, bake: false,
             translated: std::sync::OnceLock::from(Some(normal)),
-            quad: std::sync::OnceLock::from(quad),
+            quad: std::sync::OnceLock::from(quad), coverage: std::sync::OnceLock::new(),
         });
         let shaders = [
             stage("vertex", translated(victory_shader::HwStage::Vs, vs, Vec::new()), None),

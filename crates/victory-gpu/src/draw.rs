@@ -1550,7 +1550,16 @@ impl State {
         }
         let pixels = match self.quad_class(p) {
             Quad::Whole => return p,
-            Quad::Pixels(pixels) => pixels,
+            Quad::Pixels(pixels) => {
+                if matches!(p.samples, 1 | 2 | 4 | 8) && !p.mesh && !p.rects {
+                    if let Some(v) = crate::pipeline::sample_coverage_pipeline(self.pipeline as This) {
+                        if !v.rects && !v.mesh && v.sample_mask == p.sample_mask {
+                            return v;
+                        }
+                    }
+                }
+                pixels
+            }
             Quad::Uniform(mask) => {
                 if let Some(v) = crate::pipeline::static_sample_pipeline(self.pipeline as This, mask) {
                     if v.rects == p.rects && v.mesh == p.mesh && v.sample_mask == mask {
@@ -1937,6 +1946,9 @@ impl State {
         // Enabled pixels of the 2x2 quad for the quad sample mask variant.
         if kind == victory_shader::emit::USER_QUAD_MASK {
             return self.quad_bits;
+        }
+        if kind == victory_shader::emit::USER_PIXEL_SAMPLES {
+            return (self.quad_mask.unwrap_or(u64::MAX) >> (32 * (dword & 1))) as u32;
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
@@ -7898,4 +7910,11 @@ pub(crate) fn b9_select_static_mask_for_test<'a>(this: This, mask: u64, p: &'a H
     state.pipeline = this as usize;
     state.set_quad_mask(mask);
     state.quad_pipeline(p)
+}
+
+#[cfg(test)]
+pub(crate) fn b9_coverage_word_for_test(mask: u64, dword: u32) -> u32 {
+    let mut state = State::default();
+    state.set_quad_mask(mask);
+    state.host_word(false, victory_shader::emit::USER_PIXEL_SAMPLES, 0, dword, None)
 }

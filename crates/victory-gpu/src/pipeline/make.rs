@@ -48,6 +48,7 @@ pub(crate) struct Pending {
     /// its graphics state.
     base: Option<Arc<Pending>>,
     static_mask: Option<u32>,
+    coverage: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -81,6 +82,7 @@ impl Pending {
             used: AtomicBool::new(false),
             base: None,
             static_mask: None,
+            coverage: false,
         }
     }
 
@@ -101,6 +103,7 @@ impl Pending {
             used: AtomicBool::new(false),
             base: Some(base.clone()),
             static_mask: None,
+            coverage: false,
         }
     }
 
@@ -122,6 +125,32 @@ impl Pending {
         p.key = key.finalize().to_hex()[..32].to_owned();
         p.static_mask = Some(mask);
         Some(p)
+    }
+
+    pub(super) fn coverage_of(base: &Arc<Pending>) -> Option<Pending> {
+        let g = base.graphics.as_ref()?;
+        if !matches!(g.samples.Count, 1 | 2 | 4 | 8)
+            || g.topology != windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            || g.depth.DepthEnable.as_bool() || g.depth.StencilEnable.as_bool() || g.depth_bounds
+            || g.blend.AlphaToCoverageEnable.as_bool()
+            || !base.shaders.iter().any(|s| s.stage == "pixel")
+            || base.shaders.iter().any(|s| s.stage == "mesh")
+        { return None; }
+        let mut p = Self::quad_of(base);
+        let mut key = blake3::Hasher::new();
+        key.update(b"victory nonuniform sample coverage v1 ");
+        key.update(base.key.as_bytes());
+        p.key = key.finalize().to_hex()[..32].to_owned();
+        p.coverage = true;
+        Some(p)
+    }
+
+    fn make_coverage(&self, base: &Pending) -> Option<HostPipeline> {
+        let mut shaders = self.shaders.clone();
+        let ps = shaders.iter().position(|s| s.stage == "pixel")?;
+        shaders[ps] = super::coverage_shader(&shaders[ps])?;
+        // Keep the original PSO sample mask: hardware intersects it with SV_Coverage.
+        HostPipeline::new(&shaders, base.graphics.as_deref(), false)
     }
 
     pub(crate) fn without_host() -> Pending {
@@ -149,6 +178,7 @@ impl Pending {
                 let began = Instant::now();
                 let made = super::prepared::restoring(&self.key, || match &self.base {
                     None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                    Some(base) if self.coverage => self.make_coverage(base),
                     Some(base) => HostPipeline::new_with_sample_mask(
                         &self.shaders, base.graphics.as_deref(), self.static_mask.is_none(), self.static_mask,
                     ),
