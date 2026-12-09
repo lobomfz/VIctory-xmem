@@ -2867,7 +2867,6 @@ fn quiet(may: bool) -> bool {
 struct Idle {
     order: u64,
     at: usize,
-    bytes: u64,
     piece: Option<crate::pool::Piece>,
 }
 
@@ -3857,14 +3856,13 @@ pub(crate) fn let_go_idle() {
         ) {
             candidates
                 .into_iter()
-                .map(|(at, addr, base, desc, second, used, bytes, piece)| {
+                .map(|(at, addr, base, desc, second, used, _bytes, piece)| {
                     let dead = addr != 0 && backing_gone_raw(addr, &desc, base);
                     Idle {
                         order: (u64::from(!dead) << 33)
                             | (u64::from(second) << 32)
                             | (used & 0xffff_ffff),
                         at,
-                        bytes,
                         piece,
                     }
                 })
