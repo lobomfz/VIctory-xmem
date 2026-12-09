@@ -623,6 +623,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VERBOSE=1` | Wine, vkd3d-proton and DXVK log lines back on (off by default) |
 | `VICTORY_PRESET=<name>` | `potato`, `low`, `medium`, `high` or `ultra`: the settings of `presets/<name>.conf` under those of `run.conf` and the command line |
 | `VICTORY_FIDELITYFX_FRAMEGEN=1` | AMD frame generation on the frames FSR 4 upscales (needs `VICTORY_FSR` and `./setup.sh fsr4` once more for its DLL). Off by default. **Set it together with `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1` and `VICTORY_UI_PLANE=3840x2160`**: see [Frame generation](#frame-generation) |
+| `VICTORY_FIDELITYFX_FRAMEGEN=4` | Optional AMD ML frame generation, direct only. Requires a compatible driver/provider and Proton bridge, `./setup.sh fsr4` and `./setup.sh win11` in the game's prefix. Falls back to analytical 3.x if the ML provider is unavailable. Frames without a matching camera are not generated. |
 | `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1` | With frame generation: frames are generated on our own queue, without AMD's proxy swap chain; the real frame is shown half a frame after the generated one. **Set it whenever frame generation is on**: the proxy costs about a quarter of the rendered frames here |
 | `VICTORY_FIDELITYFX_FRAMEGEN_DEBUG=<flags>` | Frame generation's debug flags; the log counts replaced and missing inputs |
 | `VICTORY_PRESENT_TIMING=1` | Logs each present: time in Present, generated frames, display timestamps |

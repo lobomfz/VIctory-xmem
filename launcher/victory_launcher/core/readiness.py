@@ -1026,7 +1026,7 @@ def inspect_readiness(
     fsr_host_eff, _ = doc.effective_value("VICTORY_FSR_HOST")
     fg_eff, _ = doc.effective_value("VICTORY_FIDELITYFX_FRAMEGEN")
     fsr4_requested = bool(fsr_eff) or fsr_host_eff == "1"
-    framegen_requested = fg_eff == "1"
+    framegen_requested = fg_eff in ("1", "4")
 
     binary = locate_victory_binary(repo, expected_source_id=expected_source_id)
 
