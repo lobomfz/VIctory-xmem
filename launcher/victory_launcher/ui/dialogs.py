@@ -13,6 +13,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk
 
 from victory_launcher.core.cache_status import PipelineCacheFolder, format_bytes
+from victory_launcher.core.launcher_config import host_folder_path
 from victory_launcher.core.recommendations import RecommendationPlan
 from victory_launcher.core.settings_catalog import DisplaySetting, lookup_setting
 from victory_launcher.core.updates import UpdateState, UpdateStatus, diagnostic_update_warning
@@ -45,7 +46,18 @@ def choose_folder(
         except GLib.Error:
             return
         if gfile is not None and (path := gfile.get_path()):
-            on_selected(Path(path))
+            try:
+                selected = host_folder_path(Path(path))
+            except ValueError as exc:
+                warning = Adw.AlertDialog(
+                    heading="Folder path unavailable",
+                    body=f"{exc} Select a folder accessible on the host.",
+                )
+                warning.add_response("close", "Close")
+                warning.set_close_response("close")
+                warning.present(parent)
+                return
+            on_selected(selected)
 
     dialog.select_folder(parent, None, _done)
 

@@ -13,6 +13,30 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+def _is_document_portal_path(path: Path) -> bool:
+    roots = (Path("/run/flatpak/doc"), Path(f"/run/user/{os.getuid()}/doc"))
+    return any(path.is_relative_to(root) for root in roots)
+
+
+def host_folder_path(path: Path) -> Path:
+    """Translate a selected document-portal folder to its original host path.
+
+    The launcher already has host filesystem access; scripts must receive the
+    original path, not a sandbox-specific or session-specific FUSE alias.
+    """
+    if not _is_document_portal_path(path):
+        return path
+    try:
+        # XDG Documents & FUSE exposes the original path as a read-only xattr.
+        raw = os.getxattr(path, "user.document-portal.host-path").rstrip(b"\0")
+        original = Path(os.fsdecode(raw))
+    except (OSError, ValueError) as exc:
+        raise ValueError("Could not resolve the selected folder to a host path.") from exc
+    if b"\0" in raw or not original.is_absolute() or _is_document_portal_path(original):
+        raise ValueError("Could not resolve the selected folder to a host path.")
+    return original
+
+
 def legacy_config_path(home: Path | None = None) -> Path:
     """Return the previous config path used before the rename to Xmemlauncher."""
     base_home = home if home is not None else Path.home()
