@@ -292,8 +292,28 @@ inhibit=()
 if command -v systemd-inhibit >/dev/null && systemd-inhibit --what=sleep:idle true 2>/dev/null; then
   inhibit=(systemd-inhibit --what=sleep:idle --who=VIctory "--why=game running ($mode)")
 fi
-"${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
-  unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+# Steam uses the caller's UID in its overlay socket name. Keep the existing
+# root mapping outside Steam and for system Wine (which can bind-mount a patched server).
+uid_map=-rnm
+case "${STEAM_UID_MAP:-auto}" in
+  auto)
+    if [ "$mode" = play ] && [ -n "${PROTON_DIR:-}" ] &&
+       [ -n "${SteamGameId:-}${SteamOverlayGameId:-}${SteamAppId:-}" ]; then
+      uid_map=-cnm
+    fi
+    ;;
+  0) ;;
+  1)
+    if [ -z "${PROTON_DIR:-}" ]; then
+      echo "STEAM_UID_MAP=1 requires Proton; system Wine uses the root mapping." >&2
+      exit 1
+    fi
+    uid_map=-cnm
+    ;;
+  *) echo "STEAM_UID_MAP must be auto, 0 or 1." >&2; exit 1;;
+esac
+"${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+  unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 code=$?
 next=
 if [ -f "$root/local/restart" ]; then

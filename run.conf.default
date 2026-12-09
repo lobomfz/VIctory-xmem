@@ -9,6 +9,10 @@
 # Your values go in run.conf, which the menu shows and edits (or on the command
 # line, for one run).
 
+# Steam Overlay/Input: preserve your host UID for Steam-launched Proton play.
+# STEAM_UID_MAP=auto (default); 1 forces current UID with Proton, 0 retains root mapping.
+# Both modes keep private network and mount namespaces.
+
 # group: Graphics
 
 # Settings preset: potato, low, medium, high or ultra. Rows below override it;
