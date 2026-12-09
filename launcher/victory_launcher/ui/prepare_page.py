@@ -133,7 +133,7 @@ class PreparePage(Gtk.Box):
 
         self._create_db_row = make_action_row(
             "Create a Build Container",
-            "Makes a Fedora distrobox named “development” for setup and builds. Needs distrobox and podman.",
+            "Creates a separate Fedora distrobox with an unused name for setup and builds. Needs distrobox and podman.",
         )
         create_btn = Gtk.Button(label="Create", valign=Gtk.Align.CENTER)
         create_btn.connect("clicked", lambda _b: on_create_distrobox())
@@ -232,7 +232,7 @@ class PreparePage(Gtk.Box):
         self._updating_env = True
         try:
             self._distroboxes = list(containers)
-            self._create_db_row.set_visible(not containers)
+            self._create_db_row.set_visible(True)
             if not containers:
                 self._db_combo.set_model(Gtk.StringList.new(["(no distrobox detected)"]))
                 self._db_combo.set_selected(0)

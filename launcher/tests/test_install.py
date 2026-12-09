@@ -10,6 +10,8 @@ from victory_launcher import config
 from victory_launcher.core.install import (
     PROGRAM_PACKAGES,
     clone_command,
+    create_distrobox_command,
+    next_distrobox_name,
     distrobox_install_command,
     install_script,
     is_immutable_os,
@@ -32,6 +34,23 @@ def setup_sh_programs() -> list[str]:
 
 
 class InstallTests(unittest.TestCase):
+    def test_create_additional_distrobox(self) -> None:
+        for containers, expected in (
+            ([], "development"),
+            (["work"], "development"),
+            (["development"], "development-2"),
+            (["development", "development-2", "development-4"], "development-3"),
+        ):
+            with self.subTest(containers=containers):
+                name = next_distrobox_name(containers)
+                self.assertEqual(name, expected)
+                self.assertNotIn(name, containers)
+                self.assertEqual(
+                    create_distrobox_command(name=name).argv,
+                    ("distrobox", "create", "--yes", "--name", name,
+                     "--image", "registry.fedoraproject.org/fedora:latest"),
+                )
+
     def test_parse_install_first_programs_and_modules(self) -> None:
         programs, modules = parse_install_first([
             "install first: git ninja x86_64-w64-mingw32-gcc",

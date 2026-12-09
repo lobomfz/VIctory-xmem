@@ -198,6 +198,17 @@ def distrobox_install_command(container: str, script: str) -> HostCommand:
     return HostCommand(argv=("distrobox", "enter", "--no-tty", container, "--", "sudo", "sh", "-c", script))
 
 
+def next_distrobox_name(containers: Iterable[str]) -> str:
+    """Choose a fresh build-container name without replacing an existing one."""
+    names = set(containers)
+    if DEFAULT_DISTROBOX_NAME not in names:
+        return DEFAULT_DISTROBOX_NAME
+    suffix = 2
+    while f"{DEFAULT_DISTROBOX_NAME}-{suffix}" in names:
+        suffix += 1
+    return f"{DEFAULT_DISTROBOX_NAME}-{suffix}"
+
+
 def create_distrobox_command(
     name: str = DEFAULT_DISTROBOX_NAME, image: str = DEFAULT_DISTROBOX_IMAGE
 ) -> HostCommand:
