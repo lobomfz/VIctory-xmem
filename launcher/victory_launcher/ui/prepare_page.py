@@ -256,6 +256,7 @@ class PreparePage(Gtk.Box):
             return
         self._missing_row.set_title(f"{len(names)} Missing")
         self._missing_row.set_subtitle(f"{' '.join(names)}\n{target}.")
+        self._install_missing_btn.set_visible(not target.startswith("Add these dependencies"))
         self._missing_group.set_visible(True)
 
     def _emit_env_changed(self, *_args: object) -> None:
