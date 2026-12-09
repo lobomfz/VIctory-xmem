@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from victory_launcher.core.commands import HostCommand, git_command
+from victory_launcher.core.run_conf import parse_conf_values
 
 # Where bug reports go. The RDNA 2/3 line becomes the main line of this repository.
 ISSUES_REPO = "lobomfz/VIctory-xmem"
@@ -185,6 +186,18 @@ def collect_report(
     if repo is None:
         repo_lines.append("No repository selected in the launcher.")
     else:
+        try:
+            runtime_config = parse_conf_values((repo / "run.conf").read_text(encoding="utf-8", errors="replace"))
+        except FileNotFoundError:
+            runtime_config = {}
+        except OSError:
+            runtime_config = None
+        if runtime_config is None:
+            summary["Proton override"] = "Unknown (run.conf unreadable)"
+        else:
+            summary["Proton override"] = runtime_config.get("PROTON") or (
+                "System Wine" if runtime_config.get("USE_SYSTEM_WINE") == "1" else "Auto-detect"
+            )
         repo_lines.append(f"Path:    {repo}")
         head = _run(runner, git_command(repo, "log", "-1", "--format=%h %s (%cI)"))
         branch = _run(runner, git_command(repo, "rev-parse", "--abbrev-ref", "HEAD"))
