@@ -90,3 +90,7 @@ All core logic lives in `launcher/victory_launcher/core/` with zero GTK dependen
 ```sh
 PYTHONPATH=launcher python3 -m unittest discover -s launcher/tests -v
 ```
+
+### Using an existing Nix shell
+
+In **Prepare → Build Environment → Nix shell file**, enter the path to your own trusted `shell.nix` (absolute or relative to the selected checkout), then apply the entry. The launcher runs Setup, Build, Shaders, Warm and Play using `nix-shell <file> --run ...` on the host. This takes precedence over Distrobox; clear the entry to restore the previous environment. Nix must already be installed and accessible to the host launcher. The launcher does not install Nix or change your Nix expression. If Setup reports missing programs, add them to the selected expression rather than installing host packages. Hardware discovery and Git/update operations remain host-side. Shell hooks are executed only when you explicitly choose an expression and start a task; use a trusted expression.
