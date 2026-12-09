@@ -312,7 +312,7 @@ case "${STEAM_UID_MAP:-auto}" in
     ;;
   *) echo "STEAM_UID_MAP must be auto, 0 or 1." >&2; exit 1;;
 esac
-"${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+"${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
   unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 code=$?
 next=
