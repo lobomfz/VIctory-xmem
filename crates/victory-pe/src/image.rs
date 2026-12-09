@@ -174,8 +174,9 @@ impl ImageInfo {
 
             if end > data.len() as u64 {
                 return Err(PeError::Malformed(format!(
-                    "section '{}' extends beyond file bounds",
-                    section.name
+                    "section '{}' extends beyond file bounds: requires {end} bytes, file contains {} bytes (raw offset {start}, raw size {size})",
+                    section.name,
+                    data.len()
                 )));
             }
         }
@@ -574,10 +575,12 @@ mod tests {
         // The actual file contains only 1024 bytes.
         data[sec + 16..sec + 20].copy_from_slice(&0x1000u32.to_le_bytes());
 
-        // Investigate whether the parser rejects this malformed image.
-        assert!(
-            ImageInfo::parse(&data).is_err(),
-            "section extends beyond physical file bounds"
+        let Err(PeError::Malformed(message)) = ImageInfo::parse(&data) else {
+            panic!("section extends beyond physical file bounds");
+        };
+        assert_eq!(
+            message,
+            "section '.edata' extends beyond file bounds: requires 4608 bytes, file contains 1024 bytes (raw offset 512, raw size 4096)"
         );
     }
 
