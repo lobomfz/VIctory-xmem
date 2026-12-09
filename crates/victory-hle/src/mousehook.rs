@@ -101,7 +101,7 @@ impl CameraMotion {
             return delta;
         }
         let delta = std::mem::take(&mut self.pending);
-        self.blend = (block, now, delta, false);
+        self.blend = if delta == (0, 0) { (0, 0, (0, 0), false) } else { (block, now, delta, false) };
         delta
     }
 }
@@ -468,6 +468,16 @@ mod tests {
         motion.add(-4, 8);
         assert_eq!(motion.take(2, 1200, 1100), (-4, 8));
         assert_eq!(motion.take(1, 1300, 1200), (-4, 8));
+    }
+
+    #[test]
+    fn camera_motion_zero_sample_does_not_delay_new_counts() {
+        let mut motion = CameraMotion::new();
+        assert_eq!(motion.take(1, 2000, 1900), (0, 0));
+        motion.add(7, -4);
+        assert_eq!(motion.take(2, 2100, 2000), (7, -4));
+        assert_eq!(motion.take(1, 2200, 2100), (7, -4));
+        assert_eq!(motion.take(1, 2300, 2200), (0, 0));
     }
 
     #[test]
