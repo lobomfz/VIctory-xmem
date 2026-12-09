@@ -116,9 +116,10 @@ export VICTORY_DXC=$(win "$root/deps/dxc") VICTORY_DXIL=$(win "$root/deps/dxc/dx
 if [ -f "$root/deps/fsr4/amd_fidelityfx_upscaler_dx12.dll" ]; then
   export VICTORY_FIDELITYFX_DIR=$(win "$root/deps/fsr4") FSR4_UPGRADE=1
 fi
-# Quiet: Wine, vkd3d-proton and DXVK log lines are off unless VERBOSE=1.
+# Keep runtime loader errors visible during offline preparation.
 if [ "${VERBOSE:-0}" != 1 ]; then
   export WINEDEBUG=-all VKD3D_DEBUG=none VKD3D_SHADER_DEBUG=none DXVK_LOG_LEVEL=none
+  if [ "$mode" != play ]; then export WINEDEBUG=-all,err+module; fi
 fi
 unset MLFG_UPGRADE FSR_FG_WATERMARK || true
 # Re-apply user overrides from run.conf (so VICTORY_* settings in run.conf stick),
@@ -295,6 +296,9 @@ fi
 "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
   unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 code=$?
+if [ "$mode" != play ] && (( code == 53 )); then
+  echo "Preparation exited with code 53; Wine may have failed to load a DLL. Check the module errors above and use a current GE-Proton or Proton Experimental runtime." >&2
+fi
 next=
 if [ -f "$root/local/restart" ]; then
   # The in-game menu asked for a restart with the settings it saved.
