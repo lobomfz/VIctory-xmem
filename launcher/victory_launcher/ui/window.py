@@ -599,7 +599,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self.toast("A game or build task is already running.")
             return
 
-        if self._cfg.nix_shell_file and (step_id or label.startswith("Play")):
+        if self._cfg.nix_shell_file and step_id:
             cmd = wrap_nix_shell(cmd, self._cfg.nix_shell_file)
 
         self._active_step_id = step_id
@@ -685,13 +685,13 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         label = "VIctory Play"
         opts = self._gamescope.options
         if opts.enabled:
-            if self._gamescope_installed is False:
+            if self._gamescope_installed is False and not self._cfg.nix_shell_file:
                 self.toast("Gamescope is not installed. Install it, or turn it off on the Gamescope page.")
                 return
             wrapper = self._gamescope_argv()
             label = "VIctory Play (gamescope)"
         cmd = run_script_command(self._repo, "play", run_stale=run_stale, wrapper=wrapper)
-        self._start_streaming_task(label, cmd, step_id="play")
+        self._start_streaming_task(label, wrap_nix_shell(cmd, self._cfg.nix_shell_file))
 
     def _gamescope_argv(self) -> list[str]:
         output = ""
@@ -1383,10 +1383,10 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if self._cfg.nix_shell_file:
             return "nix", "Add these dependencies to your Nix shell expression and retry"
         if self._cfg.use_distrobox_for_build and self._cfg.distrobox_name:
-            return "distrobox", f"inside the “{self._cfg.distrobox_name}” distrobox container"
+            return "distrobox", f"Installs inside the “{self._cfg.distrobox_name}” distrobox container"
         if self._host_immutable:
-            return "", "into a distrobox container (create one under Build Environment first)"
-        return "host", "on this PC with your package manager"
+            return "", "Installs into a distrobox container (create one under Build Environment first)"
+        return "host", "Installs on this PC with your package manager"
 
     def _show_missing_programs(self) -> None:
         programs, modules = self._missing_programs
