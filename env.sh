@@ -23,6 +23,7 @@ elif [ "${USE_SYSTEM_WINE:-0}" != 1 ]; then
   for cand in \
     /usr/share/steam/compatibilitytools.d/proton-cachyos-slr \
     "${ge[@]}" \
+    /usr/share/steam/compatibilitytools.d/proton-ge-custom \
     "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" \
     "$HOME/.local/share/Steam/steamapps/common"/Proton*; do
     if [ -x "$cand/files/bin/wine" ]; then
