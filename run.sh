@@ -3,7 +3,7 @@
 mapfile -d '' given < <(env -0)
 restart_env=()
 for kv in "${given[@]}"; do
-  case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|VICTORY_BENCH_GROUND_WAIT=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*|BENCH_PROFILE=*) ;; *) restart_env+=("$kv");; esac
+  case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|VICTORY_BENCH_ROUTE_START=*|VICTORY_BENCH_ROUTE_START_FILE=*|VICTORY_BENCH_GROUND_WAIT=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*|BENCH_PROFILE=*) ;; *) restart_env+=("$kv");; esac
 done
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 source "$root/tools/built.sh"
@@ -189,6 +189,8 @@ fi
 # profile (Series X, frame generation off), or BENCH_USE_CONF=1 to keep
 # run.conf's display/upscaler settings while keeping automated route, panel,
 # uncapped frame interval, and auto-close.
+# The launcher owns the marker path; never inherit a previous run's marker.
+unset VICTORY_BENCH_ROUTE_START_FILE
 bench=
 if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
   bench=$VICTORY_BENCH
@@ -233,6 +235,21 @@ if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
   benchdir=$root/local/benchmark/$(date +%Y%m%d-%H%M%S)-$bench_tag
   mkdir -p "$benchdir"
   export VICTORY_BENCH_DIR=$(win "$benchdir")
+  case "${VICTORY_BENCH_ROUTE_START:-auto}" in
+    auto) ;;
+    manual)
+      case "${VICTORY_BENCH_ROUTE:-}" in
+        downtown|drive) ;;
+        *) echo "manual benchmark start requires VICTORY_BENCH_ROUTE=downtown or drive" >&2; exit 1;;
+      esac
+      # A fresh directory makes a marker from a previous run impossible.
+      gate_dir=$(mktemp -d "$benchdir/route-start.XXXXXXXX") || exit 1
+      start_file=$gate_dir/ready
+      export VICTORY_BENCH_ROUTE_START_FILE=$(win "$start_file")
+      printf 'Manual route start: enter controllable gameplay, then run in another terminal:\n  touch -- %q\n' "$start_file"
+      ;;
+    *) echo "VICTORY_BENCH_ROUTE_START must be auto or manual" >&2; exit 1;;
+  esac
   echo "Benchmark (ray tracing $([ "$bench" = rt ] && echo on || echo off)${VICTORY_BENCH_ROUTE:+, route $VICTORY_BENCH_ROUTE}${bench_desc}): the game closes itself after $VICTORY_BENCH_MINUTES min of frames. Results: $benchdir"
 fi
 source "$root/tools/ui-plane-default.sh"
@@ -315,7 +332,7 @@ if [ -n "$bench" ] && [ -z "$again" ]; then
 fi
 if [ -n "$again" ]; then
   restart_args=()
-  for kv in "$@"; do case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|VICTORY_BENCH_GROUND_WAIT=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*|BENCH_PROFILE=*) ;; *) restart_args+=("$kv");; esac; done
+  for kv in "$@"; do case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|VICTORY_BENCH_ROUTE_START=*|VICTORY_BENCH_ROUTE_START_FILE=*|VICTORY_BENCH_GROUND_WAIT=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*|BENCH_PROFILE=*) ;; *) restart_args+=("$kv");; esac; done
   [[ $next =~ ^(rt|nort):([0-9]+)$ ]] && restart_args+=("VICTORY_BENCH=${BASH_REMATCH[1]}" "VICTORY_BENCH_MINUTES=${BASH_REMATCH[2]}")
   echo "Restarting the game..."
   # Let the old session give its memory back first: the RAM cap of the next

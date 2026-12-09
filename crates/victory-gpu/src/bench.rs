@@ -131,6 +131,10 @@ pub(crate) fn presented(memory: impl FnOnce() -> (u64, u64)) {
             if route.is_some() {
                 match bench::route_state() {
                     RouteState::Pending => {
+                        if bench::route_confirmation_pending() {
+                            r.first = None;
+                            return;
+                        }
                         if now.duration_since(*r.first.get_or_insert(now)) < ROUTE_WAIT {
                             return;
                         }

@@ -178,6 +178,50 @@ pub fn route() -> Option<Route> {
     })
 }
 
+/// Explicit, per-run route start marker, if requested by the launcher.
+pub fn route_start_file() -> Option<&'static std::path::Path> {
+    static FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| std::env::var_os("VICTORY_BENCH_ROUTE_START_FILE")
+        .filter(|s| !s.is_empty()).map(std::path::PathBuf::from)).as_deref()
+}
+
+static ROUTE_CONFIRMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A manually armed route does not consume its startup timeout until confirmed.
+pub fn route_confirmation_pending() -> bool {
+    route_start_file().is_some()
+        && !ROUTE_CONFIRMED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn confirm_route_start() {
+    ROUTE_CONFIRMED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Poll the manual marker at most four times a second, then latch it once.
+pub struct RouteStartGate {
+    file: Option<std::path::PathBuf>,
+    last_probe: Option<std::time::Instant>,
+    confirmed: bool,
+}
+
+impl RouteStartGate {
+    pub fn new(file: Option<std::path::PathBuf>) -> Self {
+        Self { file, last_probe: None, confirmed: false }
+    }
+
+    pub fn ready(&mut self, now: std::time::Instant) -> bool {
+        let Some(file) = &self.file else { return true };
+        if !self.confirmed && self.last_probe.is_none_or(|last|
+            now.saturating_duration_since(last) >= std::time::Duration::from_millis(250))
+        {
+            self.last_probe = Some(now);
+            self.confirmed = file.is_file();
+        }
+        self.confirmed
+    }
+}
+
 static ROUTE_STATE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(RouteState::Pending as u8);
 
@@ -457,6 +501,29 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_route_waits_for_a_fresh_file_and_latches_it() {
+        use std::time::{Duration, Instant};
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("ready");
+        let mut gate = RouteStartGate::new(Some(marker.clone()));
+        let start = Instant::now();
+        assert!(!gate.ready(start));
+        std::fs::create_dir(&marker).unwrap();
+        assert!(!gate.ready(start + Duration::from_millis(250)));
+        std::fs::remove_dir(&marker).unwrap();
+        std::fs::write(&marker, []).unwrap();
+        assert!(!gate.ready(start + Duration::from_millis(499)));
+        assert!(gate.ready(start + Duration::from_millis(500)));
+        std::fs::remove_file(&marker).unwrap();
+        assert!(gate.ready(start + Duration::from_millis(501)));
+    }
+
+    #[test]
+    fn automatic_route_does_not_wait_for_a_marker() {
+        assert!(RouteStartGate::new(None).ready(std::time::Instant::now()));
+    }
 
     #[test]
     fn route_ground_wait_is_bounded_and_defaults_to_sixty() {

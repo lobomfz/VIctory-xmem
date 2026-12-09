@@ -816,6 +816,7 @@ struct Drive {
 struct Driver {
     route: Route,
     phase: Phase,
+    start_gate: bench::RouteStartGate,
     /// The elected game script thread, and the frame it was last seen.
     chosen: Option<(i64, i64)>,
     election: Option<(i64, Vec<(i64, i64, i64)>)>,
@@ -830,6 +831,7 @@ impl Driver {
         Driver {
             route,
             phase: Phase::WaitPlayer,
+            start_gate: bench::RouteStartGate::new(bench::route_start_file().map(std::path::Path::to_path_buf)),
             chosen: None,
             election: None,
             started: false,
@@ -895,6 +897,11 @@ impl Driver {
         let phase = std::mem::replace(&mut self.phase, Phase::Stopped);
         self.phase = match phase {
             Phase::WaitPlayer => {
+                if !self.start_gate.ready(Instant::now()) {
+                    self.phase = Phase::WaitPlayer;
+                    return Ok(());
+                }
+                bench::confirm_route_start();
                 if player()?.valid() {
                     tracing::info!(
                         route = self.route.name(),
