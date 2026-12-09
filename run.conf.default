@@ -9,6 +9,10 @@
 # Your values go in run.conf, which the menu shows and edits (or on the command
 # line, for one run).
 
+# Runtime override (set in run.conf, not in the in-game menu):
+# PROTON=/usr/share/steam/compatibilitytools.d/proton-ge-custom
+# Choose this explicitly when the preferred Proton-CachyOS runtime is also installed.
+
 # group: Graphics
 
 # Settings preset: potato, low, medium, high or ultra. Rows below override it;
