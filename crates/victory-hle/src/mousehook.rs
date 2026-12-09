@@ -19,7 +19,7 @@
 //! unless the hook's prologue matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -64,13 +64,48 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
 /// When the title last asked for the camera (us since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-/// `(block, when, dx, dy)` of the last hand-out, for the second camera.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+static CAMERA_MOTION: Mutex<CameraMotion> = Mutex::new(CameraMotion::new());
+
+struct CameraMotion {
+    pending: (i32, i32),
+    // Primary block, timestamp, delta, whether the second camera received it.
+    blend: (usize, u64, (i32, i32), bool),
+}
+
+impl CameraMotion {
+    const fn new() -> Self {
+        Self { pending: (0, 0), blend: (0, 0, (0, 0), false) }
+    }
+
+    fn add(&mut self, dx: i32, dy: i32) {
+        self.pending.0 = self.pending.0.wrapping_add(dx);
+        self.pending.1 = self.pending.1.wrapping_add(dy);
+    }
+
+    fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    fn take(&mut self, block: usize, now: u64, last: u64) -> (i32, i32) {
+        if last == 0 || now.saturating_sub(last) >= LIVE_US {
+            self.clear();
+            return (0, 0);
+        }
+        let (primary, when, delta, replayed) = self.blend;
+        if !replayed && primary != 0 && block != primary
+            && now.saturating_sub(when) < BLEND_US
+        {
+            self.blend.3 = true;
+            return delta;
+        }
+        let delta = std::mem::take(&mut self.pending);
+        self.blend = (block, now, delta, false);
+        delta
+    }
+}
+
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
@@ -166,15 +201,13 @@ fn cached_radial_wheel_active() -> bool {
 /// Raw mouse motion (counts), from `WM_INPUT` (or cursor-warp fallback) while captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        CAMERA_MOTION.lock().unwrap_or_else(|e| e.into_inner()).add(dx, dy);
     }
 }
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
+    CAMERA_MOTION.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -197,22 +230,10 @@ pub fn camera_live() -> bool {
 /// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
 /// for (menus, the map) is dropped, so the view does not jump afterwards.
 fn take_motion(block: usize) -> (i32, i32) {
+    let mut motion = CAMERA_MOTION.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
-        return (last_dx, last_dy);
-    }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US {
-        (0, 0)
-    } else {
-        (dx, dy)
-    };
-    *latch = (block, now, dx, dy);
-    (dx, dy)
+    motion.take(block, now, last)
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
@@ -422,7 +443,45 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{CameraMotion, BLEND_US, LIVE_US, parse_direct_camera};
+
+    #[test]
+    fn camera_motion_replays_only_once_and_preserves_new_counts() {
+        let mut motion = CameraMotion::new();
+        motion.add(19, -7);
+        assert_eq!(motion.take(1, 2000, 1900), (19, -7));
+        motion.add(3, 5);
+        assert_eq!(motion.take(2, 2100, 2000), (19, -7));
+        assert_eq!(motion.take(2, 2200, 2100), (3, 5));
+        assert_eq!(motion.take(1, 2300, 2200), (3, 5));
+        assert_eq!(motion.take(3, 2400, 2300), (0, 0));
+    }
+
+    #[test]
+    fn camera_motion_clear_invalidates_blend_and_pending() {
+        let mut motion = CameraMotion::new();
+        motion.add(11, 12);
+        assert_eq!(motion.take(1, 1000, 900), (11, 12));
+        motion.add(5, 6);
+        motion.clear();
+        assert_eq!(motion.take(2, 1100, 1000), (0, 0));
+        motion.add(-4, 8);
+        assert_eq!(motion.take(2, 1200, 1100), (-4, 8));
+        assert_eq!(motion.take(1, 1300, 1200), (-4, 8));
+    }
+
+    #[test]
+    fn camera_motion_respects_idle_and_blend_windows() {
+        let mut motion = CameraMotion::new();
+        motion.add(5, 5);
+        assert_eq!(motion.take(1, 1000, 0), (0, 0));
+        motion.add(2, -3);
+        assert_eq!(motion.take(1, 1100, 1000), (2, -3));
+        assert_eq!(motion.take(2, 1100 + BLEND_US, 1100), (0, 0));
+        motion.add(9, 9);
+        let before = 1100 + BLEND_US;
+        assert_eq!(motion.take(1, before + LIVE_US, before), (0, 0));
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
