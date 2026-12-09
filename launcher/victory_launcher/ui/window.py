@@ -696,6 +696,23 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         else:
             self._queued_steps.clear()
             self.toast(f"{label} exited with code {code} — see log.")
+            if completed_step in ("shaders", "warm") and code == 53:
+                dialog = Adw.AlertDialog(
+                    heading=f"{label} could not start",
+                    body="Exit code 53 may indicate a Wine DLL-loading failure. "
+                         "Check the log for module errors or create a diagnostic report.",
+                )
+                dialog.add_response("close", "Close")
+                dialog.add_response("report", "Create Diagnostic Report")
+                dialog.set_default_response("report")
+                dialog.set_close_response("close")
+
+                def _response(_dialog: Adw.AlertDialog, response: str) -> None:
+                    if response == "report":
+                        self.create_diagnostic_report()
+
+                dialog.connect("response", _response)
+                dialog.present(self)
         self.refresh_all()
         self.trigger_update_check(silent_if_ok=True)
         return GLib.SOURCE_REMOVE
