@@ -76,6 +76,7 @@ pub const SITES: [Site; 6] = [
     Site { at: 0x237_1f50, old: "488b44d0088b0c88", new: "89c9660f1f440000" },
 ];
 
+#[cfg(any(windows, test))]
 fn bytes(hex: &str) -> Vec<u8> {
     (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex")).collect()
 }
@@ -186,6 +187,15 @@ mod tests {
                 assert_eq!((entry + 67 * n - 67) % n, (t - 1) * 67 % n);
             }
         }
+    }
+
+    #[test]
+    fn menu_exposes_weather_with_stock_default() {
+        let settings = victory_core::menu::parse_defs(include_str!("../../../run.conf.default"));
+        let setting = settings.iter().find(|s| s.name == "VICTORY_WEATHER").unwrap();
+        assert_eq!(setting.default, "game");
+        assert_eq!(setting.label, "Weather");
+        assert_eq!(setting.choices, ["game", "varied"]);
     }
 
     #[test]

@@ -60,6 +60,14 @@ class SettingsCatalogTests(unittest.TestCase):
         hwrt = next(item for item in display if item.key == "VICTORY_HW_RT")
         self.assertTrue(hwrt.rewarms_pipelines)
 
+    def test_weather_setting(self) -> None:
+        defs = parse_defaults((REPO_ROOT / "run.conf.default").read_text(encoding="utf-8"))
+        weather = next(item for item in build_display_settings(defs) if item.key == "VICTORY_WEATHER")
+        self.assertEqual(weather.default_value, "game")
+        self.assertEqual(weather.choices, ("game", "varied"))
+        self.assertEqual(weather.label_for("varied"), "Varied")
+        self.assertFalse(weather.rewarms_pipelines)
+
     def test_unknown_future_setting_falls_back_gracefully(self) -> None:
         future = SettingDef(
             name="VICTORY_BRAND_NEW_SWITCH",
