@@ -48,6 +48,9 @@ _DRM_PANIC_REGISTRATION_RE = re.compile(
 )
 
 
+_SYSRQ_HELP_RE = re.compile(r"(?:^|\s)sysrq:\s+HELP\s*:", re.IGNORECASE)
+
+
 @dataclass
 class DiagnosticReport:
     """The finished report text plus a short summary for the issue form."""
@@ -90,7 +93,12 @@ def find_highlights(lines: Iterable[str], limit: int = MAX_HIGHLIGHTS) -> list[s
     out: list[str] = []
     for line in lines:
         clean = line.rstrip()
-        if not clean or _DRM_PANIC_REGISTRATION_RE.search(clean) or not _HIGHLIGHT_RE.search(clean):
+        if (
+            not clean
+            or _DRM_PANIC_REGISTRATION_RE.search(clean)
+            or _SYSRQ_HELP_RE.search(clean)
+            or not _HIGHLIGHT_RE.search(clean)
+        ):
             continue
         key = re.sub(r"\d+", "#", clean)[:200]
         if key in seen:
