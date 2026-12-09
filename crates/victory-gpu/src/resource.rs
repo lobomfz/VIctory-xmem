@@ -2508,7 +2508,9 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+    let map = placed_shard(address)
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     map.get(&(address, key))
         .or_else(|| map.get(&(address, *desc)))
         .map(|&r| Placed::retain(r as This))
@@ -2826,7 +2828,10 @@ pub(crate) fn card_accounting(
     };
     if std::thread::Builder::new()
         .name("card accounting".into())
-        .spawn(walk)
+        .spawn(move || {
+            crate::cores::set_background_priority(true);
+            walk();
+        })
         .is_err()
     {
         WALKING.store(false, Relaxed);
@@ -2987,7 +2992,6 @@ fn move_out(waited: &[usize], budget: u64) {
         if bytes >= budget {
             break;
         }
-        let mut leaving: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = Vec::new();
         {
             let all = textures();
             for &(at, addr) in chunk {
@@ -3015,16 +3019,17 @@ fn move_out(waited: &[usize], budget: u64) {
                 if !inside {
                     continue;
                 }
-                // Under the lock, as in `want_level`.
+                // Under the lock, as in `want_level`. Do not call `pool::leaving`
+                // here: live descriptor slots (`HostHeap::kept`) still hold COM
+                // references to `old.0.texture` until their views flip, so marking
+                // it leaving prematurely would count pinned blocks as `coming_back`
+                // and blind `vram_plan_at`.
                 crate::texture::unstage(at as This);
                 r.host.grown.store(true, Relaxed);
                 if let Some(old) = made.take() {
                     bytes += old.0.bytes;
                     if old.0.filled {
                         sweep_members().remove(&at);
-                    }
-                    if old.0.piece.is_some() {
-                        leaving.push(old.0.texture.clone());
                     }
                     REPLACED
                         .lock()
@@ -3034,9 +3039,6 @@ fn move_out(waited: &[usize], budget: u64) {
                 n += 1;
                 starts.push(r.data() as u64);
             }
-        }
-        for tex in leaving {
-            crate::pool::leaving(&tex);
         }
     }
     if n == 0 {
@@ -3395,7 +3397,6 @@ fn shrink_held(most: u64) {
         if saved_total >= most {
             break;
         }
-        let mut leaving: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = Vec::new();
         {
             let all = textures();
             for &(_, at, expected_base) in chunk {
@@ -3433,9 +3434,8 @@ fn shrink_held(most: u64) {
                 if old.0.filled {
                     sweep_members().remove(&at);
                 }
-                if old.0.piece.is_some() {
-                    leaving.push(old.0.texture.clone());
-                }
+                // Do not call `pool::leaving` while descriptor slots still hold
+                // COM references to `old.0.texture` (see `move_out` and `let_go_idle`).
                 REPLACED
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -3445,9 +3445,6 @@ fn shrink_held(most: u64) {
                 shrunk_count += 1;
                 starts.push(r.data() as u64);
             }
-        }
-        for tex in leaving {
-            crate::pool::leaving(&tex);
         }
     }
     if !starts.is_empty() {
@@ -3591,6 +3588,14 @@ pub(crate) fn let_go_idle() {
         *replaced = keep;
         drop(replaced);
         for (_, made) in gone {
+            // Only mark a replaced pooled copy `leaving` once no live descriptor
+            // slot or command list holds any reference besides this retired copy.
+            if made.0.piece.is_some()
+                && std::sync::Arc::strong_count(&made.0) == 1
+                && crate::host::references(&made.0.texture) == 1
+            {
+                crate::pool::leaving(&made.0.texture);
+            }
             crate::host::retire(made);
         }
     }
@@ -4357,10 +4362,7 @@ impl Drop for HostTexture {
 /// (never released), for the memory line.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .len() as u64
+    PLACED_COUNT.load(std::sync::atomic::Ordering::Relaxed) as u64
 }
 
 /// Moves the host texture to `wanted` (a host texture state); the host
@@ -5175,9 +5177,28 @@ fn hand_out_at(
 /// resource object (device 0x230, the title's streamed and
 /// interface textures), by address and description: a resource at that
 /// address, made the first time a draw reads one.
+/// Sharded by virtual address so background collection and concurrent
+/// `texture_at` inserts only lock 1/64th of the table instead of stalling
+/// `victory-list-*` readers across the entire map.
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::RwLock::new(std::collections::BTreeMap::new());
+const PLACED_SHARDS: usize = 64;
+
+#[cfg(windows)]
+type PlacedMap = std::collections::BTreeMap<(u64, [u32; 14]), usize>;
+
+#[cfg(windows)]
+static PLACED_TEXTURES: [std::sync::RwLock<PlacedMap>; PLACED_SHARDS] =
+    [const { std::sync::RwLock::new(std::collections::BTreeMap::new()) }; PLACED_SHARDS];
+
+#[cfg(windows)]
+static PLACED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+#[inline]
+fn placed_shard(address: u64) -> &'static std::sync::RwLock<PlacedMap> {
+    let idx = ((address >> 12).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+    &PLACED_TEXTURES[idx]
+}
 
 #[cfg(windows)]
 pub(crate) struct Placed(usize);
@@ -5231,36 +5252,74 @@ fn trim_placed_later(length: usize) {
             .name("placed texture collection".into())
             .spawn(move || {
                 use std::ops::Bound::{Excluded, Unbounded};
-                let mut cursor = None;
+                use std::sync::atomic::Ordering::Relaxed;
+                let mut cursors: [Option<(u64, [u32; 14])>; PLACED_SHARDS] = [None; PLACED_SHARDS];
+                let mut shard_idx = 0usize;
+                let mut candidates = Vec::with_capacity(64);
                 let mut removed = Vec::with_capacity(64);
                 while receiver.recv().is_ok() {
+                    if PLACED_COUNT.load(Relaxed) <= KEEP {
+                        continue;
+                    }
+                    // Snapshot `HOST_WRITTEN` once per wake outside any shard
+                    // lock so collection never nests `HOST_WRITTEN` under a
+                    // `PLACED_TEXTURES` lock.
+                    let written = crate::texture::host_written_snapshot();
                     for _ in 0..32 {
-                        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
-                        if map.len() <= KEEP {
+                        if PLACED_COUNT.load(Relaxed) <= KEEP {
                             break;
                         }
-                        for _ in 0..64 {
-                            let next = cursor
-                                .and_then(|k| map.range((Excluded(k), Unbounded)).next())
-                                .or_else(|| map.first_key_value());
-                            let Some((&k, &v)) = next else {
-                                break;
-                            };
-                            cursor = Some(k);
-                            let r = resource(v as This);
-                            if r.object.owners() == 1
-                                && fills(&r.desc)
-                                && r.host.made.try_lock().is_ok_and(|m| m.is_none())
-                                && !crate::texture::host_wrote(v)
-                            {
-                                map.remove(&k);
-                                removed.push(Placed(v));
-                                if map.len() == KEEP {
+                        let s = shard_idx;
+                        shard_idx = (shard_idx + 1) % PLACED_SHARDS;
+                        let shard = &PLACED_TEXTURES[s];
+                        candidates.clear();
+                        {
+                            let map = shard.read().unwrap_or_else(|e| e.into_inner());
+                            let mut cursor = cursors[s];
+                            for _ in 0..64 {
+                                let next = cursor
+                                    .and_then(|k| map.range((Excluded(k), Unbounded)).next())
+                                    .or_else(|| map.first_key_value());
+                                let Some((&k, &v)) = next else {
+                                    cursor = None;
                                     break;
+                                };
+                                cursor = Some(k);
+                                let r = resource(v as This);
+                                if r.object.owners() == 1
+                                    && fills(&r.desc)
+                                    && r.host.made.try_lock().is_ok_and(|m| m.is_none())
+                                    && !written.contains(&v)
+                                {
+                                    candidates.push((k, v));
+                                }
+                            }
+                            cursors[s] = cursor;
+                        }
+                        if candidates.is_empty() {
+                            continue;
+                        }
+                        {
+                            let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+                            for &(k, v) in &candidates {
+                                if PLACED_COUNT.load(Relaxed) <= KEEP {
+                                    break;
+                                }
+                                if map.get(&k) != Some(&v) {
+                                    continue;
+                                }
+                                let r = resource(v as This);
+                                if r.object.owners() == 1
+                                    && fills(&r.desc)
+                                    && r.host.made.try_lock().is_ok_and(|m| m.is_none())
+                                    && !written.contains(&v)
+                                {
+                                    map.remove(&k);
+                                    PLACED_COUNT.fetch_sub(1, Relaxed);
+                                    removed.push(Placed(v));
                                 }
                             }
                         }
-                        drop(map);
                         removed.clear();
                     }
                 }
@@ -5351,7 +5410,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<Placed> 
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = crate::texture::action_memory::read_timed(&PLACED_TEXTURES, 0);
+    let map = crate::texture::action_memory::read_timed(placed_shard(address), 0);
     let found = map
         .get(&(address, key))
         .or_else(|| map.get(&(address, *desc)))?;
@@ -5427,7 +5486,9 @@ pub(crate) fn placed_twins(this: This) -> Vec<(Placed, u32)> {
     // SAFETY: 56 bytes in the description's layout.
     let words = unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() };
     let address = at as u64;
-    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+    let map = placed_shard(address)
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     map.range((address, [0; 14])..=(address, [u32::MAX; 14]))
         .filter(|&(_, &r)| r != this as usize)
         .filter_map(|((_, k), &r)| {
@@ -5487,8 +5548,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     key[1] = 0;
     key[13] = 0;
     let desc = &key;
+    let shard = placed_shard(address);
     {
-        let map = crate::texture::action_memory::read_timed(&PLACED_TEXTURES, 0);
+        let map = crate::texture::action_memory::read_timed(shard, 0);
         if let Some(&r) = map.get(&(address, *desc)) {
             return Some(Placed::retain(r as This));
         }
@@ -5509,12 +5571,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let (placed, duplicate, length) = {
-        let mut map = crate::texture::action_memory::write_timed(&PLACED_TEXTURES, 0);
+        let mut map = crate::texture::action_memory::write_timed(shard, 0);
         if let Some(&existing) = map.get(&(address, *desc)) {
             (Placed::retain(existing as This), true, 0)
         } else {
             map.insert((address, *desc), out as usize);
-            (Placed::retain(out), false, map.len())
+            let total = PLACED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            (Placed::retain(out), false, total)
         }
     };
     if duplicate {
@@ -5736,6 +5799,48 @@ pub(crate) fn test_buffer(width: u64) -> This {
     );
     assert_eq!(hr, S_OK);
     out
+}
+
+#[cfg(test)]
+pub(crate) fn test_texture_2d(width: u64, height: u32, format: u32, flags: u32) -> This {
+    let heap = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 0,
+        visible_nodes: 0,
+    };
+    let desc = ResourceDesc {
+        dimension: 3, // TEXTURE2D
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags,
+    };
+    let mut out = std::ptr::null();
+    let hr = create_committed(
+        std::ptr::null(),
+        &heap,
+        0,
+        &desc,
+        0,
+        std::ptr::null(),
+        &RESOURCE_IIDS[0],
+        &mut out,
+    );
+    assert_eq!(hr, S_OK);
+    out
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn release_test_resource(this: This) {
+    let _ = crate::object::release(this);
 }
 
 #[cfg(test)]

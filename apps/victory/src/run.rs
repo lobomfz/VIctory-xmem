@@ -43,6 +43,12 @@ fn ignore_render_scale(console: Console, asked: Option<&str>) -> bool {
     matches!(console, Console::SeriesS) && asked.is_some_and(|s| !s.trim().is_empty())
 }
 
+/// Series S has no verified custom FidelityFX render scale.
+#[cfg(any(windows, test))]
+fn ignore_ffx_scale(console: Console, asked: Option<&str>) -> bool {
+    matches!(console, Console::SeriesS) && asked.is_some_and(|s| !s.trim().is_empty())
+}
+
 /// For the Series S profile: the output size to set when none was asked
 /// for (`Ok(Some)`), nothing to change (`Ok(None)`), or why an asked size
 /// will not start (`Err`).
@@ -87,6 +93,17 @@ pub fn run(
     use std::sync::Arc;
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+
+    // Hardware ray tracing (`VICTORY_HW_RT=1`, off by default): the
+    // translator's lift, the builder tap, the host structures and their
+    // binding. Checked in play by its loss counters (all 0 over the check
+    // runs) and the card's time on the trace passes; not yet hit for hit
+    // against the console's own walk on a captured frame.
+    if victory_shader::emit::hw_rt() {
+        tracing::info!(
+            "VICTORY_HW_RT=1: hardware ray tracing (loss counters in the frame-rate lines; not yet checked hit for hit)"
+        );
+    }
 
     // lsfg-vk (frame generation layer, on when run.sh was given LSFGVK_PROFILE or LSFG_PROCESS) for this
     // process alone. The Windows-side environment set here is what Wine hands our children (pipeline
@@ -152,6 +169,18 @@ pub fn run(
         // SAFETY: as above.
         unsafe { std::env::set_var("VICTORY_FSR", "0") };
         fsr = None;
+    }
+    // Keep Lockhart's stock FidelityFX scale until custom sizes are verified.
+    if ignore_ffx_scale(
+        console,
+        std::env::var("VICTORY_FFX_SCALE").ok().as_deref(),
+    ) {
+        victory_core::menu::needs_attention(
+            "VICTORY_FFX_SCALE",
+            "custom FidelityFX render scale is not supported on Series S",
+        );
+        // SAFETY: the title has not started.
+        unsafe { std::env::remove_var("VICTORY_FFX_SCALE") };
     }
     // With FSR the output size is the only resolution switch kept
     // (VICTORY_OUTPUT; `native` leaves the title's own 3840x2160).
@@ -312,6 +341,10 @@ pub fn run(
     // VICTORY_SKIP_BINK asks for it (bound as before otherwise); beneath
     // the FidelityFX interposer, which only looks at its own DLL.
     let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
+    // With VICTORY_HW_RT=1 the title's structure builder's build, rehydrate
+    // and copy calls run as before and are then handed to the host's
+    // hardware ray tracing (bound as before otherwise).
+    let with_dlls = victory_hle::modules::xboxbvh::TapBuilder { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -446,6 +479,15 @@ pub fn run(
         // SAFETY: as above.
         unsafe { victory_loader::range_allocator::apply(image.base(), size) };
         hooks::install(&hash, image.base());
+        // Direct 1:1 mouse camera, native world-map mouse, and vehicle seat /
+        // camera auto-center hooks (build 1.0.2.1 only; every site verified).
+        // SAFETY: mapped title image at `image.base()`; no title thread runs yet.
+        unsafe {
+            victory_hle::mousehook::install(image.base());
+            victory_hle::mapmouse::install(image.base());
+            victory_hle::vehicle::install(&hash, image.base());
+        }
+        victory_hle::install_presenter_window_handler();
     }
     // A fixed benchmark route (VICTORY_BENCH_ROUTE=downtown|drive, off
     // without it): the game's script tick hooked to take the player along.
@@ -749,6 +791,8 @@ impl LateDlls {
                 // As at startup: Bink imports of DLLs loaded later too
                 // (VICTORY_SKIP_BINK; bound as before otherwise).
                 let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
+                // And the structure builder's tap (VICTORY_HW_RT=1).
+                let resolver = victory_hle::modules::xboxbvh::TapBuilder { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
@@ -929,7 +973,7 @@ pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<(
 
 #[cfg(test)]
 mod series_s_output_tests {
-    use super::{ignore_render_scale, series_s_output, Console};
+    use super::{ignore_ffx_scale, ignore_render_scale, series_s_output, Console};
 
     #[test]
     fn custom_render_scale_requires_series_x() {
@@ -940,6 +984,19 @@ mod series_s_output_tests {
         for console in [Console::SeriesS, Console::SeriesX] {
             for scale in [None, Some(""), Some(" ")] {
                 assert!(!ignore_render_scale(console, scale));
+            }
+        }
+    }
+
+    #[test]
+    fn series_s_keeps_stock_ffx_scale() {
+        for scale in ["0.5", "0.6666667", "0.75", "0.83", "1.0", " 0.75 ", "invalid"] {
+            assert!(ignore_ffx_scale(Console::SeriesS, Some(scale)));
+            assert!(!ignore_ffx_scale(Console::SeriesX, Some(scale)));
+        }
+        for console in [Console::SeriesS, Console::SeriesX] {
+            for scale in [None, Some(""), Some(" ")] {
+                assert!(!ignore_ffx_scale(console, scale));
             }
         }
     }

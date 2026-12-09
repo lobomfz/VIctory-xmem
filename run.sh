@@ -146,6 +146,26 @@ if [ "${VICTORY_SKIP_IMAGE_HEAP_CLEAR:-1}" != 0 ]; then
     *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}memory_allocator_skip_image_heap_clear" ;;
   esac
 fi
+# Keep vkd3d-proton descriptor-heap bounds clamping (`s_min_u32`) on by default
+# so third-party DXIL shaders (such as RDNA 4 FP8 FSR 4 and Frame Generation on
+# small descriptor heaps) stay bounds-checked; set VICTORY_HEAP_ROBUSTNESS=0 to
+# opt into `no_default_heap_robustness`.
+if [ "${VICTORY_HEAP_ROBUSTNESS:-1}" = 0 ]; then
+  case ",${VKD3D_CONFIG:-}," in
+    *,no_default_heap_robustness,*) ;;
+    *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}no_default_heap_robustness" ;;
+  esac
+fi
+# Skip RADV's sparse-residency-buffer null-PRT SMEM workaround (`s_bitset0_b32 14`
+# + 4-SGPR descriptor copies + broken SMEM clauses on every `s_buffer_load`):
+# Victory never creates `VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT` buffers (only
+# reserved tiled `VkImage`s).
+if [ "${VICTORY_SMEM_MITIGATION:-0}" != 1 ]; then
+  case ",${RADV_DEBUG:-}," in
+    *,nosmemmitigation,*) ;;
+    *) export RADV_DEBUG="${RADV_DEBUG:+$RADV_DEBUG,}nosmemmitigation" ;;
+  esac
+fi
 # Disable DCC compression on STORAGE images (GFX10-GFX11.5 / RDNA 2-3 only):
 # on tcc_rb_non_coherent GPUs (e.g. RX 7900 XT), DCC on STORAGE images makes
 # them pipe-misaligned (`!image_is_coherent`), forcing ~135 full L2 invalidates
@@ -215,6 +235,8 @@ if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
   export VICTORY_BENCH_DIR=$(win "$benchdir")
   echo "Benchmark (ray tracing $([ "$bench" = rt ] && echo on || echo off)${VICTORY_BENCH_ROUTE:+, route $VICTORY_BENCH_ROUTE}${bench_desc}): the game closes itself after $VICTORY_BENCH_MINUTES min of frames. Results: $benchdir"
 fi
+source "$root/tools/ui-plane-default.sh"
+ui_plane_default "$mode" "$bench"
 if [ "${VICTORY_FIDELITYFX_FRAMEGEN:-}" = 1 ] && [ "$mode" = play ] && [ ! -f "$root/deps/fsr4/amd_fidelityfx_framegeneration_dx12.dll" ]; then
   stop "frame generation is not installed" "Run ./setup.sh fsr4 in $root, then start again. (Or take VICTORY_FIDELITYFX_FRAMEGEN out of run.conf.)"
 fi
@@ -232,10 +254,12 @@ fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
-avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+total=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
+avail=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)
 kept=$(sudo -n cat /sys/kernel/debug/ttm/page_pool 2>/dev/null | awk '/^total/{for(i=1;i<NF;i++) if($(i+1)=="of"){print int($i/256); exit}}')
 avail=$((avail+${kept:-0}))
-cap=$((avail-${KEEP_FREE:-8192}))
+keep_free=${KEEP_FREE:-$(( total <= 18432 ? 2048 : 8192 ))}
+cap=$((avail-keep_free))
 if (( cap < 2048 )); then
   if [ "$mode" != play ]; then echo "not enough free memory: $avail MiB available"; exit 1; fi
   cap=2048
@@ -246,12 +270,13 @@ if [ ! -f /proc/self/fd/1 ]; then
   exec > >(tee "$log") 2>&1
 fi
 echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe | RADV_PERFTEST=${RADV_PERFTEST:-}"
+if [ "$mode" = play ]; then source "$root/tools/audio-preflight.sh"; audio_preflight; fi
 # Play in a world runs at 10 GiB and more of its own (besides the title's
 # graphics memory, which is the driver's): under a cap below that it swaps,
 # and frames take seconds (both sessions play-1201: an 8.2 GiB cap, reached,
 # and all 2 GiB of swap used).
 if [ "$mode" = play ] && (( cap < ${WANT_RAM:-12288} )); then
-  echo "warning: the game may use $cap MiB of RAM ($avail MiB available, ${KEEP_FREE:-8192} kept free); below ${WANT_RAM:-12288} it swaps and stutters."
+  echo "warning: the game may use $cap MiB of RAM ($avail MiB available, $keep_free kept free); below ${WANT_RAM:-12288} it swaps and stutters."
   echo "         Close what holds memory (largest now below), or set KEEP_FREE lower in run.conf."
   ps -eo rss=,comm= --sort=-rss | head -5 | awk '{printf "         %6d MiB  %s\n", $1/1024, $2}'
 fi

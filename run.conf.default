@@ -73,9 +73,9 @@ VICTORY_FIDELITYFX_FRAMEGEN=
 # label: Direct frame generation
 VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=
 
-# Separate 4K HUD plane, including with host FSR. Set it whenever frame
-# generation is on: without it the interface glitches.
-# choices: 3840x2160
+# Separate 4K HUD plane, including with host FSR. Automatic for ordinary
+# Series X 1440p play; 0 opts out. Set 3840x2160 explicitly for frame generation.
+# choices: 3840x2160|0
 # label: Separate 4K HUD
 VICTORY_UI_PLANE=
 
@@ -229,9 +229,10 @@ VICTORY_TILE_HEAP_MB=
 VICTORY_STAGING_LINGER_MB=
 
 # MiB of RAM left to the rest of the system; the game stutters under 12 GiB.
+# Unset uses 2048 MiB on hosts with up to 18 GiB of RAM and 8192 MiB above that.
 # choices: 2048|4096|8192|12288
 # label: RAM left for the system
-KEEP_FREE=8192
+KEEP_FREE=
 
 # Dynamic 64 KiB page residency migration (1: on; off by default — static/demand
 # 2 MiB VRAM pools stay active without 64 KiB page-move stalls).
@@ -304,6 +305,13 @@ VICTORY_RECORD_PLACES=1
 # label: Faster buffer lookup
 VICTORY_RECORD_RANGES=1
 
+# Automatic uses direct GPU descriptors when the driver supports them.
+# Choose 0 to use fallback buffer and texture descriptors.
+# A change may require preparing pipelines on the next launch.
+# choices: 0
+# label: Direct GPU descriptors
+VICTORY_RECORDS_VSHARP=
+
 # Uniform descriptor selection for guest loads with an address proven the same
 # for the whole dispatch. Experimental.
 # label: Uniform memory loads
@@ -324,10 +332,122 @@ VICTORY_BAKE_SOURCES_ONLY=1
 # label: Ray tracing look-ahead
 VICTORY_BVH_LOOKAHEAD=
 
+# Hardware ray tracing: the title's structure walks become DXR 1.1 ray queries
+# on structures the host builds. Experimental; needs DXR 1.1 and ray tracing
+# on, uses more card memory, and shaders are prepared again once after a
+# change. The switches below do nothing without it.
+# label: Hardware ray tracing
+VICTORY_HW_RT=
+
+# Hardware ray tracing: 0 builds an updated structure again each time instead
+# of refitting it. On by default with hardware ray tracing.
+# label: Hardware RT: refit updates
+VICTORY_HW_RT_REFIT=1
+
+# Hardware ray tracing: 0 gives every bottom-level structure a buffer of its
+# own instead of a piece of a shared block. On by default with hardware ray
+# tracing.
+# label: Hardware RT: shared blocks
+VICTORY_HW_RT_ARENA=1
+
+# Hardware ray tracing: updatable structures the title stopped updating are
+# built again compact (much smaller) until it updates them again.
+# Experimental.
+# label: Hardware RT: compact idle structures
+VICTORY_HW_RT_DEMOTE=
+
+# Hardware ray tracing: sparse blocks of long-lived structures are emptied
+# into fuller ones and given back to the card. Experimental.
+# label: Hardware RT: return sparse blocks
+VICTORY_HW_RT_PACK=
+
+# Hardware ray tracing: host structures of the structures the title has
+# written over are dropped; without it their memory grows all play long.
+# Experimental.
+# label: Hardware RT: drop overwritten structures
+VICTORY_HW_RT_REUSE=
+
+# Hardware ray tracing, diagnostic: counts which kept structures the title
+# has written over (log only).
+# label: Hardware RT: count overwritten structures
+VICTORY_HW_RT_NAMED=
+
+# Hardware ray tracing, diagnostic: with the count above on, the structures
+# kept are listed in the log once a minute. Long.
+# label: Hardware RT: list kept structures
+VICTORY_HW_RT_NAMED_DUMP=
+
+# Hardware ray tracing: the title's own structure builder runs only for the
+# builds whose size the title reads back. Experimental; a program left on the
+# software walk then shows a wrong picture (counted in the log).
+# label: Hardware RT: lean builder
+VICTORY_HW_RT_LEAN_BUILDER=
+
+# Hardware ray tracing, diagnostic: 0 finds and counts the structure walks but
+# lifts none (every program keeps its software walk). On by default with
+# hardware ray tracing; shaders are prepared again once after a change.
+# label: Hardware RT: lift the walks
+VICTORY_HW_RT_LIFT=1
+
+# Hardware ray tracing, diagnostic: print to stderr each structure walk lifted
+# or not and why (2, 3: more detail).
+# choices: 1|2|3
+# label: Hardware RT: say why
+VICTORY_HW_RT_WHY=
+
 # group: Misc
 
-# PC-style keyboard and mouse controls (see Controls in the README).
-# label: PC keyboard and mouse
+# Context-aware PC keyboard & mouse bindings (config/native-keys.default.txt).
+# 0 falls back to the static pad table (or VICTORY_KBM_PC=1 if set).
+# label: Native PC keyboard & mouse
+VICTORY_NATIVE_INPUT=1
+
+# Mouse camera look mode: direct (1:1 raw look hook, no stick deadzone or
+# smoothing) or stick (emulated right stick). Hold Left Alt for 360° stick drag.
+# choices: direct|stick
+# label: Mouse camera mode
+VICTORY_MOUSE_CAMERA=direct
+
+# Mouse look sensitivity multiplier (default 1.0).
+# choices: 0.5|0.75|1.0|1.25|1.5|2.0
+# label: Mouse sensitivity
+VICTORY_MOUSE_SENS=1.0
+
+# Look sensitivity multiplier while aiming a weapon on foot (0.1 to 2.0).
+# choices: 0.4|0.6|0.8|1.0|1.25
+# label: Mouse ADS sensitivity
+VICTORY_ADS_SENS=1.0
+
+# Invert vertical mouse look.
+# label: Invert mouse Y
+VICTORY_MOUSE_INVERT_Y=
+
+# World map mouse control: full (real cursor, click, drag pan, wheel zoom),
+# wheel (scroll zoom only), or 0 (off).
+# choices: full|wheel|0
+# label: World map mouse
+VICTORY_MAP_MOUSE=full
+
+# Vehicle camera auto-center: auto (holds 1.5 s after mouse movement), off
+# (never auto-centers), or on (stock behavior). Press F8 in-game to cycle.
+# choices: auto|off|on
+# label: Vehicle camera auto-center
+VICTORY_VEHICLE_AUTO_CENTER=auto
+
+# On foot while unarmed, left mouse click also presses melee punch (X).
+# label: LMB unarmed melee
+VICTORY_LMB_MELEE=
+
+# On-screen button prompts: auto (default: PlayStation for DualSense/DualShock,
+# Xbox for Xbox/generic gamepads, keyboard keycaps otherwise), xbox (stock),
+# keyboard (PC keycaps), or playstation (PS symbols).
+# choices: auto|xbox|keyboard|playstation
+# label: Button prompts
+VICTORY_PROMPTS=auto
+
+# Legacy static PC controller layout (only used when VICTORY_NATIVE_INPUT=0;
+# setting this alone keeps Native PC keyboard & mouse active).
+# label: Static PC pad layout
 VICTORY_KBM_PC=
 
 # A DualSense on USB: the PS5 build's light bar, adaptive triggers and haptics
@@ -356,9 +476,10 @@ VICTORY_HAPTICS_GAIN_DB=8
 # label: Mute sound
 MUTE=
 
-# Skip the title's one-time movies; all: the looping menu backgrounds too.
-# choices: 1|all
-# label: Skip movies
+# Legacy intro-only skip. Broad skipping crashes some in-game videos (#358).
+# Prefer VICTORY_SKIP_INTRO below.
+# choices: 1
+# label: Skip intro (legacy)
 VICTORY_SKIP_BINK=
 
 # Skip only the intro movie, straight to the menu (the other movies play).
@@ -378,9 +499,11 @@ VICTORY_PRESENT_TIMING=
 
 # group: Menu
 
-# Performance panel (F3 hides it, Shift+F3 steps through the modes; changes
-# here apply at once). full: everything; compact: graph and a summary line;
-# fps: just the frame rate.
+# Performance panel (F3 hides it, Shift+F3 steps through modes, F3+Arrows moves
+# corner, F3+ +/-/0 resizes, F3+R resets rolling lows/hitches; changes here
+# apply at once). full: vertical bar-driven telemetry card (frame-time graph,
+# GPU/Submit/CPU/VRAM/RAM/xmem meters); compact: shorter vertical bar card;
+# fps: single-line FPS / ms / 1% / 0.1% pill.
 # choices: full|compact|fps|off
 # label: Performance panel (F3)
 VICTORY_PANEL=full
