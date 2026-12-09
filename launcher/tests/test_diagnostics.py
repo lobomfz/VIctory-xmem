@@ -74,6 +74,25 @@ class DiagnosticsTests(unittest.TestCase):
         actual = "kernel: Kernel panic - not syncing: fatal exception"
         self.assertEqual(find_highlights([benign, actual]), [actual])
 
+    def test_sysrq_help_is_not_a_crash(self) -> None:
+        help_line = (
+            "2026-12-09T16:40:18+00:00 host kernel: sysrq: HELP : "
+            "loglevel(0-9) reboot(b) crash(c) memory-full-oom-kill(f) "
+            "show-backtrace-all-active-cpus(l)"
+        )
+        crash = "VIctory: unhandled exception 0xc0000005 at ntdll.dll+0x3aae8"
+        oom = "kernel: sysrq: Manual OOM execution; oom-kill: constraint=CONSTRAINT_NONE"
+        self.assertEqual(find_highlights([crash, help_line]), [crash])
+        self.assertEqual(find_highlights([help_line, oom]), [oom])
+
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        report = DiagnosticReport(text=help_line, highlights=find_highlights([crash, help_line]))
+        url = build_issue_url(report, filename="report.txt")
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        self.assertIn("ntdll.dll", query["title"][0])
+        self.assertNotIn("sysrq: HELP", query["title"][0])
+
     def test_collect_report_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home" / "bob"
