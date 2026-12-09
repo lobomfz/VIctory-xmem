@@ -2867,6 +2867,7 @@ fn quiet(may: bool) -> bool {
 struct Idle {
     order: u64,
     at: usize,
+    bytes: u64,
     piece: Option<crate::pool::Piece>,
 }
 
@@ -3837,14 +3838,16 @@ pub(crate) fn let_go_idle() {
             }
         }
         looked = candidates.len();
-        waiting = candidates.iter().map(|i| i.6).sum();
-        LET_GO_FOR[4].store(waiting, Relaxed);
         let mut idle_in = vec![0u64; blocks.len()];
-        for piece in candidates.iter().filter_map(|i| i.7) {
-            if let Some(sum) = idle_in.get_mut(piece.block()) {
+        for candidate in &candidates {
+            waiting += candidate.6;
+            if let Some(piece) = candidate.7
+                && let Some(sum) = idle_in.get_mut(piece.block())
+            {
                 *sum += piece.bytes();
             }
         }
+        LET_GO_FOR[4].store(waiting, Relaxed);
         let (fate, mut back) = block_fates(&blocks, &idle_in, keep.back);
         // No eviction phase can consume these candidates: don't probe their
         // backing or sort them. Block draining and moving still run below.
@@ -3856,13 +3859,14 @@ pub(crate) fn let_go_idle() {
         ) {
             candidates
                 .into_iter()
-                .map(|(at, addr, base, desc, second, used, _bytes, piece)| {
+                .map(|(at, addr, base, desc, second, used, bytes, piece)| {
                     let dead = addr != 0 && backing_gone_raw(addr, &desc, base);
                     Idle {
                         order: (u64::from(!dead) << 33)
                             | (u64::from(second) << 32)
                             | (used & 0xffff_ffff),
                         at,
+                        bytes,
                         piece,
                     }
                 })
@@ -3871,6 +3875,7 @@ pub(crate) fn let_go_idle() {
             Vec::new()
         };
         idle.sort_unstable_by_key(|i| i.order);
+        debug_assert!(idle.is_empty() || waiting == idle.iter().map(|i| i.bytes).sum::<u64>());
         sorted = idle.len();
         emptied = fate.iter().filter(|&&f| f == Fate::Emptied).count() as u64;
         let draining: Vec<usize> = (0..blocks.len())
