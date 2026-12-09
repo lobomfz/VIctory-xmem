@@ -9,6 +9,7 @@ Follows the Dailies and pindu-launcher conventions:
 
 from __future__ import annotations
 
+import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,6 +39,23 @@ class HostCommand:
         out.append("--")
         out.extend(self.argv)
         return out
+
+
+def wrap_nix_shell(cmd: HostCommand, shell_file: str) -> HostCommand:
+    """Run an explicitly selected Nix expression, preserving cwd and argv."""
+    if not shell_file:
+        return cmd
+    path = Path(shell_file)
+    if not path.is_absolute():
+        path = (cmd.cwd or Path.cwd()) / path
+    # nix-shell --run takes a shell string; quote every argument independently.
+    # Preserve the script's environment even if the shell hook changes it.
+    inner = ("env", *(f"{k}={v}" for k, v in cmd.env.items()), *cmd.argv)
+    return HostCommand(
+        argv=("nix-shell", str(path), "--run", "exec " + shlex.join(inner)),
+        cwd=cmd.cwd,
+        env=cmd.env,
+    )
 
 
 def host_access_granted(dbus_error_name: str | None) -> bool:
