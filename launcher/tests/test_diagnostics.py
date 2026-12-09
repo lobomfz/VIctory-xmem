@@ -127,6 +127,25 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn(name, query["body"][0])
             self.assertIn("AMD Radeon RX 7900 XT", query["body"][0])
 
+    def test_proton_override_is_reported_without_running_wine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            conf = repo / "run.conf"
+            for config, expected in (
+                ("", "Auto-detect"),
+                ("#PROTON=/old\n", "Auto-detect"),
+                ("USE_SYSTEM_WINE=1\n", "System Wine"),
+                ("USE_SYSTEM_WINE=1\nPROTON='/home/bob/GE Proton'\n", "~/GE Proton"),
+                ("PROTON=/old\nPROTON=\n", "Auto-detect"),
+            ):
+                with self.subTest(config=config):
+                    conf.write_text(config, encoding="utf-8")
+                    report = collect_report(repo, runner=fake_runner, launcher_version="test",
+                        in_flatpak=False, os_release_paths=[], home="/home/bob", user="bob")
+                    self.assertEqual(report.summary["Proton override"], expected)
+                    self.assertIn(expected, report.text)
+                    self.assertIn(expected, urllib.parse.unquote_plus(build_issue_url(report, filename="r.txt")))
+
     def test_no_play_log_does_not_attribute_old_kernel_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             report = collect_report(
