@@ -402,6 +402,10 @@ fn input_labels_for(layout: KeyLayout, controls: &[PadControl]) -> Option<Vec<&'
         .iter()
         .map(|&control| {
             let vk = layout.key(control)?;
+            // The binding names a key by its place on a US keyboard; the cap
+            // shows the key the player presses at that place on their layout
+            // (`VICTORY_KEYBOARD_LAYOUT`).
+            let vk = victory_core::keyboard::to_layout(vk);
             match layout {
                 KeyLayout::Fallback => key_label(vk),
                 KeyLayout::Native | KeyLayout::PcPad => compact_key_label(vk),

@@ -511,6 +511,14 @@ VICTORY_HW_RT_WHY=
 # label: Native PC keyboard & mouse
 VICTORY_NATIVE_INPUT=1
 
+# Which key a binding means: auto (default) names each key by its place on a US
+# keyboard and follows the layout the system reports, so the bindings work on any
+# keyboard (ZQSD on AZERTY, Y and Z exchanged on QWERTZ); us drives the bindings by
+# the key's label (the old behaviour).
+# choices: auto|us
+# label: Keyboard layout
+VICTORY_KEYBOARD_LAYOUT=auto
+
 # Mouse camera look mode: direct (1:1 raw look hook, no stick deadzone or
 # smoothing) or stick (emulated right stick). Hold Left Alt for 360° stick drag.
 # choices: direct|stick

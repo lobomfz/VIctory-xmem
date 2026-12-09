@@ -974,7 +974,9 @@ pub(in crate::modules) fn window_message(
         wm::WM_KEYDOWN
             if wp == usize::from(VK_F6)
                 || wp == usize::from(VK_F2)
-                || wp == usize::from(VK_OEM_3) =>
+                // The key at the `` ` `` place: whatever key the player's
+                // layout puts there (`VICTORY_KEYBOARD_LAYOUT`).
+                || wp == usize::from(victory_core::keyboard::to_layout(VK_OEM_3 as u8)) =>
         {
             if lp & (1 << 30) == 0 {
                 toggle_capture(hwnd);
