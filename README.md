@@ -581,6 +581,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |
 | `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
 | `VICTORY_BVH_LOOKAHEAD=1` | Experimental, off by default. After serving shader faults, try to show up to four adjacent 4 MiB cells in existing in-place mirrors. Compare page faults, frame times and rendering against the same run with `0` |
+| `VICTORY_WEATHER=game\|varied` | Optional Darner / VI-Patch weather cycle for build 1.0.2.1. Game (default) follows stock story and seasons; varied cycles all weather types. Restart required; ignored for benchmark runs/routes. |
 | `VICTORY_AMBIENT_ALPHA=1` | Dust and particles indoors: their light volume is held to this multiple of the light around, so the walls' sky light does not turn them into white specks and haze (0: the title's own) |
 | `VICTORY_PAGES=1` | Enable dynamic 64 KiB page residency migration between RAM and VRAM (off by default: static 2 MiB VRAM pools `1w`/`5w` stay on VRAM via `VICTORY_STATIC_VRAM`, while disabling dynamic 64 KiB moves removes `anchor_va` GPU stalls and CPU touch waits) |
 | `VICTORY_STATIC_VRAM=0` | Keep static write-combined pools (`1w`/`5w`) as 64 KiB paged pools instead of contiguous 2 MiB-aligned VRAM allocations when card room has at least 2 GiB headroom |
