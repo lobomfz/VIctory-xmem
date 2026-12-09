@@ -2871,12 +2871,27 @@ struct Idle {
     piece: Option<crate::pool::Piece>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Fate {
     Kept,
     WaitedOut,
     Emptied,
+}
+
+#[cfg(any(windows, test))]
+fn idle_order_needed(
+    blocks: impl Iterator<Item = Option<usize>>,
+    fate: &[Fate],
+    back_needed: bool,
+    room_needed: bool,
+) -> bool {
+    blocks.into_iter().any(|block| {
+        let kind = block.and_then(|b| fate.get(b).copied()).unwrap_or(Fate::Kept);
+        kind == Fate::Emptied
+            || (block.is_none() && back_needed)
+            || (kind == Fate::Kept && room_needed)
+    })
 }
 
 #[cfg(windows)]
@@ -3822,32 +3837,43 @@ pub(crate) fn let_go_idle() {
                 ));
             }
         }
-        let mut idle: Vec<Idle> = candidates
-            .into_iter()
-            .map(|(at, addr, base, desc, second, used, bytes, piece)| {
-                let dead = addr != 0 && backing_gone_raw(addr, &desc, base);
-                Idle {
-                    order: (u64::from(!dead) << 33)
-                        | (u64::from(second) << 32)
-                        | (used & 0xffff_ffff),
-                    at,
-                    bytes,
-                    piece,
-                }
-            })
-            .collect();
-        idle.sort_unstable_by_key(|i| i.order);
-        looked = idle.len();
-        sorted = idle.len();
-        waiting = idle.iter().map(|i| i.bytes).sum();
+        looked = candidates.len();
+        waiting = candidates.iter().map(|i| i.6).sum();
         LET_GO_FOR[4].store(waiting, Relaxed);
         let mut idle_in = vec![0u64; blocks.len()];
-        for piece in idle.iter().filter_map(|i| i.piece) {
+        for piece in candidates.iter().filter_map(|i| i.7) {
             if let Some(sum) = idle_in.get_mut(piece.block()) {
                 *sum += piece.bytes();
             }
         }
         let (fate, mut back) = block_fates(&blocks, &idle_in, keep.back);
+        // No eviction phase can consume these candidates: don't probe their
+        // backing or sort them. Block draining and moving still run below.
+        let mut idle: Vec<Idle> = if idle_order_needed(
+            candidates.iter().map(|i| i.7.map(|p| p.block())),
+            &fate,
+            back < keep.back,
+            keep.room != 0,
+        ) {
+            candidates
+                .into_iter()
+                .map(|(at, addr, base, desc, second, used, bytes, piece)| {
+                    let dead = addr != 0 && backing_gone_raw(addr, &desc, base);
+                    Idle {
+                        order: (u64::from(!dead) << 33)
+                            | (u64::from(second) << 32)
+                            | (used & 0xffff_ffff),
+                        at,
+                        bytes,
+                        piece,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        idle.sort_unstable_by_key(|i| i.order);
+        sorted = idle.len();
         emptied = fate.iter().filter(|&&f| f == Fate::Emptied).count() as u64;
         let draining: Vec<usize> = (0..blocks.len())
             .filter(|&block| fate[block] != Fate::Kept)
@@ -5847,6 +5873,26 @@ pub(crate) fn release_test_resource(this: This) {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn idle_order_needed_matches_eviction_phases() {
+        let fate = [Fate::Kept, Fate::WaitedOut, Fate::Emptied];
+        let choices = [None, Some(0), Some(1), Some(2), Some(3)];
+        for mask in 0u32..(1 << choices.len()) {
+            let blocks: Vec<_> = choices.iter().copied().enumerate()
+                .filter_map(|(i, b)| ((mask >> i) & 1 != 0).then_some(b))
+                .collect();
+            for back in [false, true] {
+                for room in [false, true] {
+                    let kind = |b: Option<usize>| b.and_then(|i| fate.get(i).copied()).unwrap_or(Fate::Kept);
+                    let expected = blocks.iter().any(|&b| kind(b) == Fate::Emptied)
+                        || (back && blocks.iter().any(Option::is_none))
+                        || (room && blocks.iter().any(|&b| kind(b) == Fate::Kept));
+                    assert_eq!(idle_order_needed(blocks.iter().copied(), &fate, back, room), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
