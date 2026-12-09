@@ -5738,3 +5738,54 @@ drivers reported a 16-byte sampler descriptor increment. The production
 `sampler_heaps_back_2048_slots_and_reserve_null_sentinel` test passed on both
 drivers. The kernel GPU logs were clear. The measurements cover descriptor
 initialization.
+
+## Size card memory for 16 GB cards (RX 7800 XT)
+
+Four of the card-memory defaults were chosen for the 20 GB RX 7900 XT and
+switched at a DXGI budget of 16 GiB, which a 16 GB card does not reach: the
+RX 7900 XT's 20 GB report 18,037 MB (about 88 %), so a 16 GB card would report
+about 14 GiB, less what other processes hold [inference: same share as the
+RX 7900 XT; read the real figure from `card_budget_mb` in the first run]. The
+RADV patch counts the title's own pages on the card as this process's memory
+(`radv_amdgpu_um_frame_track`), so the budget is not cut by them and `used`
+includes them.
+
+What changed (`crates/victory-gpu/src/{pool,resource,um}.rs`):
+
+| Setting | Before, on a 16 GB card | Now, on a 16 GB card | 20 GB card |
+| --- | --- | --- | --- |
+| Title room on the card (`um::card_kept_for_host`) | reach − 12 GiB ≈ 4 GiB | reach − 10.5 GiB ≈ 5.5 GiB | 8 GiB, unchanged |
+| Write-combined pools as static VRAM (follows the room: `LIVE_VRAM + bytes + 2 GiB <= room`) | `1w` (2,199 MiB) did not fit, paged | both fit (4,957 of ~5,600 MiB) | unchanged |
+| Texture room line / hard cap (`resource::HIGH_VRAM_BUDGET`) | 86 % / 92 % | 90 % / 94 % | 90 / 94, unchanged |
+| Shrink line in `resource` keep pass | 78 % | 88 % | 88, unchanged |
+| Texture pool pre-warm (`pool::prewarm_blocks_for`) | none | 4,096 MiB (64 blocks) | 8,192 MiB, unchanged |
+
+The budget line is now `pool::CARD_16GB_BUDGET` = 12 GiB (above every 12 GB
+card's budget [inference]); cards with 12 GB or less and cards with 20 GB or
+more get what they had. Each switch (`VICTORY_TITLE_VRAM_MB`,
+`VICTORY_TEXTURE_ROOM_PERCENT`, `VICTORY_TEXTURE_ROOM_CAP_PERCENT`,
+`VICTORY_TEXTURE_PREWARM_MB`) still overrides.
+
+Sum on a 16 GB card: title 5.5 GiB + pre-warm 4 GiB = 9.5 GiB, under the
+90 % line of a ~14 GiB budget (~12.7 GiB), which leaves the host about 7 GiB
+for its textures before the line [inference].
+
+How it was checked: `cargo check -p victory-gpu --tests --release` for
+`x86_64-pc-windows-msvc` is clean (only the two known `dead_code` warnings).
+New tests `pool::tests::prewarm_scales_to_sixteen_gb_cards` and
+`um::tests::a_sixteen_gb_card_gives_the_title_more_room`, and
+`resource::tests::high_vram_room_lines_scale_with_budget` updated for the
+12 GiB line. Not yet run: the suites under Wine, the card test, a measured run
+(no Wine or card where this was written).
+
+What the run should show, against a run of the commit before on the same
+RX 7800 XT (none recorded yet: the first step is that baseline):
+- the log's `card_mb_for_title` about 5,600 instead of about 4,000, and both
+  write-combined pools placed as static VRAM;
+- `card_budget_mb` about 14,000 [inference] and 64 pre-warmed texture blocks;
+- fewer texture copies let go and made again (`let_go` / `again`), and fewer
+  `bo_create` / `vm_update_wait` stalls over 20 ms in play;
+- `card_used_mb` staying under about 92 % of the budget, and no more
+  `over_cap` mip shrinking than before. If the card runs above 94 %, the
+  title room or the pre-warm is too large: lower `VICTORY_TITLE_VRAM_MB` to
+  4096 or `VICTORY_TEXTURE_PREWARM_MB` to 2048 for the next run.

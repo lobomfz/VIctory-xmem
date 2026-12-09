@@ -73,6 +73,20 @@ const STAGING_BLOCK: u64 = 16 << 20;
 /// (`0` disables).
 const PREWARM_DEFAULT_MB: u64 = 8192;
 const PREWARM_MIN_BUDGET: u64 = 16 << 30;
+/// Default pre-warm on 16 GB cards (budget from [`CARD_16GB_BUDGET`] up to
+/// [`PREWARM_MIN_BUDGET`]): half of [`PREWARM_DEFAULT_MB`]. The title's own
+/// pages on the card count in the budget's `used` (the RADV patch tracks them
+/// as this process's memory), and a 16 GB card gives it about 5.5 GiB
+/// (`um::card_kept_for_host`); 4 GiB of empty blocks beside that stays under
+/// the 90 % room line of a ~14 GiB budget [inference: budget about 88 % of
+/// the card, as the RX 7900 XT's 18,037 MB of 20 GB].
+const PREWARM_16GB_MB: u64 = 4096;
+/// The DXGI budget from which a card is sized as a 16 GB card or larger.
+/// A 16 GB card reports less than 16 GiB (the RX 7900 XT's 20 GB report
+/// 18,037 MB, about 88 %), so a line at 16 GiB put the RX 7800 XT and other
+/// 16 GB cards among the small ones [inference: about 14 GiB on a 16 GB card,
+/// less what other processes hold]. 12 GiB stays above every 12 GB card.
+pub(crate) const CARD_16GB_BUDGET: u64 = 12 << 30;
 const PREWARM_MAX_BLOCKS: usize = 128;
 /// Default 16 MiB staging blocks pre-warmed during loading on >18 GiB RAM
 /// hosts (36 x 16 MiB = 576 MiB), matching the initial-load + steady-state
@@ -94,10 +108,18 @@ fn prewarm_blocks(budget: u64) -> usize {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
     });
+    prewarm_blocks_for(configured, budget)
+}
+
+/// [`prewarm_blocks`] for `VICTORY_TEXTURE_PREWARM_MB` as read (`configured`):
+/// 8 GiB on budgets of 16 GiB and up, 4 GiB on 16 GB cards, none below; at
+/// most 48 % of the budget and [`PREWARM_MAX_BLOCKS`].
+fn prewarm_blocks_for(configured: Option<u64>, budget: u64) -> usize {
     let mb = match configured {
         Some(0) => return 0,
         Some(mb) => mb,
         None if budget >= PREWARM_MIN_BUDGET => PREWARM_DEFAULT_MB,
+        None if budget >= CARD_16GB_BUDGET => PREWARM_16GB_MB,
         None => return 0,
     };
     let cap_blocks = (budget.saturating_mul(48) / 100 / BLOCK) as usize;
@@ -1998,6 +2020,26 @@ pub(crate) unsafe fn texture_with_growth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prewarm_scales_to_sixteen_gb_cards() {
+        let gib = 1u64 << 30;
+        let blocks = |mb: u64| (mb / (BLOCK >> 20)) as usize;
+        // 12 GB cards and less: nothing unless asked.
+        assert_eq!(prewarm_blocks_for(None, 10 * gib), 0);
+        assert_eq!(prewarm_blocks_for(None, 12 * gib - 1), 0);
+        // A 16 GB card (about 14 GiB of budget): 4 GiB.
+        assert_eq!(prewarm_blocks_for(None, 14 * gib), blocks(4096));
+        // 20 GB (RX 7900 XT, 18,037 MB): 8 GiB, as before.
+        assert_eq!(prewarm_blocks_for(None, 18_037 << 20), blocks(8192));
+        // The 48 % cap and the switch still hold.
+        assert_eq!(
+            prewarm_blocks_for(Some(12_288), 14 * gib),
+            (14 * gib * 48 / 100 / BLOCK) as usize
+        );
+        assert_eq!(prewarm_blocks_for(Some(0), 18 * gib), 0);
+        assert_eq!(prewarm_blocks_for(Some(2048), 10 * gib), blocks(2048));
+    }
 
     #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {

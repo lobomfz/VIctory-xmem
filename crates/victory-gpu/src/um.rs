@@ -330,6 +330,17 @@ pub fn window_on_card(at: usize, len: usize) -> bool {
 }
 
 const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
+/// What a 16 GB card keeps for the host ([`card_kept_for_host`]): about
+/// 5.5 GiB for the title, where 12 GiB kept left it about 4 (half a 20 GB
+/// card's 8). 5.5 GiB holds both write-combined pools as static VRAM with
+/// their 2 GiB headroom (2,199 + 710 MiB + 2 GiB = 4,957 MiB,
+/// `STATIC_CARD_HEADROOM`), which 4 GiB did not; the host keeps about
+/// 7 GiB for its textures under a ~14 GiB budget's 90 % line [inference:
+/// budget about 88 % of the card, as on the RX 7900 XT].
+const CARD_KEPT_FOR_HOST_16GB: u64 = 10_752 << 20;
+/// What the CPU reaches of a 16 GB card's memory, give or take what the
+/// driver and firmware hold back.
+const CARD_16GB_REACH: std::ops::Range<u64> = (14 << 30)..(18 << 30);
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
 /// What `VICTORY_TITLE_VRAM_MB` leaves the host at least, of what the CPU reaches.
 const CARD_KEPT_FOR_HOST_AT_LEAST: u64 = 4 << 30;
@@ -593,6 +604,17 @@ fn symbol<T: Copy>(library: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
     Some(unsafe { std::mem::transmute_copy(&at) })
 }
 
+/// What the card keeps for the host when `VICTORY_TITLE_VRAM_MB` is unset, of
+/// the `reached` bytes the CPU reaches: [`CARD_KEPT_FOR_HOST_16GB`] on a 16 GB
+/// card, else [`CARD_KEPT_FOR_HOST`].
+fn card_kept_for_host(reached: u64) -> u64 {
+    if CARD_16GB_REACH.contains(&reached) {
+        CARD_KEPT_FOR_HOST_16GB
+    } else {
+        CARD_KEPT_FOR_HOST
+    }
+}
+
 fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
     let kinds = &memory.kinds[..memory.types as usize];
     let kind = kinds
@@ -606,7 +628,7 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
-    // The formula gives a 20 GB card 8 GiB for the title;
+    // The formula gives a 20 GB card 8 GiB for the title, a 16 GB card about 5.5;
     // `VICTORY_TITLE_VRAM_MB` names the room instead (read once: `load`).
     let room = match std::env::var("VICTORY_TITLE_VRAM_MB")
         .ok()
@@ -625,7 +647,7 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
             room
         }
         None => reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
+            .saturating_sub(card_kept_for_host(reached))
             .max(CARD_FOR_TITLE_AT_LEAST),
     };
     Some((kind as u32, room))
@@ -2235,6 +2257,26 @@ pub(crate) fn line() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sixteen_gb_card_gives_the_title_more_room() {
+        let gib = 1u64 << 30;
+        let title = |reached: u64| {
+            reached
+                .saturating_sub(card_kept_for_host(reached))
+                .max(CARD_FOR_TITLE_AT_LEAST)
+        };
+        // 20 GB: 8 GiB, as before; 24 GB: 12 GiB, as before.
+        assert_eq!(title(20 * gib), 8 * gib);
+        assert_eq!(title(24 * gib), 12 * gib);
+        // 16 GB (and a little under, as a driver reports it): about 5.5 GiB,
+        // enough for both write-combined pools as static VRAM.
+        assert_eq!(title(16 * gib), (16_384 - 10_752) << 20);
+        assert!(title(16 * gib - (64 << 20)) >= (2_199 + 710 + 2_048) << 20);
+        // 12 GB and less: unchanged (at least 1 GiB).
+        assert_eq!(title(12 * gib), CARD_FOR_TITLE_AT_LEAST);
+        assert_eq!(title(8 * gib), CARD_FOR_TITLE_AT_LEAST);
+    }
     use std::time::Instant;
     use windows::core::Interface;
 

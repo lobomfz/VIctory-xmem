@@ -2393,15 +2393,17 @@ pub(crate) fn stand_in_room(memory: Option<[u64; 4]>) -> bool {
 
 /// The share of the card's budget, in percent, up to which host copies of
 /// textures picked by index are made ([`room`]). On cards with a DXGI budget
-/// of 16 GiB or more (e.g. 20-24 GB cards), `86%` leaves ~2.5 GiB idle while
+/// from [`HIGH_VRAM_BUDGET`] (16 GB cards and up), `86%` leaves ~2.5 GiB idle while
 /// choking high-speed streaming and forcing heavy eviction churn; `90%` / `94%`
 /// still leaves ~1.1-1.8 GiB headroom below DXGI budget.
 #[cfg(windows)]
 const ROOM_PERCENT: u64 = 86;
 #[cfg(windows)]
 const ROOM_CAP_PERCENT: u64 = 92;
+/// 16 GB cards and up ([`crate::pool::CARD_16GB_BUDGET`]); was 16 GiB, which
+/// a 16 GB card's budget never reaches.
 #[cfg(windows)]
-const HIGH_VRAM_BUDGET: u64 = 16 << 30;
+const HIGH_VRAM_BUDGET: u64 = crate::pool::CARD_16GB_BUDGET;
 #[cfg(windows)]
 const HIGH_VRAM_ROOM_PERCENT: u64 = 90;
 #[cfg(windows)]
@@ -2450,14 +2452,14 @@ fn room_cap_percent_override() -> Option<u64> {
 }
 
 /// Effective soft room line for `budget`: `VICTORY_TEXTURE_ROOM_PERCENT` if
-/// set, else `90` on >=16 GiB budgets and `86` below.
+/// set, else `90` on budgets of 16 GB cards and up (>= 12 GiB) and `86` below.
 #[cfg(windows)]
 pub(crate) fn effective_room_percent(budget: u64) -> u64 {
     room_percent_for(room_percent_override(), budget)
 }
 
 /// Effective hard room cap for `budget`: `VICTORY_TEXTURE_ROOM_CAP_PERCENT` if
-/// set, else `94` on >=16 GiB budgets and `92` below.
+/// set, else `94` on budgets of 16 GB cards and up (>= 12 GiB) and `92` below.
 #[cfg(windows)]
 pub(crate) fn effective_room_cap_percent(budget: u64) -> u64 {
     room_cap_percent_for(room_cap_percent_override(), budget)
@@ -2465,7 +2467,7 @@ pub(crate) fn effective_room_cap_percent(budget: u64) -> u64 {
 
 /// Effective eviction line for `vram_plan_at`: follows `effective_room_percent`
 /// when `VICTORY_TEXTURE_KEEP=line` OR when `VICTORY_TEXTURE_ROOM_PERCENT` is
-/// unset (so >=16 GiB cards align eviction with their `90%` room line), else
+/// unset (so 16 GB cards and up align eviction with their `90%` room line), else
 /// keeps the legacy `86%` line.
 #[cfg(windows)]
 pub(crate) fn effective_keep_line(budget: u64) -> u64 {
@@ -3961,7 +3963,7 @@ pub(crate) fn let_go_idle() {
     }
     let shrink_needed = keep.room != u64::MAX
         || memory.is_none_or(|[budget, used, ..]| {
-            let pct = if budget >= (16 << 30) { 88 } else { 78 };
+            let pct = if budget >= crate::pool::CARD_16GB_BUDGET { 88 } else { 78 };
             budget == 0 || used.saturating_mul(100) >= budget.saturating_mul(pct)
         });
     if shrink_needed {
@@ -7697,13 +7699,16 @@ float4 lit() : SV_Target { return 1.0; }
     #[test]
     fn high_vram_room_lines_scale_with_budget() {
         let gib = 1u64 << 30;
-        // Below 16 GiB DXGI budget: legacy 86 / 92 defaults.
+        // Below a 16 GB card's budget (12 GB cards and less): 86 / 92.
         assert_eq!(room_percent_for(None, 0), 86);
-        assert_eq!(room_percent_for(None, 12 * gib), 86);
-        assert_eq!(room_percent_for(None, 16 * gib - 1), 86);
-        assert_eq!(room_cap_percent_for(None, 12 * gib), 92);
-        assert_eq!(room_cap_percent_for(None, 16 * gib - 1), 92);
-        // At or above 16 GiB DXGI budget (e.g. RX 7900 XT 18,037 MB): 90 / 94.
+        assert_eq!(room_percent_for(None, 10 * gib), 86);
+        assert_eq!(room_percent_for(None, 12 * gib - 1), 86);
+        assert_eq!(room_cap_percent_for(None, 10 * gib), 92);
+        assert_eq!(room_cap_percent_for(None, 12 * gib - 1), 92);
+        // A 16 GB card (RX 7800 XT, about 14 GiB of budget): 90 / 94.
+        assert_eq!(room_percent_for(None, 14 * gib), 90);
+        assert_eq!(room_cap_percent_for(None, 14 * gib), 94);
+        // 20 GB and up (e.g. RX 7900 XT 18,037 MB): 90 / 94.
         assert_eq!(room_percent_for(None, 16 * gib), 90);
         assert_eq!(room_percent_for(None, 18 * gib), 90);
         assert_eq!(room_cap_percent_for(None, 16 * gib), 94);
