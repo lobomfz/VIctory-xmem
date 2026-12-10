@@ -39,7 +39,7 @@ use crate::host::HostList;
 use crate::resource::HostTexture;
 
 mod slot;
-pub(crate) use slot::Trigger;
+pub(crate) use slot::{Trigger, previous_present_fence};
 
 const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 const OK: u32 = 0;

@@ -8974,6 +8974,17 @@ const BUFFERS: u32 = 3;
 // Pacing comes from the present's place in the stream; at 1 the compositor's throttling of a hidden window blocks the sender.
 const DIRECT_SYNC_INTERVAL: u32 = 0;
 
+// queue the new copy first, then let the preceding present reach its GPU fence
+// before handing another present to the compositor. Opt-in until display A/B.
+fn pace_direct_present(previous: &mut u64, flown: u64) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let enabled = *ON.get_or_init(|| std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN_DIRECT_PACE").is_some_and(|v| v == "1"));
+    let wait = crate::framegen::previous_present_fence(previous, flown, enabled);
+    if wait != 0 {
+        relay_wait(WHY_PRESENT, |_| FINISHED.load(Ordering::Acquire) >= wait);
+    }
+}
+
 /// Pace each non-framegen `Present` against the prior presented frame's GPU
 /// landing (`VICTORY_PRESENT_PACE=0` disables; on by default). Keeps one full
 /// frame queued ahead on the GPU (zero GPU idle bubble) while stopping
@@ -10180,6 +10191,7 @@ impl Host {
             direct_composer_failed,
             deferred,
             present_timing,
+            prev_present_flown,
             format,
             ..
         } = p;
@@ -10383,6 +10395,7 @@ impl Host {
         ahead[i].2 = held;
         #[cfg(feature = "diagnostics")]
         crate::replay::record::present(texture, state);
+        pace_direct_present(prev_present_flown, flown);
         let mut showing = crate::timeline::span("the host's Present");
         let started = std::time::Instant::now();
         // SAFETY: our swap chain; its current buffer holds G+U.
@@ -10417,6 +10430,7 @@ impl Host {
         if failed {
             fg.present_failed(swap_chain, status.0 as u32);
         }
+        *prev_present_flown = 0;
         crate::framegen::direct_broken();
         let presented = self.present_real(p, frame, !failed, &mut showing);
         showing.end();
@@ -10431,13 +10445,15 @@ impl Host {
         generated: bool,
         showing: &mut crate::timeline::Span,
     ) -> bool {
-        if !self.copy_real(p) {
+        let Some(flown) = self.copy_real(p) else {
+            p.prev_present_flown = 0;
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(frame, "FidelityFX frame generation (direct): a real frame not copied to the back buffer; not presented");
             });
             return false;
-        }
+        };
+        pace_direct_present(&mut p.prev_present_flown, flown);
         let started = std::time::Instant::now();
         // SAFETY: our swap chain; its current buffer holds R.
         let status = unsafe { p.swap_chain.Present(DIRECT_SYNC_INTERVAL, DXGI_PRESENT(0)) };
@@ -10446,9 +10462,9 @@ impl Host {
     }
 
     // On the host queue right before its Present, so DXGI's current back buffer is the one written.
-    fn copy_real(&self, p: &mut Presenter) -> bool {
+    fn copy_real(&self, p: &mut Presenter) -> Option<u64> {
         let Some(real) = p.direct.as_ref().and_then(|fg| fg.real_texture()) else {
-            return false;
+            return None;
         };
         let finished = FINISHED.load(Ordering::Acquire);
         let Some(i) = p
@@ -10462,7 +10478,7 @@ impl Host {
                 Some(p.direct_copies.len() - 1)
             })
         else {
-            return false;
+            return None;
         };
         let copy = &p.direct_copies[i].0;
         copy.reset();
@@ -10471,7 +10487,7 @@ impl Host {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 copy.close();
-                return false;
+                return None;
             };
             copy.keep(&real);
             copy.keep(&back);
@@ -10490,7 +10506,7 @@ impl Host {
         }
         copy.close();
         p.direct_copies[i].1 = self.execute_own(copy);
-        true
+        Some(p.direct_copies[i].1)
     }
 
     /// After every real present, plain or direct; `generated`: frame generation was armed for it.

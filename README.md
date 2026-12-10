@@ -747,3 +747,6 @@ Third-party code built in from source: [libdeflate](https://github.com/ebiggers/
 Biggers, 2024 Google LLC) through the crates `libdeflate-sys` and `libdeflater` (Apache-2.0), pinned to 1.26.1 in
 `Cargo.lock`, used by `VICTORY_DSTORAGE_LIBDEFLATE`. Cargo compiles its C files with `clang-cl` against the Windows
 SDK of `setup.sh sdk`, which the build uses already, so there is no extra step.
+
+
+For direct FrameGen pacing experiments (#632), set `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT_PACE=1` with `VICTORY_PRESENT_TIMING=1`. The current copy is queued before waiting for the preceding present's GPU fence; the real/generated order and rendering are unchanged. This may reduce bursts of Present calls but can affect rendered FPS. Off by default; display A/B verification is needed.
