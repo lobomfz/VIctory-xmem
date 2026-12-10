@@ -31,6 +31,7 @@ use crate::{HleExport, HleModule, hle_export};
 const SOCKET_ERROR: i32 = -1;
 const INVALID_SOCKET: Socket = !0;
 const WSAEINVAL: i32 = 10022;
+const WSAEOPNOTSUPP: i32 = 10045;
 const WSAEADDRNOTAVAIL: i32 = 10049;
 const WSAENETUNREACH: i32 = 10051;
 const WSASERVICE_NOT_FOUND: i32 = 10108;
@@ -320,9 +321,19 @@ pub(crate) extern "system" fn WSAConnectByList(
             return 0;
         }
     }
-    host!("ws2_32.dll", "WSAConnectByList": extern "system" fn(Socket, *const u8, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
-        s, list, local_len, local, remote_len, remote, timeout, reserved,
-    )
+    // Wine may not export WSAConnectByList; fail closed instead of panicking.
+    let Some(address) = crate::host::function("ws2_32.dll", "WSAConnectByList") else {
+        return connect_by_list_unavailable();
+    };
+    // SAFETY: the System32 export has the Winsock ABI used by this wrapper.
+    let connect: extern "system" fn(Socket, *const u8, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32 =
+        unsafe { std::mem::transmute(address) };
+    connect(s, list, local_len, local, remote_len, remote, timeout, reserved)
+}
+
+fn connect_by_list_unavailable() -> i32 {
+    wsa_error(WSAEOPNOTSUPP);
+    0
 }
 
 pub(crate) extern "system" fn WSAJoinLeaf(
@@ -956,6 +967,20 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_connect_by_list_returns_winsock_error() {
+        let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let last_error = host!("ws2_32.dll", "WSAGetLastError": extern "system" fn() -> i32);
+        assert_eq!(connect_by_list_unavailable(), 0);
+        assert_eq!(last_error(), WSAEOPNOTSUPP);
+        if crate::host::function("ws2_32.dll", "WSAConnectByList").is_none() {
+            let null = std::ptr::null_mut::<c_void>();
+            assert_eq!(WSAConnectByList(INVALID_SOCKET, null.cast(), null.cast(), null,
+                null.cast(), null, null, null), 0);
+            assert_eq!(last_error(), WSAEOPNOTSUPP);
+        }
+    }
+
+    #[test]
     fn only_loopback_is_reachable() {
         // Also starts Winsock for the raw calls below.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1110,9 +1135,9 @@ mod tests {
         }
         // Every override names a real export of its DLL. Some exports only
         // exist on newer Windows (WinHttpGetProxySettingsEx is absent from
-        // Windows 10's winhttp.dll); the HLE supplies those itself, so skip
-        // them only when the host really lacks them.
-        const NEWER_WINDOWS_ONLY: &[&str] = &["WinHttpGetProxySettingsEx"];
+        // Windows 10's winhttp.dll) or are absent from Wine (WSAConnectByList).
+        // The HLE handles their absence explicitly.
+        const OPTIONAL_HOST_EXPORTS: &[&str] = &["WinHttpGetProxySettingsEx", "WSAConnectByList"];
         for e in m.exports.iter().filter(|e| !e.name.starts_with('#')) {
             let dll = if e.name.starts_with("WinHttp") {
                 "winhttp.dll"
@@ -1120,7 +1145,7 @@ mod tests {
                 "ws2_32.dll"
             };
             let present = crate::host::function(dll, e.name).is_some();
-            if !present && NEWER_WINDOWS_ONLY.contains(&e.name) {
+            if !present && OPTIONAL_HOST_EXPORTS.contains(&e.name) {
                 continue;
             }
             assert!(present, "{dll} lacks {}", e.name);
