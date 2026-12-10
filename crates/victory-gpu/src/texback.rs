@@ -340,6 +340,16 @@ pub(crate) fn flush() {
     }
 }
 
+fn prefer_ram(at: usize, len: usize) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| crate::switch::on("VICTORY_TEXBACK_RAM"))
+        && crate::um::touches_card(at, len)
+    {
+        // Let the residency worker bring the backing to RAM for future writes.
+        crate::um::residency::note_cpu_access(at, len);
+    }
+}
+
 fn put(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
@@ -390,10 +400,10 @@ fn put(back: &Back) {
                 .and_then(|n| n.checked_add(row_bytes))
                 .and_then(|n| n.checked_add(src_off))
         };
-        if back.rows[0] as usize >= rows
+        if let Some(dst_end) = dst_end.filter(|&end| end <= size)
+            && back.rows[0] as usize >= rows
             && src_pitch >= row_bytes
             && dst_pitch >= row_bytes
-            && dst_end.is_some_and(|e| e <= size)
             && src_end.is_some_and(|e| e as u64 <= back.size)
         {
             let mut data = std::ptr::null_mut();
@@ -421,6 +431,7 @@ fn put(back: &Back) {
                         crate::host::copy_mapped(dst_row, src_row, row_bytes, true);
                     }
                 }
+                prefer_ram(at + dst_off, dst_end - dst_off);
             }
             // SAFETY: mapped above; CPU read-only range.
             unsafe { back.buffer.Unmap(0, Some(&empty_write)) };
@@ -499,6 +510,7 @@ fn put(back: &Back) {
     // SAFETY: mapped above; CPU read-only range.
     unsafe { back.buffer.Unmap(0, Some(&empty_write)) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    prefer_ram(at, size);
     if back.ticket.valid.load(Ordering::Acquire) {
         KEPT.lock()
             .unwrap_or_else(|e| e.into_inner())

@@ -1067,7 +1067,8 @@ pub(super) fn touched(at: usize) {
     strike(&paged, index);
 }
 
-pub(crate) fn read_through(at: usize, len: usize) {
+/// Marks paged card backing that the CPU accesses through a mapped window.
+pub(crate) fn note_cpu_access(at: usize, len: usize) {
     if len < READ || !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
