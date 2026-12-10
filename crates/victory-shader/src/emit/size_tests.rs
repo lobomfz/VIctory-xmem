@@ -4,7 +4,7 @@
 //! on the host GPU and WARP.
 
 use super::host::{Stride, View};
-use super::waterfall_tests::run;
+use super::waterfall_tests::{run, run_with_wave_requirement};
 use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -15,6 +15,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 /// s0 and the view heap at s1; `srv`: the dwords and the stride of the used
 /// resource at the table's first entry (the third is a raw UAV).
 fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
+    build_with_wave(words, srv).map(|(shader, _)| shader)
+}
+
+fn build_with_wave(words: &[u32], srv: (u8, u32)) -> Result<(HostShader, Option<u32>), ShaderError> {
     let param = |root, user_data| RootParam {
         root,
         table_offset_dwords: 0,
@@ -63,6 +67,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         prims: Vec::new(),
         mesh_stride: 0,
     })?;
+    let wave_size = lowered.wave_size;
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -81,7 +86,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
     } else {
         eprintln!("no dxil.dll; validation skipped");
     }
-    Ok(shader)
+    Ok((shader, wave_size))
 }
 
 /// The table at s[2:3], its raw UAV's descriptor in s[20:23].
@@ -562,14 +567,17 @@ fn a_reused_descriptor_register_read_only_behind_its_flag() {
     ];
     // Its size read first (`SIZES`), as the title's passes do: what makes it a texture.
     let words = [TABLE, FROM_HEAP, SIZES, &reuse, STORE].concat();
-    let shader = build(&words, (8, 0)).expect("translates");
+    let (shader, wave_size) = build_with_wave(&words, (8, 0)).expect("translates");
+    // The mask-as-data path requires a console wave32. WARP may only
+    // support smaller waves, which cannot create this exact pipeline.
+    assert_eq!(wave_size, Some(32));
     let (one, texels) = ([[0.0; 4]; 1], [[0.0; 4]; 15]);
     let views = [
         View::Texture(1, 1, &one),
         View::Texture(5, 3, &texels),
         View::RawUav(2),
     ];
-    for (label, got) in run(&shader, &views) {
+    for (label, got) in run_with_wave_requirement(&shader, &views, wave_size) {
         assert_eq!(got[..2], [7, 0], "{label}");
     }
 }

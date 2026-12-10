@@ -244,6 +244,10 @@ impl Host {
     /// `WaveSize(32)` cannot be made on a host that runs 64-lane waves only
     /// (GCN cards such as Polaris).
     pub fn runs_wave32(&self) -> bool {
+        self.wave_lane_range().is_ok_and(|(min, max)| (min..=max).contains(&32))
+    }
+
+    pub(crate) fn wave_lane_range(&self) -> Result<(u32, u32), String> {
         let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         // SAFETY: a feature structure of the requested type and size.
         unsafe {
@@ -253,7 +257,8 @@ impl Host {
                 size_of_val(&waves) as u32,
             )
         }
-        .is_ok_and(|()| (waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&32))
+        .map_err(err)?;
+        Ok((waves.WaveLaneCountMin, waves.WaveLaneCountMax))
     }
 
     /// The root signature translated shaders expect: user data per stage
