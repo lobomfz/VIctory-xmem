@@ -24,7 +24,7 @@ def take(pattern):
 
 mark_tail = take(r"(static void\nradv_amdgpu_cs_mark_l2_wb_tail\(.*?\n\})")
 mark_flags = take(r"(static void\nradv_amdgpu_cs_mark_l2_wb_flags\(.*?\n\})")
-unchain = take(r"(acs->chain_rb_wb_dirty = [^;]+;)")
+unchain = take(r"^[ \t]*(acs->chain_rb_wb_dirty = [^;]+;)")
 chain_guard = take(r"(const bool incoming_rb_wb = acs->chain_rb_wb_dirty;\n\s*if \(incoming_rb_wb && next_acs->needs_pre_rb_l2_wb\)\n\s*return false;)")
 chain_next = take(r"(next_acs->chain_rb_wb_dirty =\s*[^;]+;)")
 count_pass = take(r"(if \(c->needs_l2_wb_tail\)\n\s*need_l2_wb = true;\n\s*if \(c->[^)]*\) \{\n\s*pending_rb_wb = true;\n\s*need_l2_wb = true;\n\s*\} else if \(c->clears_rb_l2_wb\) \{\n\s*pending_rb_wb = false;\n\s*\})")
