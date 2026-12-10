@@ -430,7 +430,7 @@ impl LowerIndex {
 
 #[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_with_exits(parts, false, false, false, false, false, false, None)
+    lower_with_exits(parts, false, false, false, false, false, false, None, false)
 }
 
 pub(super) fn lower_with_exits(
@@ -442,6 +442,7 @@ pub(super) fn lower_with_exits(
     early_depth: bool,
     loop_probe: bool,
     fault_tag: Option<u32>,
+    cascade_tiles: bool,
 ) -> Result<Lowered, ShaderError> {
     lower_mode(
         parts,
@@ -453,6 +454,7 @@ pub(super) fn lower_with_exits(
         early_depth,
         loop_probe,
         fault_tag,
+        cascade_tiles,
     )
 }
 
@@ -483,7 +485,7 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// bc3cd4b0, which does so for two of the programs by their digests).
 #[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_mode(parts, counted, false, false, false, false, false, false, None)
+    lower_mode(parts, counted, false, false, false, false, false, false, None, false)
 }
 
 fn lower_mode(
@@ -496,6 +498,7 @@ fn lower_mode(
     early_depth: bool,
     loop_probe: bool,
     fault_tag: Option<u32>,
+    cascade_tiles: bool,
 ) -> Result<Lowered, ShaderError> {
     if SAMPLE_COVERAGE.get() && (parts.native.stage != HwStage::Ps || early_depth || pages || ray_probe || sick || loop_probe || fault_tag.is_some()) {
         return Err(ShaderError::Unsupported { offset: 0, what: "sample coverage with incompatible stage or instrumentation" });
@@ -511,6 +514,7 @@ fn lower_mode(
             early_depth,
             loop_probe,
             fault_tag,
+            cascade_tiles,
             plan,
         )
     };
@@ -554,6 +558,7 @@ fn lower_mode_with(
     early_depth: bool,
     loop_probe: bool,
     fault_tag: Option<u32>,
+    cascade_tiles: bool,
     plan: rayquery::Plan,
 ) -> Result<Lowered, ShaderError> {
     let idx = LowerIndex::build(parts);
@@ -567,6 +572,7 @@ fn lower_mode_with(
         lower.ray_probe = ray_probe;
         lower.loop_probe = loop_probe;
         lower.fault_tag = fault_tag;
+        lower.cascade_tiles = cascade_tiles;
         lower.sick = sick && lower.s.pixel;
         if early_depth && !(lower.s.pixel && QUAD_MASK.get()) {
             lower.s.flags |= flags::EARLY_DEPTH_STENCIL;
@@ -964,6 +970,7 @@ struct Lower<'a> {
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     shadow_exits: bool,
+    cascade_tiles: bool,
     write_pages: bool,
     ray_probe: bool,
     loop_probe: bool,
@@ -3128,6 +3135,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             shadow_exits: false,
+            cascade_tiles: false,
             write_pages: false,
             ray_probe: false,
             loop_probe: false,
@@ -19124,7 +19132,21 @@ impl<'a> Lower<'a> {
             }
         }
         let c = self.cur;
-        let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
+        let shadow_place = (typed && !d16 && self.cascade_tiles)
+            .then(|| self.table_place(src))
+            .flatten();
+        let uint_tile_list = super::cascade_tiles::accesses_tile_list(shadow_place);
+        // The cascade reads a scalar R32_UINT SRV at table 0, dword 40.
+        let uint_shadow_srv = count == 1
+            && inst.machine.offset == 0x0a4c
+            && shadow_place == Some((0, 40))
+            && !store
+            && atomic.is_none();
+        let uint_buffer_load = uint_tile_list || uint_shadow_srv;
+        let uav = uint_tile_list
+            || store
+            || atomic.is_some()
+            || (!uint_shadow_srv && used.is_some_and(|u| u.kind == ResourceType::Uav));
         let mut u = if uav { 0x1000 } else { 0 };
         if uav && !typed && self.entry(src).is_some_and(|e| self.coherent.contains(&e)) {
             u |= 0x4000;
@@ -19336,7 +19358,14 @@ impl<'a> Lower<'a> {
             }
             let mut args = Vec::new();
             let mut told = None;
-            let (op, name) = if typed {
+            let (op, name) = if uint_tile_list {
+                let h = self.handle(site, src, false, (10 | u, 0x105))?;
+                let index = index.unwrap_or(self.s.m.i32(0));
+                // DXIL requires four values even for a scalar typed UAV.
+                let zero = self.s.m.i32(0);
+                args.extend([h, index, iu, vals[0], zero, zero, zero]);
+                (69, "bufferStore.i32")
+            } else if typed {
                 // shortcut: typed stores are taken to write all four channels
                 // of a float format.
                 // One to three channels (`buffer_store_format_x/xy/xyz`): the
@@ -19490,8 +19519,9 @@ impl<'a> Lower<'a> {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
             let index = index.unwrap_or(self.s.m.i32(0));
-            if halves {
-                let h = self.handle(site, src, false, (10 | u, 0x405))?;
+            if halves || uint_buffer_load {
+                let component = if uint_buffer_load { 0x105 } else { 0x405 };
+                let h = self.handle(site, src, false, (10 | u, component))?;
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 self.s.op(
@@ -19608,7 +19638,11 @@ impl<'a> Lower<'a> {
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
-            let x = if halves { x } else { self.as_int(x) };
+            let x = if halves || uint_buffer_load {
+                x
+            } else {
+                self.as_int(x)
+            };
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
@@ -23591,7 +23625,7 @@ mod tests {
             mesh_stride: 0,
         };
         let lowered = super::with_quad_mask(|| {
-            super::lower_with_exits(&parts, false, false, false, false, true, false, None)
+            super::lower_with_exits(&parts, false, false, false, false, true, false, None, false)
         })
         .unwrap();
         assert!(

@@ -393,7 +393,7 @@ pub fn keys(dir: &Path) -> Vec<String> {
     warm_catalog(dir).0
 }
 
-pub const SHADOW_REVISION: &str = "shadow-bounds-1+cull-write-pages-1";
+pub const SHADOW_REVISION: &str = "shadow-bounds-1+cull-write-pages-1+cascade-tile-u32-1";
 
 pub fn warm_catalog(dir: &Path) -> (Vec<String>, HashSet<usize>) {
     let mut keys = Vec::new();
@@ -414,6 +414,7 @@ pub fn warm_catalog(dir: &Path) -> (Vec<String>, HashSet<usize>) {
                 .any(|shader| {
                     victory_shader::emit::shadow_mask::applies_to_hash(&shader[1..])
                         || victory_shader::emit::write_pages::applies_to_hash(&shader[1..])
+                        || victory_shader::emit::cascade_tiles::applies_to_hash(&shader[1..])
                 })
         {
             revised.insert(n);
