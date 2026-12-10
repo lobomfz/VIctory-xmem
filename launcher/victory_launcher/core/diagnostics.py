@@ -50,6 +50,8 @@ _DRM_PANIC_REGISTRATION_RE = re.compile(
 
 
 _PLAY_EXIT_RE = re.compile(r"=== VIctory Play exited with code [1-9][0-9]* ===", re.IGNORECASE)
+_WINE_EXIT_RE = re.compile(r"Wine exited with code [1-9][0-9]*(?:\s|$)", re.IGNORECASE)
+_WINE_FRAME_RE = re.compile(r"^\s*(?:=>\s*)?(\d+)\s+0x[0-9a-f]+\s", re.IGNORECASE)
 
 
 _SYSRQ_HELP_RE = re.compile(r"(?:^|\s)sysrq:\s+HELP\s*:", re.IGNORECASE)
@@ -97,11 +99,13 @@ def find_highlights(lines: Iterable[str], limit: int = MAX_HIGHLIGHTS) -> list[s
     out: list[str] = []
     for line in lines:
         clean = line.rstrip()
+        frame = _WINE_FRAME_RE.match(clean)
         if (
             not clean
             or _DRM_PANIC_REGISTRATION_RE.search(clean)
             or _SYSRQ_HELP_RE.search(clean)
-            or not _HIGHLIGHT_RE.search(clean)
+            or (frame is not None and frame.group(1) != "0")
+            or (frame is None and not _HIGHLIGHT_RE.search(clean))
         ):
             continue
         key = re.sub(r"\d+", "#", clean)[:200]
@@ -346,7 +350,14 @@ def build_issue_url(report: DiagnosticReport, *, filename: str) -> str:
     """Prefilled 'new issue' URL: summary table and the first error lines; the file is attached by hand."""
     title = "Crash report: "
     # a launcher exit status is a symptom; prefer an actual preceding error
-    first = next(
+    specific = next(
+        (line for line in reversed(report.highlights)
+         if not _PLAY_EXIT_RE.fullmatch(line.strip())
+         and not _WINE_EXIT_RE.match(line.strip())
+         and not _WINE_FRAME_RE.match(line)),
+        "",
+    )
+    first = specific or next(
         (line for line in reversed(report.highlights) if not _PLAY_EXIT_RE.fullmatch(line.strip())),
         report.highlights[-1] if report.highlights else "",
     )
