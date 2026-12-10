@@ -37,6 +37,12 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
 #[cfg(any(windows, test))]
 const SERIES_S_LARGEST_OUTPUT: (u32, u32) = (1920, 1080);
 
+/// The Series S profile has no verified custom built-in render scale.
+#[cfg(any(windows, test))]
+fn ignore_render_scale(console: Console, asked: Option<&str>) -> bool {
+    matches!(console, Console::SeriesS) && asked.is_some_and(|s| !s.trim().is_empty())
+}
+
 /// Series S has no verified custom FidelityFX render scale.
 #[cfg(any(windows, test))]
 fn ignore_ffx_scale(console: Console, asked: Option<&str>) -> bool {
@@ -179,6 +185,17 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     victory_core::menu::clear_attention();
+    if ignore_render_scale(
+        console,
+        std::env::var("VICTORY_RENDER_SCALE").ok().as_deref(),
+    ) {
+        victory_core::menu::needs_attention(
+            "VICTORY_RENDER_SCALE",
+            "custom built-in render scale needs the Series X profile (CONSOLE=series-x)",
+        );
+        // SAFETY: nothing else is running yet; the title has not started.
+        unsafe { std::env::remove_var("VICTORY_RENDER_SCALE") };
+    }
     let mut fsr = fsr::FsrPreset::requested()?;
     // A switch that can't work here is turned off for this run, and the menu
     // marks it, instead of the game not starting.
@@ -1066,7 +1083,20 @@ pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<(
 
 #[cfg(test)]
 mod series_s_output_tests {
-    use super::{ignore_4k_render_scale, ignore_ffx_scale, series_s_output, Console};
+    use super::{ignore_4k_render_scale, ignore_ffx_scale, ignore_render_scale, series_s_output, Console};
+
+    #[test]
+    fn custom_render_scale_requires_series_x() {
+        for scale in ["0.5", "0.67", "0.75", "0.85", "1.0", " 0.75 ", "invalid"] {
+            assert!(ignore_render_scale(Console::SeriesS, Some(scale)), "{scale}");
+            assert!(!ignore_render_scale(Console::SeriesX, Some(scale)), "{scale}");
+        }
+        for console in [Console::SeriesS, Console::SeriesX] {
+            for scale in [None, Some(""), Some(" ")] {
+                assert!(!ignore_render_scale(console, scale));
+            }
+        }
+    }
 
     #[test]
     fn series_x_4k_guards_render_scale_above_067_without_fsr() {
