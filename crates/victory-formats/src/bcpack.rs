@@ -103,6 +103,11 @@ pub struct Tables {
     bucket: Box<[[u8; 256]; MODELS]>,
     /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
     recip: [[u64; BUCKETS]; MODELS],
+    // shared AVX2 lookup tables, padded to sixteen buckets per model
+    #[cfg(target_arch = "x86_64")]
+    simd_packed: Box<[u32; MODELS * 16]>,
+    #[cfg(target_arch = "x86_64")]
+    simd_recip: Box<[u32; MODELS * 16]>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -264,7 +269,23 @@ impl Tables {
                 (ep, ix)
             })
             .collect();
+        #[cfg(target_arch = "x86_64")]
+        let (simd_packed, simd_recip) = {
+            let mut packed = Box::new([0u32; MODELS * 16]);
+            let mut inverse = Box::new([0u32; MODELS * 16]);
+            for m in 0..MODELS {
+                for b in 0..m / 16 + 2 {
+                    packed[m * 16 + b] = start[m][b] << 16 | freq[m][b];
+                    inverse[m * 16 + b] = recip[m][b] as u32;
+                }
+            }
+            (packed, inverse)
+        };
         Ok(Tables {
+            #[cfg(target_arch = "x86_64")]
+            simd_packed,
+            #[cfg(target_arch = "x86_64")]
+            simd_recip,
             bc7_pack: ctrl7.iter().map(|&c| Bc7Pack::new(c)).collect(),
             bc6_pack: (0..BC6_CODE.len()).map(Bc6Pack::new).collect(),
             freq,
@@ -597,8 +618,8 @@ mod x86 {
         unsafe fn cmpgt(self, b: Self) -> Self;
         unsafe fn cmpeq(self, b: Self) -> Self;
         unsafe fn min(self, b: Self) -> Self;
-        /// The larger of the two, unsigned.
-        unsafe fn maxu(self, b: Self) -> Self;
+        /// Gathers words from the shared model table; every index is in bounds.
+        unsafe fn gather(p: *const u32, index: Self) -> Self;
         /// `mask ? b : self`.
         unsafe fn blend(self, b: Self, mask: Self) -> Self;
         /// Bit `i` set where lane `i`'s top bit is.
@@ -675,8 +696,8 @@ mod x86 {
             unsafe { _mm256_min_epi32(self, b) }
         }
         #[inline(always)]
-        unsafe fn maxu(self, b: Self) -> Self {
-            unsafe { _mm256_max_epu32(self, b) }
+        unsafe fn gather(p: *const u32, index: Self) -> Self {
+            unsafe { _mm256_i32gather_epi32::<4>(p.cast(), index) }
         }
         #[inline(always)]
         unsafe fn blend(self, b: Self, mask: Self) -> Self {
@@ -811,8 +832,8 @@ mod x86 {
             unsafe { _mm_min_epi32(self, b) }
         }
         #[inline(always)]
-        unsafe fn maxu(self, b: Self) -> Self {
-            unsafe { _mm_max_epu32(self, b) }
+        unsafe fn gather(p: *const u32, index: Self) -> Self {
+            unsafe { _mm_i32gather_epi32::<4>(p.cast(), index) }
         }
         #[inline(always)]
         unsafe fn blend(self, b: Self, mask: Self) -> Self {
@@ -900,15 +921,12 @@ mod x86 {
         long: [u32; 16],
     }
 
-    /// Per lane, the buckets of its model: `start` biased for the signed
-    /// compare against slots, `start << 16 | frequency` (the greatest
-    /// eligible one is the slot's bucket), and the reciprocal's low half.
+    /// Per-lane bucket boundaries biased for signed slot comparison.
+    /// Frequencies and reciprocals are shared by all lanes.
     #[derive(Default)]
     #[repr(align(32))]
     struct Models {
         start: [[u32; 16]; BUCKETS],
-        packed: [[u32; 16]; BUCKETS],
-        recip: [[u32; 16]; BUCKETS],
     }
 
     impl Models {
@@ -916,10 +934,7 @@ mod x86 {
         fn set(&mut self, t: &Tables, g: usize, model: u8) {
             let m = usize::from(model);
             for k in 0..BUCKETS {
-                let (s, f) = (t.start[m][k], t.freq[m][k]);
-                self.start[k][g] = s ^ 0x8000_0000;
-                self.packed[k][g] = if s < 1 << 16 { s << 16 | f } else { 0 };
-                self.recip[k][g] = t.recip[m][k] as u32;
+                self.start[k][g] = t.start[m][k] ^ 0x8000_0000;
             }
         }
     }
@@ -1090,33 +1105,18 @@ mod x86 {
             // The slot's bucket: the greatest start not above it.
             let slot = V::and(x, V::splat(0xffff));
             let slotx = V::xor(slot, sign);
-            let mut packed = V::load(cx.models.packed[0].as_ptr().add(base));
             let mut b = V::splat(BUCKETS as u32 - 1);
             for k in 1..BUCKETS {
                 let past = V::cmpgt(V::load(cx.models.start[k].as_ptr().add(base)), slotx);
-                packed = V::maxu(
-                    packed,
-                    V::andnot(past, V::load(cx.models.packed[k].as_ptr().add(base))),
-                );
                 b = V::add(b, past);
             }
+            // Model is 0..127 and bucket 0..8, including inactive lanes.
+            let index = V::or(V::shlv(load!(model), V::splat(4)), b);
+            let packed = V::gather(cx.t.simd_packed.as_ptr(), index);
             let f = V::and(packed, V::splat(0xffff));
             let zero_bucket = V::cmpeq(b, zero);
             let offset = V::sub(slot, packed.shr16());
-            let recip = |k: usize| V::load(cx.models.recip[k].as_ptr().add(base));
-            let has = |m: u32| V::cmpgt(V::and(b, V::splat(m)), zero);
-            let r = V::blend(recip(0), recip(1), has(1));
-            let r = V::blend(r, V::blend(recip(2), recip(3), has(1)), has(2));
-            let r = V::blend(
-                r,
-                V::blend(
-                    V::blend(recip(4), recip(5), has(1)),
-                    V::blend(recip(6), recip(7), has(1)),
-                    has(2),
-                ),
-                has(4),
-            );
-            let r = V::blend(r, recip(8), has(8));
+            let r = V::gather(cx.t.simd_recip.as_ptr(), index);
             // Offset / frequency, exactly: a 32-bit reciprocal and a 64-bit product.
             let mut q = V::interleave(
                 V::mul_wide(offset, r).hi32(),
@@ -1127,9 +1127,10 @@ mod x86 {
             // Bucket 0: symbol 0 on f[0] - 1 slots from slot 1.
             let f = V::add(f, zero_bucket);
             q = V::andnot(zero_bucket, q);
-            let rem = V::add(V::sub(offset, V::mullo(q, f)), zero_bucket);
             let sym = V::andnot(zero_bucket, V::add(q, V::shlv(one, V::sub(b, one))));
-            let x = V::blend(x, V::add(V::mullo(x.shr16(), f), rem), decode);
+            // wrapping distributivity also preserves bucket-zero slot zero
+            let next = V::add(V::mullo(V::sub(x.shr16(), q), f), V::add(offset, zero_bucket));
+            let x = V::blend(x, next, decode);
             // The fragment ends: back to the header with the state from
             // before the byte, or none on a reset.
             let x = V::blend(x, V::blend(old, zero, load!(reset)), end);
@@ -1165,12 +1166,14 @@ mod x86 {
         s.phase[g] = u32::from(lane.phase);
         s.long[g] = lane.long as u32;
         s.reset[g] = lane.reset as u32 * !0;
-        s.model[g] = u32::from(lane.model);
+        if s.model[g] != u32::from(lane.model) {
+            cx.models.set(cx.t, g, lane.model);
+            s.model[g] = u32::from(lane.model);
+        }
         s.need[g] = lane.need as u32 * !0;
         s.has_latch[g] = 0;
         s.x[g] = lane.x;
         s.left[g] = lane.left;
-        cx.models.set(cx.t, g, lane.model);
     }
 
     /// The schedule for a vector of lanes from `base`, in lane order: a lane
