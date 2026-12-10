@@ -405,13 +405,21 @@ pub(crate) struct Twin {
     /// that plane (8 bits a texel) and this the buffer the two are copied
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
-    pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    pub(crate) through: Option<Box<StencilCopy>>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+}
+
+// Only stencil twins allocate this metadata; ordinary twins retain the
+// original pointer-sized optional field and allocation footprint.
+#[cfg(windows)]
+pub(crate) struct StencilCopy {
+    pub(crate) buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    pub(crate) rows: Box<[windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>,
 }
 
 #[cfg(windows)]
@@ -547,28 +555,39 @@ fn twin_texture(
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
     let through = if stencil {
+        let mut stencil_rows = Vec::new();
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
         let mut bytes = 0;
-        // SAFETY: a plain query; the out pointer is ours.
+        stencil_rows.resize(planes as usize, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default());
+        // SAFETY: the output array has one entry for each stencil subresource.
         unsafe {
             host.device.GetCopyableFootprints(
                 &of,
                 planes,
                 planes,
                 0,
-                None,
+                Some(stencil_rows.as_mut_ptr()),
                 None,
                 None,
                 Some(&mut bytes),
             );
         }
+        #[cfg(test)]
+        {
+            let mut reference = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
+            unsafe {host.device.GetCopyableFootprints(&of,planes,planes,0,Some(reference.as_mut_ptr()),None,None,None);}
+            for (a,b) in reference.iter().zip(stencil_rows.iter()) {
+                assert_eq!((a.Offset,a.Footprint.Format,a.Footprint.Width,a.Footprint.Height,a.Footprint.Depth,a.Footprint.RowPitch),
+                           (b.Offset,b.Footprint.Format,b.Footprint.Width,b.Footprint.Height,b.Footprint.Depth,b.Footprint.RowPitch));
+            }
+        }
         let Some(buffer) = host.uav_buffer(bytes) else {
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
-        Some(buffer)
+        Some(Box::new(StencilCopy {buffer,rows:stencil_rows.into_boxed_slice()}))
     } else {
         None
     };
@@ -4245,7 +4264,7 @@ fn reap_dead_targets() {
                         })
                         && t.through
                             .as_ref()
-                            .is_none_or(|b| crate::host::references(b) == 1);
+                            .is_none_or(|b| crate::host::references(&b.buffer) == 1);
                     if !twin_sole {
                         continue;
                     }
@@ -8242,3 +8261,15 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(room_cap_percent_for_mode(Some(88), budget_20g, true), 88);
     }
 }
+
+#[cfg(all(test,windows))]
+pub(crate) fn test_stencil_twin_depth(format:u32, flags:u32)->This {
+    let heap=HeapProperties {kind:1,cpu_pages:0,pool:0,creation_nodes:0,visible_nodes:0};
+    let desc=ResourceDesc {dimension:3,alignment:0,width:64,height:64,depth_or_array_size:1,
+        mip_levels:1,format,sample_count:1,sample_quality:0,layout:0,flags};
+    let mut out=std::ptr::null();
+    assert_eq!(create_committed(std::ptr::null(),&heap,0,&desc,0,std::ptr::null(),
+        &RESOURCE_IIDS[0],&mut out),S_OK);
+    out
+}
+
