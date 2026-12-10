@@ -205,13 +205,19 @@ class DiagnosticsTests(unittest.TestCase):
             (root / "last.log").symlink_to(good)
             (root / "directory.log").mkdir()
             real_stat = Path.stat
+            real_lstat = Path.lstat
 
             def changing_stat(path, *args, **kwargs):
                 if path == blocked:
                     raise PermissionError("log unavailable")
                 return real_stat(path, *args, **kwargs)
 
-            with patch.object(Path, "stat", changing_stat):
+            def changing_lstat(path, *args, **kwargs):
+                if path == blocked:
+                    raise PermissionError("log unavailable")
+                return real_lstat(path, *args, **kwargs)
+
+            with patch.object(Path, "stat", changing_stat), patch.object(Path, "lstat", changing_lstat):
                 self.assertEqual(recent_logs(root), [good])
 
     def test_report_survives_log_removed_after_listing(self) -> None:
