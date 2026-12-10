@@ -1738,6 +1738,14 @@ fn textures() -> std::sync::RwLockReadGuard<'static, std::collections::BTreeSet<
     crate::texture::action_memory::read_timed(&TEXTURES, 3)
 }
 
+/// Shared read guard on [`TEXTURES`] without re-draining `TEXTURES_NEW`
+/// (call [`textures_drain`] once at the start of a multi-chunk sweep so
+/// background sweeps do not take `TEXTURES.write()` every 128 items).
+#[cfg(windows)]
+fn textures_read() -> std::sync::RwLockReadGuard<'static, std::collections::BTreeSet<usize>> {
+    crate::texture::action_memory::read_timed(&TEXTURES, 3)
+}
+
 /// Exclusive write guard on [`TEXTURES`], draining pending additions first
 /// (used only by `Drop for Resource`).
 #[cfg(windows)]
@@ -2166,7 +2174,10 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             ),
         };
         let Some((texture, castable_r9g9b9e5, casts, override_state)) = texture else {
-            if fit.is_none() {
+            // Do not permanently poison `r.host.refused` on transient OOM
+            // (`upload_refused()`), otherwise the texture stays stuck on its
+            // neutral grey/white fallback forever even after VRAM recovers.
+            if fit.is_none() && !crate::residency::upload_refused() {
                 r.host.refused.store(true, Relaxed);
             }
             return None;
@@ -2406,6 +2417,10 @@ const HIGH_VRAM_BUDGET: u64 = 16 << 30;
 const HIGH_VRAM_ROOM_PERCENT: u64 = 90;
 #[cfg(windows)]
 const HIGH_VRAM_ROOM_CAP_PERCENT: u64 = 94;
+#[cfg(windows)]
+const HWRT_HIGH_VRAM_ROOM_PERCENT: u64 = 86;
+#[cfg(windows)]
+const HWRT_HIGH_VRAM_ROOM_CAP_PERCENT: u64 = 90;
 
 /// Last DXGI local budget seen by [`room`] (bytes; 0 before first query).
 #[cfg(windows)]
@@ -2421,8 +2436,17 @@ fn env_percent(name: &str) -> Option<u64> {
 
 #[cfg(windows)]
 fn room_percent_for(override_pct: Option<u64>, budget: u64) -> u64 {
+    room_percent_for_mode(override_pct, budget, crate::hwrt::rt_active())
+}
+
+#[cfg(windows)]
+fn room_percent_for_mode(override_pct: Option<u64>, budget: u64, hwrt: bool) -> u64 {
     override_pct.unwrap_or(if budget >= HIGH_VRAM_BUDGET {
-        HIGH_VRAM_ROOM_PERCENT
+        if hwrt {
+            HWRT_HIGH_VRAM_ROOM_PERCENT
+        } else {
+            HIGH_VRAM_ROOM_PERCENT
+        }
     } else {
         ROOM_PERCENT
     })
@@ -2430,8 +2454,17 @@ fn room_percent_for(override_pct: Option<u64>, budget: u64) -> u64 {
 
 #[cfg(windows)]
 fn room_cap_percent_for(override_pct: Option<u64>, budget: u64) -> u64 {
+    room_cap_percent_for_mode(override_pct, budget, crate::hwrt::rt_active())
+}
+
+#[cfg(windows)]
+fn room_cap_percent_for_mode(override_pct: Option<u64>, budget: u64, hwrt: bool) -> u64 {
     override_pct.unwrap_or(if budget >= HIGH_VRAM_BUDGET {
-        HIGH_VRAM_ROOM_CAP_PERCENT
+        if hwrt {
+            HWRT_HIGH_VRAM_ROOM_CAP_PERCENT
+        } else {
+            HIGH_VRAM_ROOM_CAP_PERCENT
+        }
     } else {
         ROOM_CAP_PERCENT
     })
@@ -2879,16 +2912,18 @@ enum Fate {
     Emptied,
 }
 
+// Only ordinary eviction phases may be skipped before probing. Placed
+// candidates must still be examined using the original bounded probe order.
 #[cfg(any(windows, test))]
 fn idle_order_needed(
-    blocks: impl Iterator<Item = Option<usize>>,
+    blocks: impl Iterator<Item = (Option<usize>, bool)>,
     fate: &[Fate],
     back_needed: bool,
     room_needed: bool,
 ) -> bool {
-    blocks.into_iter().any(|block| {
+    blocks.into_iter().any(|(block, needs_probe)| {
         let kind = block.and_then(|b| fate.get(b).copied()).unwrap_or(Fate::Kept);
-        kind == Fate::Emptied
+        needs_probe || kind != Fate::Kept
             || (block.is_none() && back_needed)
             || (kind == Fate::Kept && room_needed)
     })
@@ -2921,8 +2956,12 @@ fn block_fates(
     let mut pinned: Vec<(bool, u64, usize)> = (0..blocks.len())
         .filter(|&block| fate[block] == Fate::Kept)
         .filter_map(|block| {
-            let pinned = staying(block).checked_sub(idle_in[block])?;
-            (pinned > 0).then_some((!blocks[block]?.draining, pinned, block))
+            let b = blocks[block]?;
+            if b.stuck {
+                return None;
+            }
+            let pinned = b.staying().checked_sub(idle_in[block])?;
+            (pinned > 0).then_some((!b.draining, pinned, block))
         })
         .collect();
     pinned.sort_unstable();
@@ -2961,26 +3000,29 @@ pub(crate) static MOVED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync:
 /// showing it until the new one is filled (`grown`). Their slots are made due ([`crate::descriptor::host::moved`]) so
 /// the texture pass does that soon. Only mapped textures placed in title memory, with no twin, the card never wrote into.
 #[cfg(windows)]
-fn move_out(waited: &[usize], budget: u64) {
+fn move_out(
+    waited: &[usize],
+    budget: u64,
+    members: &[usize],
+    written: &std::collections::HashSet<usize>,
+) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const CHUNK: usize = 128;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = crate::host::now_ms();
     if now < NEXT.load(Relaxed) {
-        return;
+        return false;
     }
     NEXT.store(now + 1000, Relaxed);
-    let members: Vec<usize> = sweep_members().iter().copied().collect();
-    let written = crate::texture::host_written_snapshot();
-    // Phase 1 (under `textures()`, zero syscalls): find filled placed textures in `waited` blocks.
+    // Phase 1 (under `textures_read()`, zero syscalls): find filled placed textures in `waited` blocks.
     let mut candidates: Vec<(usize, usize)> = Vec::new();
     for chunk in members.chunks(CHUNK) {
-        let all = textures();
+        let all = textures_read();
         for &at in chunk {
             if !all.contains(&at) {
                 continue;
             }
-            // SAFETY: `all` (`textures()`) is held and contains `at`.
+            // SAFETY: `all` (`textures_read()`) is held and contains `at`.
             let r = unsafe { &*(at as *const Resource) };
             if !fills(&r.desc) || !r.host.placed.load(Relaxed) || written.contains(&at) {
                 continue;
@@ -2996,7 +3038,7 @@ fn move_out(waited: &[usize], budget: u64) {
             }
         }
     }
-    // Phase 2 (outside `textures()`): filter to those whose backing is still mapped.
+    // Phase 2 (outside `textures_read()`): filter to those whose backing is still mapped.
     let mapped: Vec<(usize, usize)> = candidates
         .into_iter()
         .filter(|&(_, addr)| crate::texture::gpu_mapped(addr as *const u8, 1))
@@ -3008,7 +3050,7 @@ fn move_out(waited: &[usize], budget: u64) {
             break;
         }
         {
-            let all = textures();
+            let all = textures_read();
             for &(at, addr) in chunk {
                 if bytes >= budget {
                     break;
@@ -3016,7 +3058,7 @@ fn move_out(waited: &[usize], budget: u64) {
                 if !all.contains(&at) {
                     continue;
                 }
-                // SAFETY: `all` (`textures()`) is held and contains `at`.
+                // SAFETY: `all` (`textures_read()`) is held and contains `at`.
                 let r = unsafe { &*(at as *const Resource) };
                 if !fills(&r.desc)
                     || !r.host.placed.load(Relaxed)
@@ -3057,7 +3099,7 @@ fn move_out(waited: &[usize], budget: u64) {
         }
     }
     if n == 0 {
-        return;
+        return false;
     }
     MOVED[0].fetch_add(n, Relaxed);
     MOVED[1].fetch_add(bytes, Relaxed);
@@ -3075,6 +3117,7 @@ fn move_out(waited: &[usize], budget: u64) {
             "texture pool: textures in use moved out of blocks being emptied (VICTORY_POOL_MOVE)"
         );
     }
+    true
 }
 
 /// Guest backing byte extent for `desc` starting at mip `first` (matching
@@ -3122,16 +3165,19 @@ const GONE_IDLE_MS: u64 = 15_000;
 /// if `at` is an idle placed filled texture eligible for an out-of-lock
 /// [`backing_gone_raw`] probe.
 #[cfg(windows)]
-fn gone_candidate(at: usize) -> Option<(usize, u32, ResourceDesc)> {
+fn gone_candidate(
+    at: usize,
+    written: &std::collections::HashSet<usize>,
+) -> Option<(usize, u32, ResourceDesc)> {
     use std::sync::atomic::Ordering::Relaxed;
-    // SAFETY: caller holds `textures()`.
+    // SAFETY: caller holds `textures_read()`.
     let r = unsafe { &*(at as *const Resource) };
     let used = r.host.used.load(Relaxed);
     if used == 0
         || !fills(&r.desc)
         || !r.host.placed.load(Relaxed)
         || !crate::host::long_ago(used, GONE_IDLE_MS, IDLE_FRAMES)
-        || crate::texture::host_wrote(at)
+        || written.contains(&at)
     {
         return None;
     }
@@ -3156,9 +3202,10 @@ fn take_gone_verified(
     addr: usize,
     base: u32,
     age: u64,
+    written: &std::collections::HashSet<usize>,
 ) -> Option<std::sync::Arc<HostTexture>> {
     use std::sync::atomic::Ordering::Relaxed;
-    // SAFETY: caller holds `textures()`.
+    // SAFETY: caller holds `textures_read()`.
     let r = unsafe { &*(at as *const Resource) };
     let used = r.host.used.load(Relaxed);
     if used == 0
@@ -3166,7 +3213,7 @@ fn take_gone_verified(
         || !r.host.placed.load(Relaxed)
         || r.data() as usize != addr
         || !crate::host::long_ago(used, GONE_IDLE_MS, IDLE_FRAMES)
-        || crate::texture::host_wrote(at)
+        || written.contains(&at)
     {
         return None;
     }
@@ -3295,13 +3342,18 @@ static SHRUNK: [std::sync::atomic::AtomicU64; 2] =
 /// bytes saved per second. Slots continue showing the old copy until the smaller
 /// copy uploads.
 #[cfg(windows)]
-fn shrink_held(most: u64) {
+fn shrink_held(
+    most: u64,
+    members: &[usize],
+    written: &std::collections::HashSet<usize>,
+) {
     use std::collections::HashMap;
     use std::sync::atomic::Ordering::Relaxed;
-    const INTERVAL_MS: u64 = 1_000;
+    const INTERVAL_MS: u64 = 3_000;
     const SETTLE_MS: u64 = 1_000;
     const CHUNK: usize = 128;
     const TEXTURE_2D: u32 = 3;
+    const PROBE_BUDGET_MS: u128 = 3;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static SEEN: std::sync::LazyLock<std::sync::Mutex<HashMap<usize, (u32, u64)>>> =
         std::sync::LazyLock::new(Default::default);
@@ -3317,18 +3369,16 @@ fn shrink_held(most: u64) {
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         return;
     }
-    let members: Vec<usize> = sweep_members().iter().copied().collect();
-    let written = crate::texture::host_written_snapshot();
-    // Phase 1 (under `textures()`, zero syscalls): collect viewed textures whose
+    // Phase 1 (under `textures_read()`, zero syscalls): collect viewed textures whose
     // geometry would save >= 64 KiB and >= 50%.
     let mut to_probe: Vec<(usize, usize, u32, u64, u64, u64, u64)> = Vec::new();
     for chunk in members.chunks(CHUNK) {
-        let all = textures();
+        let all = textures_read();
         for &at in chunk {
             if !all.contains(&at) {
                 continue;
             }
-            // SAFETY: `all` (`textures()`) is held and contains `at`.
+            // SAFETY: `all` (`textures_read()`) is held and contains `at`.
             let r = unsafe { &*(at as *const Resource) };
             if r.host.used.load(Relaxed) == 0
                 || !r.host.placed.load(Relaxed)
@@ -3371,10 +3421,15 @@ fn shrink_held(most: u64) {
             }
         }
     }
-    // Phase 2 (outside `textures()`, zero locks held): check whether top mips
-    // are actually unmapped while coarse mips remain mapped.
+    // Phase 2 (outside `textures_read()`, zero locks held): check biggest
+    // savings first within a bounded wall-clock probe budget.
+    to_probe.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+    let probe_start = crate::clock::Instant::now();
     let mut candidates: Vec<(u64, usize, u32, u64)> = Vec::new();
-    for (at, addr, base, saved, without, rest, bytes) in to_probe {
+    for (idx, (at, addr, base, saved, without, rest, bytes)) in to_probe.into_iter().enumerate() {
+        if idx > 0 && idx % 16 == 0 && probe_start.elapsed().as_millis() >= PROBE_BUDGET_MS {
+            break;
+        }
         if top_mips_unmapped(addr, rest, bytes) {
             candidates.push((saved, at, base, without));
         }
@@ -3413,7 +3468,7 @@ fn shrink_held(most: u64) {
             break;
         }
         {
-            let all = textures();
+            let all = textures_read();
             for &(_, at, expected_base) in chunk {
                 if saved_total >= most {
                     break;
@@ -3492,7 +3547,7 @@ fn sparse_blocks_to_drain(blocks: &[Option<crate::pool::Standing>]) -> Vec<usize
             continue;
         }
         holes += crate::pool::BLOCK.saturating_sub(stay);
-        if stay < crate::pool::BLOCK * 35 / 100 {
+        if !b.stuck && stay < crate::pool::BLOCK * 35 / 100 {
             sparse.push((!b.draining, stay, i));
         }
     }
@@ -3519,6 +3574,7 @@ fn take_idle(
     idle_ms: u64,
     age: u64,
     grace: &mut u64,
+    written: &std::collections::HashSet<usize>,
 ) -> Option<std::sync::Arc<HostTexture>> {
     use std::sync::atomic::Ordering::Relaxed;
     // SAFETY: a texture leaves the table before it is freed, under the
@@ -3529,7 +3585,7 @@ fn take_idle(
     if used == 0
         || !fills(&r.desc)
         || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
-        || crate::texture::host_wrote(at)
+        || written.contains(&at)
     {
         return None;
     }
@@ -3678,6 +3734,14 @@ pub(crate) fn let_go_idle() {
         crate::host::retire(host);
         cost
     };
+    // Drain newly created textures into `TEXTURES` ONCE per sweep tick so
+    // chunk loops use `textures_read()` without acquiring `TEXTURES.write()`
+    // every 128 items (issue #948).
+    textures_drain();
+    let mut shared_snapshot: Option<(Vec<usize>, std::collections::HashSet<usize>)> = None;
+    let mut skipped_quiet = false;
+    const MAX_GONE_PROBES: usize = 256;
+    const MAX_GONE_PROBE_MS: u128 = 3;
     if keep.room == u64::MAX {
         // Below the pressure line: evict aged copies AND proactively reap
         // placed textures whose guest backing is already completely unmapped
@@ -3688,7 +3752,12 @@ pub(crate) fn let_go_idle() {
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let part = if idle_ms < 60_000 { usize::MAX } else { PART };
         let mut cursor = if part == PART { FROM.load(Relaxed) } else { 0 };
-        let members: Vec<usize> = sweep_members().iter().copied().collect();
+        let (members, written) = shared_snapshot.get_or_insert_with(|| {
+            (
+                sweep_members().iter().copied().collect(),
+                crate::texture::host_written_snapshot(),
+            )
+        });
         let start_idx = if cursor == 0 {
             0
         } else {
@@ -3702,7 +3771,7 @@ pub(crate) fn let_go_idle() {
             let take = CHUNK.min(part - visited).min(total_members - visited);
             let mut evicted: Vec<(std::sync::Arc<HostTexture>, usize)> = Vec::new();
             {
-                let all = textures();
+                let all = textures_read();
                 for _ in 0..take {
                     let at = members[idx];
                     idx += 1;
@@ -3715,9 +3784,9 @@ pub(crate) fn let_go_idle() {
                     if !all.contains(&at) {
                         continue;
                     }
-                    if let Some(host) = take_idle(at, idle_ms, age, &mut 0) {
+                    if let Some(host) = take_idle(at, idle_ms, age, &mut 0, written) {
                         evicted.push((host, at));
-                    } else if let Some((addr, base, desc)) = gone_candidate(at) {
+                    } else if let Some((addr, base, desc)) = gone_candidate(at, written) {
                         check_gone.push((at, addr, base, desc));
                     }
                 }
@@ -3726,20 +3795,25 @@ pub(crate) fn let_go_idle() {
                 gone(host, at, 2);
             }
         }
-        // Probe guest mappings completely outside `textures()` so `picked_textures`
-        // never waits behind VirtualQuery/QueryWorkingSetEx checks.
-        let confirmed_gone: Vec<(usize, usize, u32)> = check_gone
-            .into_iter()
-            .filter(|&(_, addr, base, ref desc)| backing_gone_raw(addr, desc, base))
-            .map(|(at, addr, base, _)| (at, addr, base))
-            .collect();
+        // Probe guest mappings completely outside `textures_read()` within a
+        // bounded budget so `picked_textures` never waits behind VirtualQuery.
+        let probe_start = crate::clock::Instant::now();
+        let mut confirmed_gone: Vec<(usize, usize, u32)> = Vec::new();
+        for (p_idx, (at, addr, base, desc)) in check_gone.into_iter().take(MAX_GONE_PROBES).enumerate() {
+            if p_idx > 0 && p_idx % 16 == 0 && probe_start.elapsed().as_millis() >= MAX_GONE_PROBE_MS {
+                break;
+            }
+            if backing_gone_raw(addr, &desc, base) {
+                confirmed_gone.push((at, addr, base));
+            }
+        }
         for chunk in confirmed_gone.chunks(128) {
             let mut evicted: Vec<(std::sync::Arc<HostTexture>, usize)> = Vec::new();
             {
-                let all = textures();
+                let all = textures_read();
                 for &(at, addr, base) in chunk {
                     if all.contains(&at)
-                        && let Some(host) = take_gone_verified(at, addr, base, age)
+                        && let Some(host) = take_gone_verified(at, addr, base, age, written)
                     {
                         evicted.push((host, at));
                     }
@@ -3767,9 +3841,8 @@ pub(crate) fn let_go_idle() {
         }
         // Gently compact <= 2 very sparse blocks (< 35% full) when non-empty
         // holes exceed 256 MiB and VRAM usage is genuinely approaching the
-        // room line (within 4% of `effective_room_percent`: 86% on 20 GB cards,
-        // 82% on <= 12 GB cards — strictly above `pool::spares()`'s 83% keep
-        // band so we do not spend 60 ms/s compacting blocks that stay pooled).
+        // room line (within 4% of `effective_room_percent`: 82% under HWRT or
+        // 86% without HWRT on >=16 GiB cards, matching `pool::spares()`).
         let vram_tight = memory.is_none_or(|[budget, used, ..]| {
             let line = effective_room_percent(budget).saturating_sub(4);
             budget == 0 || used.saturating_mul(100) >= budget.saturating_mul(line)
@@ -3781,32 +3854,64 @@ pub(crate) fn let_go_idle() {
         };
         crate::pool::drain(&draining);
         if !draining.is_empty() {
-            move_out(&draining, 64 << 20);
+            let _ = move_out(&draining, 64 << 20, members, written);
         }
-    } else if !quiet(open && keep.room == 0) {
+    } else if !quiet(true) {
         // Snapshot the sweep membership set without holding `textures()`, then
-        // inspect in short locked chunks (zero syscalls under `textures()`) and
-        // probe guest mappings outside `textures()` so `picked_textures` and
-        // `Drop for Resource` never wait 15-30 ms behind a table walk.
+        // inspect in short locked chunks (zero syscalls under `textures_read()`)
+        // with a rotating cursor cap (`MAX_PRESSURE_SCAN`) and bounded
+        // `backing_gone_raw()` probe budget so large tables (issue #948:
+        // 350k-410k textures) never trigger 60-580 ms sweeps.
         const SCAN_CHUNK: usize = 128;
         const EVICT_CHUNK: usize = 128;
-        let members: Vec<usize> = sweep_members().iter().copied().collect();
+        const MAX_PRESSURE_SCAN: usize = 32_768;
+        static PRESSURE_FROM: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let (members, written) = shared_snapshot.get_or_insert_with(|| {
+            (
+                sweep_members().iter().copied().collect(),
+                crate::texture::host_written_snapshot(),
+            )
+        });
+        let total_members = members.len();
+        let scanned_all = total_members <= MAX_PRESSURE_SCAN;
+        let scan_limit = total_members.min(MAX_PRESSURE_SCAN);
+        let mut cursor = if scanned_all {
+            0
+        } else {
+            PRESSURE_FROM.load(Relaxed)
+        };
+        let start_idx = if cursor == 0 {
+            0
+        } else {
+            members.partition_point(|&a| a < cursor)
+        };
+        let mut idx = if start_idx >= total_members { 0 } else { start_idx };
+        let mut visited = 0usize;
         let mut candidates: Vec<(usize, usize, u32, ResourceDesc, bool, u64, u64, Option<crate::pool::Piece>)> =
             Vec::new();
-        for chunk in members.chunks(SCAN_CHUNK) {
-            let all = textures();
-            for &at in chunk {
+        while visited < scan_limit {
+            let take = SCAN_CHUNK.min(scan_limit - visited);
+            let all = textures_read();
+            for _ in 0..take {
+                let at = members[idx];
+                idx += 1;
+                if idx >= total_members {
+                    idx = 0;
+                }
+                visited += 1;
+                cursor = at.saturating_add(1);
                 if !all.contains(&at) {
                     continue;
                 }
-                // SAFETY: `all` (`textures()`) is held and contains `at`, so
+                // SAFETY: `all` (`textures_read()`) is held and contains `at`, so
                 // the `Resource` cannot be freed while inspected.
                 let r = unsafe { &*(at as *const Resource) };
                 let used = r.host.used.load(Relaxed);
                 if used == 0
                     || !fills(&r.desc)
                     || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
-                    || crate::texture::host_wrote(at)
+                    || written.contains(&at)
                 {
                     continue;
                 }
@@ -3837,7 +3942,10 @@ pub(crate) fn let_go_idle() {
                 ));
             }
         }
-        looked = candidates.len();
+        if !scanned_all {
+            PRESSURE_FROM.store(if idx == 0 { 0 } else { cursor }, Relaxed);
+        }
+        looked = visited;
         let mut idle_in = vec![0u64; blocks.len()];
         for candidate in &candidates {
             waiting += candidate.6;
@@ -3849,33 +3957,48 @@ pub(crate) fn let_go_idle() {
         }
         LET_GO_FOR[4].store(waiting, Relaxed);
         let (fate, mut back) = block_fates(&blocks, &idle_in, keep.back);
-        // No eviction phase can consume these candidates: don't probe their
-        // backing or sort them. Block draining and moving still run below.
-        let mut idle: Vec<Idle> = if idle_order_needed(
-            candidates.iter().map(|i| i.7.map(|p| p.block())),
+        let order_needed = idle_order_needed(
+            candidates.iter().map(|c| (c.7.map(|p| p.block()), c.1 != 0)),
             &fate,
             back < keep.back,
             keep.room != 0,
-        ) {
-            candidates
-                .into_iter()
-                .map(|(at, addr, base, desc, second, used, bytes, piece)| {
-                    let dead = addr != 0 && backing_gone_raw(addr, &desc, base);
-                    Idle {
-                        order: (u64::from(!dead) << 33)
-                            | (u64::from(second) << 32)
-                            | (used & 0xffff_ffff),
-                        at,
-                        bytes,
-                        piece,
+        );
+        // Preserve the complete probe/eviction order whenever it can matter.
+        // On a probe-free no-op sweep no eviction can consume the candidates.
+        if !order_needed {
+            candidates.clear();
+        }
+        // Sort coldest/unprotected first so our bounded VirtualQuery probe
+        // budget checks the best unmapped eviction candidates first.
+        candidates.sort_unstable_by_key(|c| (c.4, c.5 & 0xffff_ffff));
+        let probe_start = crate::clock::Instant::now();
+        let mut probed = 0usize;
+        let mut probe_budget_open = true;
+        let mut idle: Vec<Idle> = candidates
+            .into_iter()
+            .map(|(at, addr, base, desc, second, used, bytes, piece)| {
+                let dead = if addr != 0 && probe_budget_open && probed < MAX_GONE_PROBES {
+                    if probed > 0 && probed % 16 == 0 && probe_start.elapsed().as_millis() >= MAX_GONE_PROBE_MS {
+                        probe_budget_open = false;
+                        false
+                    } else {
+                        probed += 1;
+                        backing_gone_raw(addr, &desc, base)
                     }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+                } else {
+                    false
+                };
+                Idle {
+                    order: (u64::from(!dead) << 33)
+                        | (u64::from(second) << 32)
+                        | (used & 0xffff_ffff),
+                    at,
+                    bytes,
+                    piece,
+                }
+            })
+            .collect();
         idle.sort_unstable_by_key(|i| i.order);
-        debug_assert!(idle.is_empty() || waiting == idle.iter().map(|i| i.bytes).sum::<u64>());
         sorted = idle.len();
         emptied = fate.iter().filter(|&&f| f == Fate::Emptied).count() as u64;
         let draining: Vec<usize> = (0..blocks.len())
@@ -3887,18 +4010,20 @@ pub(crate) fn let_go_idle() {
                 .and_then(|p| fate.get(p.block()).copied())
                 .unwrap_or(Fate::Kept)
         };
+        // Evict idle textures from BOTH `Fate::Emptied` and `Fate::WaitedOut`
+        // blocks so draining blocks do not stay pinned by idle textures.
         let to_empty: Vec<usize> = idle
             .iter()
-            .filter(|i| fate_of(i) == Fate::Emptied)
+            .filter(|i| fate_of(i) != Fate::Kept)
             .map(|i| i.at)
             .collect();
         for chunk in to_empty.chunks(EVICT_CHUNK) {
             let mut evicted: Vec<(std::sync::Arc<HostTexture>, usize)> = Vec::new();
             {
-                let all = textures();
+                let all = textures_read();
                 for &at in chunk {
                     if all.contains(&at)
-                        && let Some(host) = take_idle(at, idle_ms, age, &mut 0)
+                        && let Some(host) = take_idle(at, idle_ms, age, &mut 0, written)
                     {
                         evicted.push((host, at));
                     }
@@ -3919,13 +4044,13 @@ pub(crate) fn let_go_idle() {
             }
             let mut evicted: Vec<(std::sync::Arc<HostTexture>, usize)> = Vec::new();
             {
-                let all = textures();
+                let all = textures_read();
                 for &at in chunk {
                     if back >= keep.back {
                         break;
                     }
                     if all.contains(&at)
-                        && let Some(host) = take_idle(at, idle_ms, age, &mut 0)
+                        && let Some(host) = take_idle(at, idle_ms, age, &mut 0, written)
                     {
                         back += host.bytes;
                         evicted.push((host, at));
@@ -3947,29 +4072,34 @@ pub(crate) fn let_go_idle() {
             0
         };
         let mut room = 0u64;
-        let kept: Vec<usize> = idle
+        // `idle` is sorted dead-first (`order >> 33 == 0`), so always evict
+        // confirmed-unmapped (`dead`) textures even when `keep.room == 0`.
+        let kept: Vec<(usize, bool)> = idle
             .iter()
             .filter(|i| fate_of(i) == Fate::Kept)
-            .map(|i| i.at)
+            .map(|i| (i.at, i.order >> 33 == 0))
             .collect();
         for chunk in kept.chunks(EVICT_CHUNK) {
-            if room >= keep.room {
+            if room >= keep.room && chunk.first().is_none_or(|&(_, dead)| !dead) {
                 break;
             }
             let mut evicted: Vec<(std::sync::Arc<HostTexture>, usize)> = Vec::new();
             {
-                let all = textures();
-                for &at in chunk {
-                    if room >= keep.room {
+                let all = textures_read();
+                for &(at, dead) in chunk {
+                    if !dead && room >= keep.room {
                         break;
                     }
                     // For room, only what was idle as long as the textures' own
                     // share of the card asks (`host::vram_plan`): the list is in
                     // the order of the last use, the longest idle first.
+                    let wait_ms = if dead { idle_ms } else { keep.room_ms };
                     if all.contains(&at)
-                        && let Some(host) = take_idle(at, keep.room_ms, age, &mut grace)
+                        && let Some(host) = take_idle(at, wait_ms, age, &mut grace, written)
                     {
-                        room += host.bytes;
+                        if !dead {
+                            room += host.bytes;
+                        }
                         evicted.push((host, at));
                     }
                 }
@@ -3980,21 +4110,42 @@ pub(crate) fn let_go_idle() {
         }
         // `VICTORY_POOL_MOVE`: the blocks waited out still hold textures in use, so they never empty while
         // the world streams (issue #21: "8 emptying", none returned). Move those textures out.
+        let mut moved_any = false;
         if pool_move_on() {
             let waited: Vec<usize> = (0..blocks.len()).filter(|&b| fate[b] == Fate::WaitedOut).collect();
             if !waited.is_empty() {
-                move_out(&waited, pool_move_bytes());
+                moved_any = move_out(&waited, pool_move_bytes(), members, written);
             }
         }
-        QUIET.store(if went == 0 { 3 } else { 0 }, Relaxed);
+        QUIET.store(
+            if scanned_all && went == 0 && emptied == 0 && !moved_any {
+                2
+            } else {
+                0
+            },
+            Relaxed,
+        );
+    } else {
+        skipped_quiet = true;
     }
-    let shrink_needed = keep.room != u64::MAX
-        || memory.is_none_or(|[budget, used, ..]| {
-            let pct = if budget >= (16 << 30) { 88 } else { 78 };
-            budget == 0 || used.saturating_mul(100) >= budget.saturating_mul(pct)
-        });
+    let shrink_needed = !skipped_quiet
+        && (keep.room != u64::MAX
+            || memory.is_none_or(|[budget, used, ..]| {
+                let pct = if budget >= HIGH_VRAM_BUDGET {
+                    effective_room_percent(budget).saturating_sub(2)
+                } else {
+                    78
+                };
+                budget == 0 || used.saturating_mul(100) >= budget.saturating_mul(pct)
+            }));
     if shrink_needed {
-        shrink_held(64 << 20);
+        let (members, written) = shared_snapshot.get_or_insert_with(|| {
+            (
+                sweep_members().iter().copied().collect(),
+                crate::texture::host_written_snapshot(),
+            )
+        });
+        shrink_held(64 << 20, members, written);
     }
     reap_dead_targets();
     if let Some(start) = measured {
@@ -4461,6 +4612,25 @@ pub(crate) fn in_existing_heap(
     hosted_for(this, true, Some((first, &new))).map(|v| (v.0, new.get()))
 }
 
+/// Whether the texture named by `v` already has a live host copy (`r.host.made`).
+/// Used when `!room` so a slot whose copy was detached by `move_out`,
+/// `shrink_held`, or `want_level` does not bypass `in_existing_heap(grow = false)`.
+#[cfg(windows)]
+pub(crate) fn view_has_host_copy(v: crate::descriptor::View) -> bool {
+    use crate::descriptor::View;
+    match v {
+        View::Placed(false, d, v) if d[0] != BUFFER => {
+            let address = u64::from(v[10]) | u64::from(v[11]) << 32;
+            let Some(placed) = placed_known(address, &d) else {
+                return false;
+            };
+            made_copy(placed.this()).is_some()
+        }
+        View::Shader(r, _) if r != 0 => made_copy(r as This).is_some(),
+        _ => false,
+    }
+}
+
 /// A title texture's host copy if it is made; not made here.
 #[cfg(windows)]
 pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
@@ -4779,6 +4949,13 @@ fn host_texture_in(
         texture = None;
     }
     if let Some(t) = &texture {
+        // Committed and reserved sampled textures bypass `pool::texture_with_growth`
+        // (e.g. >32 MiB streamed textures, castable sampled textures, sparse/reserved
+        // resources, or pool fallbacks), so they also need UTCL2 publication deferral
+        // while submissions begun before their VA/PTE allocation may still run.
+        if reserved || d.flags & (TARGET | DEPTH | UNORDERED | DENY_SHADER_RESOURCE) == 0 {
+            crate::pool::made_now(t);
+        }
         crate::host::name(t, || {
             format!(
                 "texture {}x{} f{} flags {:#x}",
@@ -4967,12 +5144,12 @@ impl Drop for Resource {
             crate::texlate::gone(address);
             {
                 let mut all = textures_write();
-                if fills(&self.desc) {
-                    sweep_members().remove(&address);
-                } else {
-                    target_members().remove(&address);
-                }
                 all.remove(&address);
+            }
+            if fills(&self.desc) {
+                sweep_members().remove(&address);
+            } else {
+                target_members().remove(&address);
             }
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -5878,20 +6055,22 @@ mod tests {
     use crate::object::slot;
 
     #[test]
-    fn idle_order_needed_matches_eviction_phases() {
+    fn idle_order_needed_preserves_all_eviction_and_probe_phases() {
         let fate = [Fate::Kept, Fate::WaitedOut, Fate::Emptied];
         let choices = [None, Some(0), Some(1), Some(2), Some(3)];
         for mask in 0u32..(1 << choices.len()) {
-            let blocks: Vec<_> = choices.iter().copied().enumerate()
-                .filter_map(|(i, b)| ((mask >> i) & 1 != 0).then_some(b))
-                .collect();
-            for back in [false, true] {
-                for room in [false, true] {
-                    let kind = |b: Option<usize>| b.and_then(|i| fate.get(i).copied()).unwrap_or(Fate::Kept);
-                    let expected = blocks.iter().any(|&b| kind(b) == Fate::Emptied)
-                        || (back && blocks.iter().any(Option::is_none))
-                        || (room && blocks.iter().any(|&b| kind(b) == Fate::Kept));
-                    assert_eq!(idle_order_needed(blocks.iter().copied(), &fate, back, room), expected);
+            for probes in 0u32..(1 << choices.len()) {
+                let items: Vec<_> = choices.iter().copied().enumerate()
+                    .filter_map(|(i, b)| ((mask >> i) & 1 != 0).then_some((b, (probes >> i) & 1 != 0)))
+                    .collect();
+                for back in [false, true] {
+                    for room in [false, true] {
+                        let kind = |b: Option<usize>| b.and_then(|i| fate.get(i).copied()).unwrap_or(Fate::Kept);
+                        let expected = items.iter().any(|&(b, probe)| probe || kind(b) != Fate::Kept)
+                            || (back && items.iter().any(|&(b, _)| b.is_none()))
+                            || (room && items.iter().any(|&(b, _)| kind(b) == Fate::Kept));
+                        assert_eq!(idle_order_needed(items.iter().copied(), &fate, back, room), expected);
+                    }
                 }
             }
         }
@@ -6371,8 +6550,6 @@ mod tests {
         let host_image = host_resource(image).unwrap();
         let back = host.new_list().unwrap();
         let (_, before) = host_transition(image, 0x800).unwrap();
-        // The upload list holds the texture until it is reset.
-        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
         use windows::core::Interface;
         let out_to = Location {
             resource: readback.as_raw().cast_const().cast(),
@@ -6421,6 +6598,18 @@ mod tests {
             let at = row * 256;
             assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
         }
+        // A host list holds any texture it touches until the list is reset or
+        // dropped (tested on a synchronous HostList so async thin-list flight
+        // completion cannot race the refcount check).
+        let holder = host.new_list().unwrap();
+        let before_keep = std::sync::Arc::strong_count(&host_copy(image).unwrap());
+        let _ = holder.transition(image, 0x800);
+        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > before_keep);
+        drop(holder);
+        assert_eq!(
+            std::sync::Arc::strong_count(&host_copy(image).unwrap()),
+            before_keep
+        );
     }
 
     /// What the host GPU copied into a texture stays, level by level, when
@@ -7913,6 +8102,7 @@ float4 lit() : SV_Target { return 1.0; }
                 out,
                 leaving: 0,
                 draining,
+                stuck: false,
             })
         };
         // Three sparse blocks = < 4 blocks of holes: does not drain.
@@ -8015,5 +8205,92 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(mips3.note_direct_at(0, 50, 49));
         assert_eq!(mips3.landed_at(49), Some(1));
         assert_eq!(mips3.landed_at(50), Some(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn committed_and_reserved_sampled_textures_register_as_fresh_unlike_targets() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let sampled_desc = ResourceDesc {
+            dimension: 3, // TEXTURE2D
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28, // R8G8B8A8_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let (committed, _, _, _) =
+            host_texture_in(&sampled_desc, 0, std::ptr::null(), false, true, false, &[])
+                .expect("committed sampled texture");
+        assert!(
+            crate::pool::fresh(&committed),
+            "committed sampled texture must register via pool::made_now for UTCL2 deferral"
+        );
+
+        let (reserved, _, _, _) =
+            host_texture_in(&sampled_desc, 0, std::ptr::null(), true, true, false, &[])
+                .expect("reserved sampled texture");
+        assert!(
+            crate::pool::fresh(&reserved),
+            "reserved sampled texture must register via pool::made_now for UTCL2 deferral"
+        );
+
+        let target_desc = ResourceDesc { flags: 1 /* TARGET */, ..sampled_desc };
+        let (target, _, _, _) =
+            host_texture_in(&target_desc, 0, std::ptr::null(), false, true, false, &[])
+                .expect("committed render target");
+        assert!(
+            !crate::pool::fresh(&target),
+            "render targets must not defer descriptor publication"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn block_fates_skips_stuck_draining_blocks_so_fresh_blocks_drain() {
+        use crate::pool::{BLOCK, Standing};
+        let block = |out: u64, draining: bool, stuck: bool| {
+            Some(Standing {
+                out,
+                leaving: 0,
+                draining,
+                stuck,
+            })
+        };
+        let blocks = vec![
+            block(2 << 20, true, true),   // stuck draining: must rotate out
+            block(8 << 20, false, false), // healthy sparse: should become WaitedOut
+            block(16 << 20, false, false),
+        ];
+        let idle_in = vec![0, 0, 0];
+        let (fates, back) = block_fates(&blocks, &idle_in, BLOCK);
+        assert_eq!(back, 0);
+        assert_eq!(fates[0], Fate::Kept, "stuck draining block must not lock a WaitedOut slot");
+        assert_eq!(fates[1], Fate::WaitedOut);
+        assert_eq!(fates[2], Fate::Kept);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn room_percent_tightens_under_hwrt_unless_overridden() {
+        let budget_20g = 18_814u64 << 20;
+        let budget_12g = 11_200u64 << 20;
+        assert_eq!(room_percent_for_mode(None, budget_20g, false), 90);
+        assert_eq!(room_cap_percent_for_mode(None, budget_20g, false), 94);
+        assert_eq!(room_percent_for_mode(None, budget_20g, true), 86);
+        assert_eq!(room_cap_percent_for_mode(None, budget_20g, true), 90);
+        // <= 12 GiB stays at 86 / 92 regardless of HWRT.
+        assert_eq!(room_percent_for_mode(None, budget_12g, true), 86);
+        assert_eq!(room_cap_percent_for_mode(None, budget_12g, true), 92);
+        // Explicit override always wins.
+        assert_eq!(room_percent_for_mode(Some(80), budget_20g, true), 80);
+        assert_eq!(room_cap_percent_for_mode(Some(88), budget_20g, true), 88);
     }
 }

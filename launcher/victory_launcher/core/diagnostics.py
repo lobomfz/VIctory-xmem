@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from victory_launcher.core.commands import HostCommand, git_command
+from victory_launcher.core.run_conf import parse_conf_values
 
 # Where bug reports go. The RDNA 2/3 line becomes the main line of this repository.
 ISSUES_REPO = "lobomfz/VIctory-xmem"
@@ -38,7 +39,7 @@ _HIGHLIGHT_RE = re.compile(
     r"(unhandled exception|unhandled page fault|page fault|segmentation fault|sigsegv|sigabrt|"
     r"panicked at|\bpanic\b|fatal|device[_ ]lost|vk_error|gpu reset|ring \S+ timeout|"
     r"amdgpu.*(?:error|fault|timeout|reset)|out of memory|oom-kill|killed process|core dumped|"
-    r"\bstop:|the game is built from an older version|not enough free memory|^err:|\berror:)",
+    r"\bstop:|the game is built from an older version|not enough free memory|exited with code [1-9]|no game:|^err:|\berror:)",
     re.IGNORECASE,
 )
 
@@ -46,6 +47,12 @@ _HIGHLIGHT_RE = re.compile(
 _DRM_PANIC_REGISTRATION_RE = re.compile(
     r"\[drm\]\s+Registered \d+ planes? with drm panic\s*$", re.IGNORECASE
 )
+
+
+_PLAY_EXIT_RE = re.compile(r"=== VIctory Play exited with code [1-9][0-9]* ===", re.IGNORECASE)
+
+
+_SYSRQ_HELP_RE = re.compile(r"(?:^|\s)sysrq:\s+HELP\s*:", re.IGNORECASE)
 
 
 @dataclass
@@ -90,7 +97,12 @@ def find_highlights(lines: Iterable[str], limit: int = MAX_HIGHLIGHTS) -> list[s
     out: list[str] = []
     for line in lines:
         clean = line.rstrip()
-        if not clean or _DRM_PANIC_REGISTRATION_RE.search(clean) or not _HIGHLIGHT_RE.search(clean):
+        if (
+            not clean
+            or _DRM_PANIC_REGISTRATION_RE.search(clean)
+            or _SYSRQ_HELP_RE.search(clean)
+            or not _HIGHLIGHT_RE.search(clean)
+        ):
             continue
         key = re.sub(r"\d+", "#", clean)[:200]
         if key in seen:
@@ -185,6 +197,18 @@ def collect_report(
     if repo is None:
         repo_lines.append("No repository selected in the launcher.")
     else:
+        try:
+            runtime_config = parse_conf_values((repo / "run.conf").read_text(encoding="utf-8", errors="replace"))
+        except FileNotFoundError:
+            runtime_config = {}
+        except OSError:
+            runtime_config = None
+        if runtime_config is None:
+            summary["Proton override"] = "Unknown (run.conf unreadable)"
+        else:
+            summary["Proton override"] = runtime_config.get("PROTON") or (
+                "System Wine" if runtime_config.get("USE_SYSTEM_WINE") == "1" else "Auto-detect"
+            )
         repo_lines.append(f"Path:    {repo}")
         head = _run(runner, git_command(repo, "log", "-1", "--format=%h %s (%cI)"))
         branch = _run(runner, git_command(repo, "rev-parse", "--abbrev-ref", "HEAD"))
@@ -321,7 +345,11 @@ def collect_report(
 def build_issue_url(report: DiagnosticReport, *, filename: str) -> str:
     """Prefilled 'new issue' URL: summary table and the first error lines; the file is attached by hand."""
     title = "Crash report: "
-    first = report.highlights[-1] if report.highlights else ""
+    # a launcher exit status is a symptom; prefer an actual preceding error
+    first = next(
+        (line for line in reversed(report.highlights) if not _PLAY_EXIT_RE.fullmatch(line.strip())),
+        report.highlights[-1] if report.highlights else "",
+    )
     title += (first[:80] + "…") if len(first) > 80 else (first or "describe what happened")
 
     def body_for(n_highlights: int) -> str:
@@ -337,7 +365,10 @@ def build_issue_url(report: DiagnosticReport, *, filename: str) -> str:
             "",
         ]
         if n_highlights and report.highlights:
-            lines += ["### First error lines", "```", *report.highlights[-n_highlights:], "```", ""]
+            recent = report.highlights[-n_highlights:]
+            if first and first not in recent:
+                recent = [first, *recent[-(n_highlights - 1):]]
+            lines += ["### First error lines", "```", *recent, "```", ""]
         lines += [
             "### Diagnostic report",
             f"Drag `{filename}` (created by Xmemlauncher) into this box to attach it.",

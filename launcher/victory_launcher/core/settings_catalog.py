@@ -125,6 +125,14 @@ class DisplaySetting:
 
 _CURATED: dict[str, SettingMeta] = {
     # --- Essential ---
+    "PROTON": SettingMeta(
+        key="PROTON",
+        title="Preferred Proton Folder (blank = auto)",
+        group="Essential",
+        summary="Optional absolute host path to a Proton installation containing files/bin/wine. Clear to restore automatic detection. Use the same runtime for setup and play.",
+        default_label="Default (Auto)",
+        kind="text",
+    ),
     "VICTORY_PRESET": SettingMeta(
         key="VICTORY_PRESET",
         title="Quality Preset",
@@ -192,8 +200,8 @@ _CURATED: dict[str, SettingMeta] = {
         title="Ray Tracing",
         group="Essential",
         summary=(
-            "Enables hardware-accelerated ray-traced lighting and reflections (~34 fps avg at 1440p FSR Balanced "
-            "on RX 7900 XT). Turning this OFF boosts FPS (~40+ fps) and saves ~1–2 GB of VRAM."
+            "Enables ray-traced lighting and reflections (runs on GPU RT cores via DXR 1.1 by default, "
+            "~44 fps avg at 1440p FSR Quality on RX 7900 XT). Turning this OFF boosts FPS and saves ~1–2 GB of VRAM."
         ),
         default_label="Default (On — Ray tracing enabled)",
         choice_labels={
@@ -201,6 +209,23 @@ _CURATED: dict[str, SettingMeta] = {
             "1": "On — Ray-traced reflections & global illumination",
         },
         impacts=("FPS: High", "Visuals: High", "VRAM: Medium"),
+    ),
+    "VICTORY_HW_RT": SettingMeta(
+        key="VICTORY_HW_RT",
+        title="Hardware Ray Tracing (DXR 1.1)",
+        group="Essential",
+        summary=(
+            "Default RT backend: runs ray-tracing queries directly on your GPU's RT cores via DXR 1.1 for ~20% higher FPS "
+            "with RT on. Automatically falls back to software RT on GPUs without DXR 1.1; set Off to force software RT fallback. "
+            "Switching between Hardware and Software RT needs shaders + pipeline warming once for that mode."
+        ),
+        default_label="Default (On — Hardware RT)",
+        choice_labels={
+            "0": "Off — Software RT fallback (needs software shaders + warm)",
+            "1": "On — DXR 1.1 hardware RT (default)",
+        },
+        impacts=("FPS: Higher with RT", "Re-warms if changed"),
+        rewarms_pipelines=True,
     ),
     "VICTORY_FRAME_INTERVAL_MS": SettingMeta(
         key="VICTORY_FRAME_INTERVAL_MS",
@@ -272,16 +297,17 @@ _CURATED: dict[str, SettingMeta] = {
         group="Upscaling & Display",
         summary=(
             "Sets the internal render scale for the game's built-in console upscaler on Series X when "
-            "FSR 4 Upscaling is Off. Unset uses the console default (2/3, e.g. 1706×960 for 1440p); "
-            "set to 1.0 for true native output resolution with no upscaling."
+            "FSR 4 Upscaling is Off. Unset uses the console default (2/3, e.g. 1706×960 for 1440p, "
+            "2560×1440 for 4K); 1.0 renders true native at 1440p and below. At 4K (3840×2160), "
+            "scales above 0.67 exceed the title's 2,199 MiB render-target heap and fall back to 2/3."
         ),
         default_label="Default (2/3 — Console built-in upscaler)",
         choice_labels={
             "0.5": "0.50 (50%) — Half resolution",
-            "0.67": "0.67 (67%) — Default console 2/3 scale",
-            "0.75": "0.75 (75%) — Higher internal resolution",
-            "0.85": "0.85 (85%) — Near-native resolution",
-            "1.0": "1.00 (100%) — True native resolution (no upscaling)",
+            "0.67": "0.67 (67%) — Default console 2/3 scale (max at 4K)",
+            "0.75": "0.75 (75%) — Higher internal resolution (1440p and below)",
+            "0.85": "0.85 (85%) — Near-native resolution (1440p and below)",
+            "1.0": "1.00 (100%) — True native resolution (1440p and below)",
         },
         impacts=("FPS: High", "Requires FSR 4 Upscaling = Off"),
     ),
@@ -643,6 +669,15 @@ _CURATED: dict[str, SettingMeta] = {
         impacts=("Re-warms pipelines",),
         rewarms_pipelines=True,
     ),
+    "VICTORY_WEATHER": SettingMeta(
+        key="VICTORY_WEATHER",
+        title="Weather",
+        group="Visual Fixes",
+        summary="Varied enables the full dynamic weather cycle instead of story and season restrictions. Requires restart; ignored during benchmark runs and routes.",
+        default_label="Game (stock)",
+        choice_labels={"game": "Game", "varied": "Varied"},
+        impacts=("Restart required",),
+    ),
     "VICTORY_KILL_CONTINUE": SettingMeta(
         key="VICTORY_KILL_CONTINUE",
         title="Fix Frosted-Glass Lines",
@@ -687,6 +722,14 @@ _CURATED: dict[str, SettingMeta] = {
             "title": "1:1 Xbox Cores (title) — Strict mapping on 14+ core CPUs",
         },
         impacts=("CPU frame time",),
+    ),
+    "SWAP_MAX_MB": SettingMeta(
+        key="SWAP_MAX_MB",
+        title="Game Swap Limit",
+        group="Performance & Memory",
+        summary="Maximum swap (MiB) for the game scope. Default 2048; 0 disables swap. A higher limit can help low-RAM hosts avoid the scope limit, but does not add GPU memory.",
+        default_label="Default (2048 MiB)",
+        impacts=("RAM stability",),
     ),
     "KEEP_FREE": SettingMeta(
         key="KEEP_FREE",
@@ -1113,23 +1156,6 @@ _CURATED: dict[str, SettingMeta] = {
         default_label="Default (Off)",
         choice_labels={"0": "Off", "1": "On — Experimental look-ahead"},
     ),
-    "VICTORY_HW_RT": SettingMeta(
-        key="VICTORY_HW_RT",
-        title="Hardware Ray Tracing (DXR 1.1)",
-        group="Advanced & Experimental",
-        summary=(
-            "Experimental: lifts ray-tracing traversal loops to DXR 1.1 ray queries on host acceleration structures. "
-            "Requires DXR 1.1 and Ray Tracing = On; pair with Drop Overwritten Structures = On on 16–20 GB GPUs. "
-            "Needs HWRT shader translation and pipeline warming."
-        ),
-        default_label="Default (Off — Software RT)",
-        choice_labels={
-            "0": "Off — Standard software RT",
-            "1": "On — DXR 1.1 hardware RT (needs HWRT shaders + warm)",
-        },
-        impacts=("FPS: Higher with RT", "VRAM: Higher", "Re-warms pipelines"),
-        rewarms_pipelines=True,
-    ),
     "VICTORY_HW_RT_REFIT": SettingMeta(
         key="VICTORY_HW_RT_REFIT",
         title="Hardware RT: Refit Updates",
@@ -1150,9 +1176,9 @@ _CURATED: dict[str, SettingMeta] = {
         key="VICTORY_HW_RT_DEMOTE",
         title="Hardware RT: Compact Idle Structures",
         group="Advanced & Experimental",
-        summary="With Hardware Ray Tracing enabled, rebuilds idle updatable BLAS compactly to save VRAM until updated again.",
-        default_label="Default (Off)",
-        choice_labels={"0": "Off", "1": "On — Compact idle BLAS (saves VRAM)"},
+        summary="On by default with Hardware Ray Tracing: rebuilds idle updatable BLAS compactly to save VRAM until updated again.",
+        default_label="Default (On — Compact idle)",
+        choice_labels={"0": "Off — Keep updatable BLAS uncompacted", "1": "On — Compact idle BLAS (default)"},
         impacts=("VRAM: Lower with HWRT",),
     ),
     "VICTORY_HW_RT_PACK": SettingMeta(
@@ -1168,11 +1194,11 @@ _CURATED: dict[str, SettingMeta] = {
         title="Hardware RT: Drop Overwritten Structures",
         group="Advanced & Experimental",
         summary=(
-            "Recommended with Hardware Ray Tracing: frees host BLAS structures whose title memory has been overwritten "
+            "On by default with Hardware Ray Tracing: frees host BLAS structures whose title memory has been overwritten "
             "so HWRT VRAM stays bounded instead of growing until OOM."
         ),
-        default_label="Default (Off)",
-        choice_labels={"0": "Off — Keep structures (VRAM grows)", "1": "On — Reclaim overwritten BLAS (recommended)"},
+        default_label="Default (On — Reclaim BLAS)",
+        choice_labels={"0": "Off — Keep structures (VRAM grows)", "1": "On — Reclaim overwritten BLAS (default)"},
         impacts=("VRAM: Essential for HWRT",),
     ),
     "VICTORY_HW_RT_NAMED": SettingMeta(
@@ -1284,6 +1310,9 @@ _FALLBACK_GROUP_MAP: dict[str, str] = {
 def build_display_settings(defs: list[SettingDef]) -> list[DisplaySetting]:
     """Merge `run.conf.default` definitions with curated plain-English metadata."""
     merged: list[DisplaySetting] = []
+    # PROTON is a shell-only path, not an in-game menu setting.
+    if not any(sdef.name == "PROTON" for sdef in defs):
+        defs = [*defs, SettingDef("PROTON", "Preferred Proton Folder", "", "", (), "")]
     for sdef in defs:
         meta = _CURATED.get(sdef.name)
         if meta is not None:
