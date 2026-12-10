@@ -24,6 +24,8 @@
 #[cfg(windows)]
 pub mod bench_route;
 #[cfg(windows)]
+pub mod callhook;
+#[cfg(windows)]
 mod console_insn;
 mod crash;
 #[cfg(windows)]
@@ -33,6 +35,7 @@ pub mod detail;
 pub mod detour;
 pub mod dualsense;
 pub mod frame_rate;
+pub mod weather;
 pub mod haptics;
 pub mod keyboard_events;
 pub mod memory_budget;

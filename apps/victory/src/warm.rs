@@ -56,6 +56,7 @@ pub fn run(
     }
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
+    victory_hle::resolve_hw_rt_default();
     if let Some(game) = victory_core::Config::load()?.game_dir {
         seed_compute(&dir, &game)?;
         known::seed_passes(&dir)?;
@@ -67,7 +68,7 @@ pub fn run(
     let refused_file = dir.join("warm-refused.txt");
     let (keys, revised) = known::warm_catalog(&dir);
     if limit.is_none() && !keys.is_empty() {
-        known::repair_shaders(&dir)?;
+        known::repair_shaders(&dir, jobs)?;
     }
     let revision = format!("{fingerprint}/{}", known::SHADOW_REVISION);
     let stamp = |n: usize| {
