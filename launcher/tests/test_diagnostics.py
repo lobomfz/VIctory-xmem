@@ -30,8 +30,14 @@ def fake_runner(cmd: HostCommand) -> tuple[int, str]:
         return 0, "abc1234 feat: something (2026-12-07T10:00:00+00:00)\n"
     if argv[0] == "git" and "rev-parse" in argv:
         return 0, "main\n"
-    if argv[0] == "sh" and "journalctl" in argv[-1]:
-        return 0, "2026-12-07T10:00:01 kernel: amdgpu 0000:03:00.0: amdgpu: GPU reset begin!\n"
+    if argv[0] == "sh" and "journalctl" in argv[2]:
+        if "--since" in argv[2]:
+            assert argv[-1] == "2026-12-07 10:00:00"
+            return 0, "2026-12-07T10:00:01 kernel: amdgpu 0000:03:00.0: amdgpu: GPU reset begin!\n"
+        return 0, (
+            "2026-12-07T01:00:00 kernel: amdgpu: old GPU reset\n"
+            "2026-12-07T10:00:01 kernel: amdgpu 0000:03:00.0: amdgpu: GPU reset begin!\n"
+        )
     if argv[0] == "vulkaninfo":
         return 127, "vulkaninfo: not found"
     return 0, ""
@@ -62,6 +68,30 @@ class DiagnosticsTests(unittest.TestCase):
         ]
         hl = find_highlights(lines)
         self.assertEqual(len(hl), 3)
+
+    def test_drm_registration_is_not_a_crash(self) -> None:
+        benign = "kernel: amdgpu: [drm] Registered 4 planes with drm panic"
+        actual = "kernel: Kernel panic - not syncing: fatal exception"
+        self.assertEqual(find_highlights([benign, actual]), [actual])
+
+    def test_sysrq_help_is_not_a_crash(self) -> None:
+        help_line = (
+            "2026-12-09T16:40:18+00:00 host kernel: sysrq: HELP : "
+            "loglevel(0-9) reboot(b) crash(c) memory-full-oom-kill(f) "
+            "show-backtrace-all-active-cpus(l)"
+        )
+        crash = "VIctory: unhandled exception 0xc0000005 at ntdll.dll+0x3aae8"
+        oom = "kernel: sysrq: Manual OOM execution; oom-kill: constraint=CONSTRAINT_NONE"
+        self.assertEqual(find_highlights([crash, help_line]), [crash])
+        self.assertEqual(find_highlights([help_line, oom]), [oom])
+
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        report = DiagnosticReport(text=help_line, highlights=find_highlights([crash, help_line]))
+        url = build_issue_url(report, filename="report.txt")
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        self.assertIn("ntdll.dll", query["title"][0])
+        self.assertNotIn("sysrq: HELP", query["title"][0])
 
     def test_collect_report_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -95,6 +125,9 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn("GAME=~/games/dump", text)
             self.assertIn("Unhandled exception", text)
             self.assertIn("GPU reset", text)
+            self.assertIn("old GPU reset", text)
+            self.assertFalse(any("old GPU reset" in line for line in report.highlights))
+            self.assertTrue(any("GPU reset begin" in line for line in report.highlights))
             self.assertIn("(exit 127)", text)
             self.assertIn("gamescope -f", text)
             self.assertEqual(report.summary["Distribution"], "Bazzite 45")
@@ -112,6 +145,53 @@ class DiagnosticsTests(unittest.TestCase):
             query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
             self.assertIn(name, query["body"][0])
             self.assertIn("AMD Radeon RX 7900 XT", query["body"][0])
+
+    def test_proton_override_is_reported_without_running_wine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            conf = repo / "run.conf"
+            for config, expected in (
+                ("", "Auto-detect"),
+                ("#PROTON=/old\n", "Auto-detect"),
+                ("USE_SYSTEM_WINE=1\n", "System Wine"),
+                ("USE_SYSTEM_WINE=1\nPROTON='/home/bob/GE Proton'\n", "~/GE Proton"),
+                ("PROTON=/old\nPROTON=\n", "Auto-detect"),
+            ):
+                with self.subTest(config=config):
+                    conf.write_text(config, encoding="utf-8")
+                    report = collect_report(repo, runner=fake_runner, launcher_version="test",
+                        in_flatpak=False, os_release_paths=[], home="/home/bob", user="bob")
+                    self.assertEqual(report.summary["Proton override"], expected)
+                    self.assertIn(expected, report.text)
+                    self.assertIn(expected, urllib.parse.unquote_plus(build_issue_url(report, filename="r.txt")))
+
+    def test_no_play_log_does_not_attribute_old_kernel_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            report = collect_report(
+                Path(tmp), runner=fake_runner, launcher_version="test",
+                in_flatpak=False, os_release_paths=[], home="", user="",
+            )
+            self.assertIn("old GPU reset", report.text)
+            self.assertFalse(any("GPU reset" in line for line in report.highlights))
+
+    def test_issue_title_prefers_specific_error_to_play_exit(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        exit_line = "=== VIctory Play exited with code 1 ==="
+        error = "wine: Unhandled exception 0xc0000005"
+        report = DiagnosticReport(text="", highlights=[error, exit_line])
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn(error, query["title"][0])
+        self.assertIn(exit_line, query["body"][0])
+        self.assertIn(error, query["body"][0])
+
+        report.highlights = [exit_line]
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn(exit_line, query["title"][0])
 
     def test_issue_url_shrinks_to_fit(self) -> None:
         from victory_launcher.core.diagnostics import DiagnosticReport
