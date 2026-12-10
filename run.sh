@@ -130,6 +130,11 @@ if [ -f "$root/run.conf" ]; then
 fi
 export VICTORY_MENU_FILE=$(win "$root/run.conf") VICTORY_MENU_STATE=$(win "$root/local") VICTORY_MENU_DEFS=$(win "$root/run.conf.default")
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# Hardware ray tracing (DXR 1.1) is the default RT path; VICTORY_HW_RT=0 falls
+# back to software RT, and GPUs lacking DXR 1.1 fall back automatically inside victory.exe.
+if [ "${VICTORY_HW_RT:-1}" != 0 ]; then
+  export VICTORY_HW_RT=1
+fi
 # VICTORY_DSP_DUMP=1: the audio DSP's impulse responses go to local/dsp.
 if [ "${VICTORY_DSP_DUMP:-}" = 1 ]; then mkdir -p "$root/local/dsp"; export VICTORY_DSP_DUMP=$(win "$root/local/dsp"); fi
 # RADV keeps its command buffers and push-data uploads in system memory
@@ -144,6 +149,26 @@ if [ "${VICTORY_SKIP_IMAGE_HEAP_CLEAR:-1}" != 0 ]; then
   case ",${VKD3D_CONFIG:-}," in
     *,memory_allocator_skip_image_heap_clear,*) ;;
     *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}memory_allocator_skip_image_heap_clear" ;;
+  esac
+fi
+# Keep vkd3d-proton descriptor-heap bounds clamping (`s_min_u32`) on by default
+# so third-party DXIL shaders (such as RDNA 4 FP8 FSR 4 and Frame Generation on
+# small descriptor heaps) stay bounds-checked; set VICTORY_HEAP_ROBUSTNESS=0 to
+# opt into `no_default_heap_robustness`.
+if [ "${VICTORY_HEAP_ROBUSTNESS:-1}" = 0 ]; then
+  case ",${VKD3D_CONFIG:-}," in
+    *,no_default_heap_robustness,*) ;;
+    *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}no_default_heap_robustness" ;;
+  esac
+fi
+# Skip RADV's sparse-residency-buffer null-PRT SMEM workaround (`s_bitset0_b32 14`
+# + 4-SGPR descriptor copies + broken SMEM clauses on every `s_buffer_load`):
+# Victory never creates `VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT` buffers (only
+# reserved tiled `VkImage`s).
+if [ "${VICTORY_SMEM_MITIGATION:-0}" != 1 ]; then
+  case ",${RADV_DEBUG:-}," in
+    *,nosmemmitigation,*) ;;
+    *) export RADV_DEBUG="${RADV_DEBUG:+$RADV_DEBUG,}nosmemmitigation" ;;
   esac
 fi
 # Disable DCC compression on STORAGE images (GFX10-GFX11.5 / RDNA 2-3 only):
@@ -215,6 +240,8 @@ if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
   export VICTORY_BENCH_DIR=$(win "$benchdir")
   echo "Benchmark (ray tracing $([ "$bench" = rt ] && echo on || echo off)${VICTORY_BENCH_ROUTE:+, route $VICTORY_BENCH_ROUTE}${bench_desc}): the game closes itself after $VICTORY_BENCH_MINUTES min of frames. Results: $benchdir"
 fi
+source "$root/tools/ui-plane-default.sh"
+ui_plane_default "$mode" "$bench"
 if [ "${VICTORY_FIDELITYFX_FRAMEGEN:-}" = 1 ] && [ "$mode" = play ] && [ ! -f "$root/deps/fsr4/amd_fidelityfx_framegeneration_dx12.dll" ]; then
   stop "frame generation is not installed" "Run ./setup.sh fsr4 in $root, then start again. (Or take VICTORY_FIDELITYFX_FRAMEGEN out of run.conf.)"
 fi
@@ -232,10 +259,12 @@ fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
-avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+total=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
+avail=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)
 kept=$(sudo -n cat /sys/kernel/debug/ttm/page_pool 2>/dev/null | awk '/^total/{for(i=1;i<NF;i++) if($(i+1)=="of"){print int($i/256); exit}}')
 avail=$((avail+${kept:-0}))
-cap=$((avail-${KEEP_FREE:-8192}))
+keep_free=${KEEP_FREE:-$(( total <= 18432 ? 2048 : 8192 ))}
+cap=$((avail-keep_free))
 if (( cap < 2048 )); then
   if [ "$mode" != play ]; then echo "not enough free memory: $avail MiB available"; exit 1; fi
   cap=2048
@@ -246,12 +275,16 @@ if [ ! -f /proc/self/fd/1 ]; then
   exec > >(tee "$log") 2>&1
 fi
 echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe | RADV_PERFTEST=${RADV_PERFTEST:-}"
+if [ "$mode" = play ]; then source "$root/tools/audio-preflight.sh"; audio_preflight; fi
+source "$root/tools/memory-preflight.sh"
+swap_limit=$(memory_swap_limit "${SWAP_MAX_MB:-}") || exit 1
+if [ "$mode" = play ]; then gtt_preflight; fi
 # Play in a world runs at 10 GiB and more of its own (besides the title's
 # graphics memory, which is the driver's): under a cap below that it swaps,
 # and frames take seconds (both sessions play-1201: an 8.2 GiB cap, reached,
 # and all 2 GiB of swap used).
 if [ "$mode" = play ] && (( cap < ${WANT_RAM:-12288} )); then
-  echo "warning: the game may use $cap MiB of RAM ($avail MiB available, ${KEEP_FREE:-8192} kept free); below ${WANT_RAM:-12288} it swaps and stutters."
+  echo "warning: the game may use $cap MiB of RAM ($avail MiB available, $keep_free kept free); below ${WANT_RAM:-12288} it swaps and stutters."
   echo "         Close what holds memory (largest now below), or set KEEP_FREE lower in run.conf."
   ps -eo rss=,comm= --sort=-rss | head -5 | awk '{printf "         %6d MiB  %s\n", $1/1024, $2}'
 fi
@@ -267,9 +300,33 @@ inhibit=()
 if command -v systemd-inhibit >/dev/null && systemd-inhibit --what=sleep:idle true 2>/dev/null; then
   inhibit=(systemd-inhibit --what=sleep:idle --who=VIctory "--why=game running ($mode)")
 fi
-"${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
-  unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+# Steam uses the caller's UID in its overlay socket name. Keep the existing
+# root mapping outside Steam and for system Wine (which can bind-mount a patched server).
+uid_map=-rnm
+case "${STEAM_UID_MAP:-auto}" in
+  auto)
+    if [ "$mode" = play ] && [ -n "${PROTON_DIR:-}" ] &&
+       [ -n "${SteamGameId:-}${SteamOverlayGameId:-}${SteamAppId:-}" ]; then
+      uid_map=-cnm
+    fi
+    ;;
+  0) ;;
+  1)
+    if [ -z "${PROTON_DIR:-}" ]; then
+      echo "STEAM_UID_MAP=1 requires Proton; system Wine uses the root mapping." >&2
+      exit 1
+    fi
+    uid_map=-cnm
+    ;;
+  *) echo "STEAM_UID_MAP must be auto, 0 or 1." >&2; exit 1;;
+esac
+"${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_limit" -- \
+  unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 code=$?
+if [ "$code" -eq 53 ]; then
+  echo "exit code 53 (STATUS_DLL_NOT_FOUND): Wine/Proton (${PROTON_DIR:-$WINE_BIN}) is missing a required Windows 10 DLL or the prefix is incomplete." >&2
+  echo "  Install a newer GE-Proton / Proton Experimental, set PROTON=/path/to/proton in run.conf, or re-run with VERBOSE=1." >&2
+fi
 next=
 if [ -f "$root/local/restart" ]; then
   # The in-game menu asked for a restart with the settings it saved.

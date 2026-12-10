@@ -337,19 +337,27 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
+    struct Done {
+        left: std::sync::atomic::AtomicUsize,
+        lock: Mutex<()>,
+        cv: std::sync::Condvar,
+    }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let done = Arc::new(Done {
+        left: std::sync::atomic::AtomicUsize::new(jobs.len()),
+        lock: Mutex::new(()),
+        cv: std::sync::Condvar::new(),
+    });
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
-            let left = left.clone();
+            let done = done.clone();
             queue.push_back(Box::new(move || {
                 job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
+                if done.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _g = done.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    done.cv.notify_all();
                 }
             }));
         }
@@ -366,9 +374,22 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    if done.left.load(Ordering::Acquire) > 0 {
+        // Short bounded spin avoids yielding `victory-submit`'s CPU core and
+        // paying a multi-millisecond OS runqueue wake penalty for sub-100 us
+        // parallel refreshes.
+        let spin = crate::clock::Instant::now();
+        while done.left.load(Ordering::Acquire) > 0
+            && spin.elapsed() < std::time::Duration::from_micros(100)
+        {
+            std::hint::spin_loop();
+        }
+        if done.left.load(Ordering::Acquire) > 0 {
+            let mut g = done.lock.lock().unwrap_or_else(|e| e.into_inner());
+            while done.left.load(Ordering::Acquire) > 0 {
+                g = done.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
     }
 }
 
@@ -1653,9 +1674,14 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
     );
 }
 
-/// The title released it; lists that still hold its copy keep it alive.
+/// The title released it; retire any host copy asynchronously so in-flight
+/// submissions cannot lose a buffer mid-flight.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    if let Some(entry) = buffers().remove(&(start, resource))
+        && let Some(shadow) = entry.shadow
+    {
+        crate::host::retire(shadow);
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -2147,6 +2173,31 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+
+    #[test]
+    fn unregister_retires_buffer_shadow_instead_of_dropping_immediately() {
+        use super::{Arc, Entry, Shadow, buffers, host, unregister};
+        let Some(h) = host() else { return };
+        let (buffer, data) = h.shared_buffer(4096).expect("shared buffer");
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let start = 0x7_0000_1000_0000u64;
+        let resource = 0xdead_beef_usize;
+        let shadow = Arc::new(Shadow::new(buffer, data, gpu, start, 4096));
+        let weak = Arc::downgrade(&shadow);
+        buffers().insert(
+            (start, resource),
+            Entry {
+                end: start + 4096,
+                shadow: Some(shadow),
+            },
+        );
+        unregister(resource, start);
+        assert_eq!(
+            weak.strong_count(),
+            1,
+            "unregistered buffer shadow must stay alive in host::retire until buried"
+        );
     }
 }
 
