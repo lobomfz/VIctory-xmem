@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import tempfile
 import unittest
+from unittest.mock import patch
 import urllib.parse
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from victory_launcher.core.diagnostics import (
     find_highlights,
     redact,
     report_filename,
+    recent_logs,
     tail_file,
     write_report,
 )
@@ -192,6 +194,42 @@ class DiagnosticsTests(unittest.TestCase):
             build_issue_url(report, filename="r.txt")
         ).query)
         self.assertIn(exit_line, query["title"][0])
+
+    def test_recent_logs_keeps_readable_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = root / "good.log"
+            blocked = root / "blocked.log"
+            good.write_text("ok", encoding="utf-8")
+            blocked.write_text("unavailable", encoding="utf-8")
+            (root / "last.log").symlink_to(good)
+            (root / "directory.log").mkdir()
+            real_stat = Path.stat
+
+            def changing_stat(path, *args, **kwargs):
+                if path == blocked:
+                    raise PermissionError("log unavailable")
+                return real_stat(path, *args, **kwargs)
+
+            with patch.object(Path, "stat", changing_stat):
+                self.assertEqual(recent_logs(root), [good])
+
+    def test_report_survives_log_removed_after_listing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            run_dir = repo / "local" / "run"
+            run_dir.mkdir(parents=True)
+            existing = run_dir / "warm-20261207-120000.log"
+            existing.write_text("still here", encoding="utf-8")
+            removed = run_dir / "warm-20261207-110000.log"
+            with patch("victory_launcher.core.diagnostics.recent_logs", return_value=[removed, existing]):
+                report = collect_report(
+                    repo, runner=fake_runner, launcher_version="test",
+                    in_flatpak=False, os_release_paths=[], home="", user="",
+                )
+            self.assertIn(existing.name, report.text)
+            self.assertIn(removed.name, report.text)
+            self.assertIn("unavailable", report.text)
 
     def test_issue_url_shrinks_to_fit(self) -> None:
         from victory_launcher.core.diagnostics import DiagnosticReport
