@@ -3377,8 +3377,10 @@ mod tests {
                     ns
                 };
                 let _ = (run(false), run(true));
-                for block in 0..12 {
-                    let order = if block % 2 == 0 {
+                for block in 0..20 {
+                    let order = if block >= 12 {
+                        [0, 0, 0, 0]
+                    } else if block % 2 == 0 {
                         [0, 1, 1, 0]
                     } else {
                         [1, 0, 0, 1]
@@ -3410,8 +3412,10 @@ mod tests {
                     ns
                 };
                 let _ = (run(false), run(true));
-                for block in 0..12 {
-                    let order = if block % 2 == 0 {
+                for block in 0..20 {
+                    let order = if block >= 12 {
+                        [0, 0, 0, 0]
+                    } else if block % 2 == 0 {
                         [0, 1, 1, 0]
                     } else {
                         [1, 0, 0, 1]
@@ -3423,7 +3427,7 @@ mod tests {
                 }
             }
         }
-        // Unaffected format, actual dispatch must leave it on scalar.
+        // Unaffected format must retain the current upstream dispatch.
         let t = Tables::parse(&tables()).unwrap();
         let widths = &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7];
         let n = 4096;
