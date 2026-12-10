@@ -355,6 +355,14 @@ _CURATED: dict[str, SettingMeta] = {
             "0": "Force Off — Disable automatic UI plane",
         },
     ),
+    "VICTORY_FULLSCREEN_MONITOR": SettingMeta(
+        key="VICTORY_FULLSCREEN_MONITOR",
+        title="Fullscreen Monitor",
+        group="Upscaling & Display",
+        summary="Selects the fullscreen monitor by index (0 = primary). Other monitors are ordered by desktop coordinates and listed in the startup log.",
+        default_label="Default (Primary monitor)",
+        kind="text",
+    ),
     "VICTORY_FULLSCREEN_RES": SettingMeta(
         key="VICTORY_FULLSCREEN_RES",
         title="Fullscreen Display Resolution",

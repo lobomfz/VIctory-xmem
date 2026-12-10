@@ -48,6 +48,11 @@ class SettingsCatalogTests(unittest.TestCase):
         grouped = group_display_settings(display)
         self.assertEqual(sum(len(items) for _, items in grouped), len(display))
 
+        monitor = next(item for item in display if item.key == "VICTORY_FULLSCREEN_MONITOR")
+        self.assertEqual(monitor.kind, "text")
+        self.assertEqual(monitor.default_value, "")
+        self.assertFalse(monitor.rewarms_pipelines)
+
         ui_plane = next(item for item in display if item.key == "VICTORY_UI_PLANE")
         self.assertIn("Auto", ui_plane.label_for(None))
         self.assertEqual(ui_plane.short_label_for("3840x2160"), "On (3840×2160)")

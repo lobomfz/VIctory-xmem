@@ -295,9 +295,72 @@ fn hook(hwnd: HWND) {
     super::gameinput::mouse::install(hwnd);
 }
 
-/// `VICTORY_FULLSCREEN=1` makes the title's window borderless and the size
-/// of the primary screen (`VICTORY_FULLSCREEN_RES=WIDTHxHEIGHT` for another
-/// size). Wine hands a borderless window that covers the screen to the window
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MonitorBounds {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    primary: bool,
+}
+
+// primary first, then stable desktop-coordinate order
+fn order_monitors(monitors: &mut [MonitorBounds]) {
+    monitors.sort_by_key(|m| (!m.primary, m.x, m.y, m.width, m.height));
+}
+
+fn select_fullscreen_monitor(monitors: &[MonitorBounds], spec: &str) -> Option<MonitorBounds> {
+    let index = spec.trim().parse::<usize>().ok();
+    let primary = monitors.iter().find(|m| m.primary).or_else(|| monitors.first());
+    index.and_then(|i| monitors.get(i)).or(primary).copied()
+}
+
+fn fullscreen_geometry(monitor: MonitorBounds, override_size: Option<(i32, i32)>) -> (i32, i32, i32, i32) {
+    let (width, height) = override_size.unwrap_or((monitor.width, monitor.height));
+    (monitor.x, monitor.y, width, height)
+}
+
+fn enumerate_fullscreen_monitors() -> Vec<MonitorBounds> {
+    extern "system" fn collect(
+        monitor: gdi::HMONITOR,
+        _hdc: gdi::HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> windows_sys::core::BOOL {
+        let mut info = gdi::MONITORINFO {
+            cbSize: std::mem::size_of::<gdi::MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: monitor and data are valid during synchronous enumeration.
+        if unsafe { gdi::GetMonitorInfoW(monitor, &mut info) } != 0 {
+            let r = info.rcMonitor;
+            if r.right > r.left && r.bottom > r.top {
+                unsafe { &mut *(data as *mut Vec<MonitorBounds>) }.push(MonitorBounds {
+                    x: r.left,
+                    y: r.top,
+                    width: r.right - r.left,
+                    height: r.bottom - r.top,
+                    primary: info.dwFlags & wm::MONITORINFOF_PRIMARY != 0,
+                });
+            }
+        }
+        1
+    }
+    let mut monitors = Vec::new();
+    // SAFETY: the callback borrows the vector only during enumeration.
+    let ok = unsafe {
+        gdi::EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(collect), (&raw mut monitors) as LPARAM)
+    };
+    if ok == 0 {
+        monitors.clear();
+    }
+    order_monitors(&mut monitors);
+    monitors
+}
+
+/// `VICTORY_FULLSCREEN=1` covers the selected monitor (primary by default).
+/// `VICTORY_FULLSCREEN_MONITOR` is a zero-based index; `VICTORY_FULLSCREEN_RES`
+/// overrides its native size. Wine hands a borderless window that covers the screen to the window
 /// manager as full screen. The frame is drawn into it at its own proportions,
 /// with black bars on a screen of another shape if `VICTORY_PILLARBOX=1`
 /// (victory-gpu's `pillarbox`).
@@ -307,16 +370,28 @@ fn fullscreen(hwnd: HWND) {
     }
     // SAFETY: a top-level window this thread just created.
     unsafe {
-        let (width, height) = std::env::var("VICTORY_FULLSCREEN_RES")
+        let monitors = enumerate_fullscreen_monitors();
+        for (index, monitor) in monitors.iter().enumerate() {
+            tracing::info!(index, ?monitor, "fullscreen monitor");
+        }
+        let spec = std::env::var("VICTORY_FULLSCREEN_MONITOR").unwrap_or_default();
+        if !spec.trim().is_empty() && !spec.trim().eq_ignore_ascii_case("primary")
+            && spec.trim().parse::<usize>().ok().is_none_or(|i| i >= monitors.len())
+        {
+            tracing::warn!(%spec, "invalid fullscreen monitor; falling back to primary");
+        }
+        let monitor = select_fullscreen_monitor(&monitors, &spec).unwrap_or_else(|| MonitorBounds {
+            x: 0,
+            y: 0,
+            width: wm::GetSystemMetrics(wm::SM_CXSCREEN),
+            height: wm::GetSystemMetrics(wm::SM_CYSCREEN),
+            primary: true,
+        });
+        let override_size = std::env::var("VICTORY_FULLSCREEN_RES")
             .ok()
             .as_deref()
-            .and_then(parse_window_limit)
-            .unwrap_or_else(|| {
-                (
-                    wm::GetSystemMetrics(wm::SM_CXSCREEN),
-                    wm::GetSystemMetrics(wm::SM_CYSCREEN),
-                )
-            });
+            .and_then(parse_window_limit);
+        let (x, y, width, height) = fullscreen_geometry(monitor, override_size);
         let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
         let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
         let frame = wm::WS_EX_CLIENTEDGE
@@ -332,13 +407,13 @@ fn fullscreen(hwnd: HWND) {
         wm::SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
-            0,
-            0,
+            x,
+            y,
             width,
             height,
             wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
         );
-        tracing::info!(width, height, "title window made borderless full screen");
+        tracing::info!(x, y, width, height, "title window made borderless full screen");
     }
 }
 
@@ -647,6 +722,25 @@ mod tests {
             fit_with_limit(&area, 1600, 1200, Some((1920, 1080))),
             (1440, 1080)
         );
+    }
+
+    #[test]
+    fn fullscreen_monitor_selection_and_geometry() {
+        let primary = MonitorBounds { x: 0, y: 0, width: 2560, height: 1440, primary: true };
+        let left = MonitorBounds { x: -3840, y: -200, width: 3840, height: 2160, primary: false };
+        let right = MonitorBounds { x: 2560, y: 0, width: 1920, height: 1080, primary: false };
+        let mut monitors = [right, left, primary];
+        order_monitors(&mut monitors);
+        assert_eq!(monitors, [primary, left, right]);
+        for spec in ["", "primary", "PRIMARY", "0", "999", "-1", "invalid"] {
+            assert_eq!(select_fullscreen_monitor(&monitors, spec), Some(primary));
+        }
+        assert_eq!(select_fullscreen_monitor(&monitors, " 1 "), Some(left));
+        assert_eq!(select_fullscreen_monitor(&monitors, "2"), Some(right));
+        assert_eq!(select_fullscreen_monitor(&[], "1"), None);
+        assert_eq!(fullscreen_geometry(left, None), (-3840, -200, 3840, 2160));
+        assert_eq!(fullscreen_geometry(left, Some((2560, 1440))), (-3840, -200, 2560, 1440));
+        assert_eq!(fullscreen_geometry(primary, None), (0, 0, 2560, 1440));
     }
 
     #[test]
