@@ -1110,6 +1110,7 @@ fn create() -> windows::core::Result<Host> {
             on = card_tests,
             "the ray-tracing node test by the card's own instruction"
         );
+        crate::hwrt::resolve_from_device(&device);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -2246,6 +2247,43 @@ impl JointBefore {
     }
 }
 
+/// Whether the host runtime accepts `RENDER_TARGET` / `DEPTH_STENCIL_*`
+/// access flags inside a `D3D12_GLOBAL_BARRIER` (vkd3d-proton/RADV: yes,
+/// keeping narrow CB/DB flush scoping; native Windows `D3D12Core.dll`: no,
+/// rejects with `E_INVALIDARG`, requiring `D3D12_BARRIER_ACCESS_COMMON`).
+fn global_rt_ds_access_supported(host: &Host) -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        let probe = (|| -> windows::core::Result<()> {
+            // SAFETY: one-shot probe on an isolated direct list, never executed.
+            unsafe {
+                let allocator: ID3D12CommandAllocator = host
+                    .device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &allocator,
+                    None,
+                )?;
+                let list7: ID3D12GraphicsCommandList7 = list.cast()?;
+                let barrier = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_DRAW,
+                    SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET | D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                    AccessBefore: D3D12_BARRIER_ACCESS_RENDER_TARGET
+                        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                    AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET
+                        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ
+                        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                };
+                crate::waits::record(&list7, &barrier);
+                list.Close()
+            }
+        })();
+        probe.is_ok()
+    })
+}
+
 fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) {
     #[cfg(feature = "diagnostics")]
     let _port = rtstamps::port(|| list, "port: joint");
@@ -2258,17 +2296,20 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
         } else {
             HOST_BARRIERS[0].fetch_add(1, Ordering::Relaxed);
         }
+        let rt_ds_global = global_rt_ds_access_supported(host);
         let mut sync_before = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
         let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
-        if crate::hwrt::requested() {
+        if crate::hwrt::rt_active() {
             sync_before |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
                 | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
             access_before |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
         }
         if jb.before_draws {
             sync_before |= D3D12_BARRIER_SYNC_DRAW.0;
-            access_before |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0
-                | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
+            if rt_ds_global {
+                access_before |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
+            }
         }
         if jb.before_rb_copies {
             sync_before |= D3D12_BARRIER_SYNC_COPY.0
@@ -2285,7 +2326,7 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
         let mut access_after = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
             | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
             | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0;
-        if crate::hwrt::requested() {
+        if crate::hwrt::rt_active() {
             sync_after |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0;
             access_after |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
                 | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
@@ -2299,9 +2340,11 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
             if jb.before_draws || jb.before_rb_copies {
                 sync_after |= D3D12_BARRIER_SYNC_RENDER_TARGET.0
                     | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0;
-                access_after |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0
-                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
-                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
+                if rt_ds_global {
+                    access_after |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+                        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+                        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
+                }
             }
         }
         if jb.after_copies {
@@ -2318,6 +2361,18 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
         if jb.after_indexed {
             sync_after |= D3D12_BARRIER_SYNC_INDEX_INPUT.0;
             access_after |= D3D12_BARRIER_ACCESS_INDEX_BUFFER.0;
+        }
+        if !rt_ds_global {
+            // Native D3D12 rejects RT/DS access flags in a global barrier and
+            // requires SYNC_ALL with ACCESS_COMMON to cover RT/DS scopes.
+            if jb.before_draws {
+                sync_before = D3D12_BARRIER_SYNC_ALL.0;
+                access_before = D3D12_BARRIER_ACCESS_COMMON.0;
+            }
+            if jb.after_draws && (jb.before_draws || jb.before_rb_copies) {
+                sync_after = D3D12_BARRIER_SYNC_ALL.0;
+                access_after = D3D12_BARRIER_ACCESS_COMMON.0;
+            }
         }
         // When `before` only ran buffer/non-renderable copies (no draws or
         // renderable copies), emit the `COPY_DEST` flush as a `BUFFER` barrier

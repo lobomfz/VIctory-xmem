@@ -89,7 +89,7 @@ PROGRAM_PACKAGES: Mapping[str, Mapping[str, Sequence[str]]] = {
     "apt": {
         "rustup": ["rustup"], "cargo": ["rustup"], "git": ["git"], "curl": ["curl"], "unzip": ["unzip"],
         "tar": ["tar"], "xz": ["xz-utils"], "python3": ["python3", "python3-venv"], "pkg-config": ["pkg-config"],
-        "ninja": ["ninja-build"], "glslangValidator": ["glslang-tools"], "clang-cl": ["clang"], "lld-link": ["lld"],
+        "ninja": ["ninja-build"], "glslangValidator": ["glslang-tools"], "clang-cl": ["clang", "clang-tools"], "lld-link": ["lld"],
         "llvm-lib": ["llvm"], "x86_64-w64-mingw32-gcc": ["gcc-mingw-w64-x86-64"],
         "x86_64-w64-mingw32-g++": ["g++-mingw-w64-x86-64"], "x86_64-w64-mingw32-strip": ["binutils-mingw-w64-x86-64"],
         "widl": ["wine64-tools"], "make": ["make"], "flex": ["flex"], "bison": ["bison"],
@@ -110,7 +110,9 @@ PROGRAM_PACKAGES: Mapping[str, Mapping[str, Sequence[str]]] = {
 MESA_DEV_PACKAGES: Mapping[str, Sequence[str]] = {
     "dnf": ["libdrm-devel", "libxcb-devel", "libX11-devel", "libXrandr-devel", "libxshmfence-devel",
             "wayland-devel", "wayland-protocols-devel"],
-    "apt": ["libdrm-dev", "libxcb1-dev", "libx11-dev", "libx11-xcb-dev", "libxrandr-dev", "libxshmfence-dev",
+    "apt": ["libdrm-dev", "libxcb1-dev", "libxcb-randr0-dev", "libxcb-dri3-dev", "libxcb-present-dev",
+            "libxcb-shm0-dev", "libxcb-sync-dev", "libxcb-xfixes0-dev", "libx11-dev", "libx11-xcb-dev",
+            "libxrandr-dev", "libxshmfence-dev",
             "libwayland-dev", "wayland-protocols"],
     "pacman": ["libdrm", "libxcb", "libx11", "libxrandr", "libxshmfence", "wayland", "wayland-protocols"],
 }
@@ -150,6 +152,23 @@ def parse_install_first(lines: Iterable[str]) -> tuple[list[str], list[str]]:
             if (not is_pc or _PC_MODULE_RE.match(tok)) and tok not in target:
                 target.append(tok)
     return programs, modules
+
+
+_OUTDATED_MODULE_RE = re.compile(
+    r"^\s*([a-z0-9_+\-]+)\s+(>=|<=|=|>|<)\s+([^\s()]+)"
+    r"\s+\(installed: ([^\s();]+); does not satisfy requirement\)\s*$"
+)
+
+
+def parse_outdated_modules(lines: Iterable[str], modules: Sequence[str]) -> dict[str, str]:
+    """Version details from setup.sh, restricted to the reported pkg-config modules."""
+    wanted = set(modules)
+    outdated: dict[str, str] = {}
+    for line in lines:
+        match = _OUTDATED_MODULE_RE.fullmatch(line)
+        if match and match[1] in wanted:
+            outdated[match[1]] = f"installed {match[4]}; requires {match[2]} {match[3]}"
+    return outdated
 
 
 def packages_for(manager: str, programs: Sequence[str], modules: Sequence[str]) -> tuple[list[str], list[str]]:
@@ -199,7 +218,6 @@ def distrobox_install_command(container: str, script: str) -> HostCommand:
 
 
 def next_distrobox_name(containers: Iterable[str]) -> str:
-    """Choose a fresh build-container name without replacing an existing one."""
     names = set(containers)
     if DEFAULT_DISTROBOX_NAME not in names:
         return DEFAULT_DISTROBOX_NAME
@@ -209,9 +227,15 @@ def next_distrobox_name(containers: Iterable[str]) -> str:
     return f"{DEFAULT_DISTROBOX_NAME}-{suffix}"
 
 
+def valid_distrobox_name(name: str, containers: Iterable[str] = ()) -> bool:
+    return bool(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name)) and name not in containers
+
+
 def create_distrobox_command(
     name: str = DEFAULT_DISTROBOX_NAME, image: str = DEFAULT_DISTROBOX_IMAGE
 ) -> HostCommand:
+    if not valid_distrobox_name(name):
+        raise ValueError("Invalid container name")
     return HostCommand(argv=("distrobox", "create", "--yes", "--name", name, "--image", image))
 
 

@@ -7,7 +7,14 @@
 # the value after "=" is what applies when nothing sets it, shown by the menu
 # (it is not applied from here; empty: unset).
 # Your values go in run.conf, which the menu shows and edits (or on the command
-# line, for one run).
+# line, for one run). Host launcher paths (not shown in the F1 menu) also go in
+# run.conf, e.g.:
+#   GAME=/path/to/your/dump
+#   PROTON=/path/to/proton  (optional override; auto-detects Proton-CachyOS / GE-Proton / Steam Proton)
+
+# Steam Overlay/Input: preserve your host UID for Steam-launched Proton play.
+# STEAM_UID_MAP=auto (default); 1 forces current UID with Proton, 0 retains root mapping.
+# Both modes keep private network and mount namespaces.
 
 # group: Graphics
 
@@ -55,7 +62,8 @@ VICTORY_FSR_HOST=
 VICTORY_FSR_SHARPNESS=0.0
 
 # Internal render scale for the game's built-in upscaler when VICTORY_FSR is off
-# (0.5 to 1.0; unset is 2/3, 1.0 renders at true native VICTORY_OUTPUT).
+# (0.5 to 1.0; unset is 2/3, 1.0 renders native at 2560x1440 and below; at 3840x2160
+# scales above 0.67 exceed the title's 2,199 MiB render-target heap and fall back to 2/3).
 # choices: 0.5|0.67|0.75|0.85|1.0
 # label: Built-in render scale
 VICTORY_RENDER_SCALE=
@@ -206,6 +214,13 @@ VICTORY_GLASS_DIRT_OPACITY=
 # label: Fix frosted glass lines
 VICTORY_KILL_CONTINUE=
 
+# Weather cycle: game follows story and seasons; varied cycles all weather
+# types on the game clock (Darner / VI-Patch). Restart required. Benchmarks
+# and benchmark routes always retain the stock weather logic.
+# choices: game|varied
+# label: Weather
+VICTORY_WEATHER=game
+
 # group: Performance
 
 # Frame interval in ms: 33.333 is 30 fps, 16.667 is 60, 0 is no wait.
@@ -232,6 +247,11 @@ VICTORY_STAGING_LINGER_MB=
 # choices: 2048|4096|8192|12288
 # label: RAM left for the system
 KEEP_FREE=
+
+# Maximum swap in the game's systemd scope, in MiB (unset = 2048; 0 = no swap).
+# choices: 0|2048|4096|6144|8192
+# label: Game swap limit (MiB)
+SWAP_MAX_MB=
 
 # Dynamic 64 KiB page residency migration (1: on; off by default — static/demand
 # 2 MiB VRAM pools stay active without 64 KiB page-move stalls).
@@ -331,12 +351,13 @@ VICTORY_BAKE_SOURCES_ONLY=1
 # label: Ray tracing look-ahead
 VICTORY_BVH_LOOKAHEAD=
 
-# Hardware ray tracing: the title's structure walks become DXR 1.1 ray queries
-# on structures the host builds. Experimental; needs DXR 1.1 and ray tracing
-# on, uses more card memory, and shaders are prepared again once after a
-# change. The switches below do nothing without it.
+# Hardware ray tracing: lifts the title's structure walks to DXR 1.1 ray queries
+# on host acceleration structures (on by default on DXR 1.1 GPUs; automatically
+# falls back to software RT on GPUs without DXR 1.1, or set 0 to force software
+# RT fallback). Changing between 1 and 0 needs shaders + warm once for that mode.
+# The switches below apply when hardware ray tracing is active.
 # label: Hardware ray tracing
-VICTORY_HW_RT=
+VICTORY_HW_RT=1
 
 # Hardware ray tracing: 0 builds an updated structure again each time instead
 # of refitting it. On by default with hardware ray tracing.
@@ -350,10 +371,10 @@ VICTORY_HW_RT_REFIT=1
 VICTORY_HW_RT_ARENA=1
 
 # Hardware ray tracing: updatable structures the title stopped updating are
-# built again compact (much smaller) until it updates them again.
-# Experimental.
+# built again compact (much smaller) until it updates them again. On by default
+# with hardware ray tracing; 0 disables.
 # label: Hardware RT: compact idle structures
-VICTORY_HW_RT_DEMOTE=
+VICTORY_HW_RT_DEMOTE=1
 
 # Hardware ray tracing: sparse blocks of long-lived structures are emptied
 # into fuller ones and given back to the card. Experimental.
@@ -361,10 +382,10 @@ VICTORY_HW_RT_DEMOTE=
 VICTORY_HW_RT_PACK=
 
 # Hardware ray tracing: host structures of the structures the title has
-# written over are dropped; without it their memory grows all play long.
-# Experimental.
+# written over are dropped so structure VRAM stays bounded. On by default with
+# hardware ray tracing; 0 disables.
 # label: Hardware RT: drop overwritten structures
-VICTORY_HW_RT_REUSE=
+VICTORY_HW_RT_REUSE=1
 
 # Hardware ray tracing, diagnostic: counts which kept structures the title
 # has written over (log only).

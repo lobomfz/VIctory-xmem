@@ -170,14 +170,27 @@ step_tools() {
       missing+=(rustup)
     fi
   fi
-  for t in git curl unzip tar xz python3 pkg-config ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip widl cargo make flex bison systemd-run unshare; do
+  for t in git curl unzip tar xz python3 pkg-config ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip cargo make flex bison systemd-run unshare; do
     if [ "$t" = cargo ] && (( rustup_init )); then continue; fi
+    if [ "$t" = clang-cl ]; then
+      find_clang_cl >/dev/null || missing+=("$t")
+      continue
+    fi
     command -v "$t" >/dev/null || missing+=("$t")
   done
+  # match the pinned vkd3d-proton Meson tool names
+  if ! command -v widl >/dev/null && ! command -v widl-stable >/dev/null &&
+     ! command -v x86_64-w64-mingw32-widl >/dev/null; then
+    missing+=(widl)
+  fi
   if [ -z "${PROTON_DIR:-}" ]; then
     command -v wine >/dev/null || missing+=(wine)
   fi
-  if (( ${#missing[@]} )); then echo "install first: ${missing[*]}"; fi
+  if (( ${#missing[@]} )); then
+    echo "install first: ${missing[*]}"
+    echo "These are executable names, not necessarily package names."
+    echo "  WIDL: Fedora/Nobara: mingw-w64-tools; Debian/Ubuntu: wine64-tools or mingw-w64-tools"
+  fi
   if (( rustup_init )); then
     echo "rustup is installed but not set up: run rustup-init once (Fedora's rustup package installs rustup-init), then open a new shell or put ~/.cargo/bin on PATH"
   fi
@@ -194,8 +207,17 @@ step_tools() {
     done
     if (( ${#pc[@]} )); then
       echo "install first: ${pc[*]}"
+      local installed
+      for p in "${pc[@]}"; do
+        if installed=$(pkg-config --modversion "${p%% *}" 2>/dev/null); then
+          echo "  $p (installed: $installed; does not satisfy requirement)"
+        else
+          echo "  $p (not found by pkg-config)"
+        fi
+      done
+      echo "For outdated dependencies, use a newer build environment (e.g. Fedora Distrobox)."
       echo "  Fedora/Nobara:   libdrm-devel libxcb-devel libX11-devel libXrandr-devel libxshmfence-devel wayland-devel wayland-protocols-devel"
-      echo "  Debian/Ubuntu:   libdrm-dev libxcb1-dev libx11-dev libx11-xcb-dev libxrandr-dev libxshmfence-dev libwayland-dev wayland-protocols"
+      echo "  Debian/Ubuntu:   libdrm-dev libxcb1-dev libxcb-randr0-dev libxcb-dri3-dev libxcb-present-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libx11-dev libx11-xcb-dev libxrandr-dev libxshmfence-dev libwayland-dev wayland-protocols"
       echo "  Arch/CachyOS:    libdrm libxcb libx11 libxrandr libxshmfence wayland wayland-protocols"
       exit 1
     fi
@@ -252,9 +274,12 @@ step_mesa() {
       -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled \
       -Dvideo-codecs= -Dvulkan-layers= -Dtools=
   fi
-  logged mesa meson configure "$b" -Dradv-build-id="${RADV_BUILD_ID[0]}"
+  logged mesa meson configure "$b" --prefix "$deps/mesa-inst" -Dradv-build-id="${RADV_BUILD_ID[0]}"
   echo "building mesa"
   logged mesa meson install -C "$b"
+  if [ -f "$deps/mesa/.git/um-stamp" ]; then
+    cp -f "$deps/mesa/.git/um-stamp" "$deps/mesa-inst/.um-stamp"
+  fi
 }
 
 step_vkd3d() {
@@ -335,8 +360,13 @@ step_fsr4() {
   local bridge=
   if [ -f "${PROTON_DIR:-}/files/lib/wine/x86_64-windows/amdxc64.dll" ]; then bridge=$PROTON_DIR/files/lib/wine/x86_64-windows/amdxc64.dll; fi
   local proton
+  local -a sys_ge steam_protons
+  mapfile -t sys_ge < <(printf '%s\n' \
+    /usr/share/steam/compatibilitytools.d/proton-ge-custom* \
+    /usr/share/steam/compatibilitytools.d/GE-Proton* | sort -rV)
+  mapfile -t steam_protons < <(printf '%s\n' "$HOME"/.local/share/Steam/steamapps/common/Proton* | sort -rV)
   # The Proton env.sh found first: it may be none of Steam's own.
-  for proton in "$PROTON_DIR" "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" "$HOME"/.local/share/Steam/steamapps/common/Proton*; do
+  for proton in "$PROTON_DIR" "${sys_ge[@]}" "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" "$HOME/.local/share/Steam/steamapps/common/Proton Hotfix" "${steam_protons[@]}"; do
     if [ -n "$bridge" ]; then break; fi
     if [ -f "$proton/files/lib/wine/x86_64-windows/amdxc64.dll" ]; then bridge=$proton/files/lib/wine/x86_64-windows/amdxc64.dll; fi
   done

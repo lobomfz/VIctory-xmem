@@ -2436,7 +2436,7 @@ fn env_percent(name: &str) -> Option<u64> {
 
 #[cfg(windows)]
 fn room_percent_for(override_pct: Option<u64>, budget: u64) -> u64 {
-    room_percent_for_mode(override_pct, budget, crate::hwrt::requested())
+    room_percent_for_mode(override_pct, budget, crate::hwrt::rt_active())
 }
 
 #[cfg(windows)]
@@ -2454,7 +2454,7 @@ fn room_percent_for_mode(override_pct: Option<u64>, budget: u64, hwrt: bool) -> 
 
 #[cfg(windows)]
 fn room_cap_percent_for(override_pct: Option<u64>, budget: u64) -> u64 {
-    room_cap_percent_for_mode(override_pct, budget, crate::hwrt::requested())
+    room_cap_percent_for_mode(override_pct, budget, crate::hwrt::rt_active())
 }
 
 #[cfg(windows)]
@@ -5114,12 +5114,12 @@ impl Drop for Resource {
             crate::texlate::gone(address);
             {
                 let mut all = textures_write();
-                if fills(&self.desc) {
-                    sweep_members().remove(&address);
-                } else {
-                    target_members().remove(&address);
-                }
                 all.remove(&address);
+            }
+            if fills(&self.desc) {
+                sweep_members().remove(&address);
+            } else {
+                target_members().remove(&address);
             }
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -6498,8 +6498,6 @@ mod tests {
         let host_image = host_resource(image).unwrap();
         let back = host.new_list().unwrap();
         let (_, before) = host_transition(image, 0x800).unwrap();
-        // The upload list holds the texture until it is reset.
-        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
         use windows::core::Interface;
         let out_to = Location {
             resource: readback.as_raw().cast_const().cast(),
@@ -6548,6 +6546,18 @@ mod tests {
             let at = row * 256;
             assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
         }
+        // A host list holds any texture it touches until the list is reset or
+        // dropped (tested on a synchronous HostList so async thin-list flight
+        // completion cannot race the refcount check).
+        let holder = host.new_list().unwrap();
+        let before_keep = std::sync::Arc::strong_count(&host_copy(image).unwrap());
+        let _ = holder.transition(image, 0x800);
+        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > before_keep);
+        drop(holder);
+        assert_eq!(
+            std::sync::Arc::strong_count(&host_copy(image).unwrap()),
+            before_keep
+        );
     }
 
     /// What the host GPU copied into a texture stays, level by level, when

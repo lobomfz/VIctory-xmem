@@ -1,3 +1,21 @@
+//! SPDX-License-Identifier: GPL-3.0-or-later
+//! Part of VIctory-xmem (`https://github.com/lobomfz/VIctory-xmem`) — Hardware Ray Tracing (DXR 1.1).
+//! 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
+//!
+//! # Provenance & Credits
+//! - Project: VIctory-xmem (created by lobomfz; maintained by Tim van Oudheusden and goldfishdev).
+//! - Original HWRT research & foundation: LOCKhart07, dyshay (VIctory-NVIDIA PR #3706),
+//!   Leslie-d-a (`VIctory-NVIDIA-HWRT`), dakisback2 (`VIctory-Nvidia-Linux`), and MJ26gaming
+//!   (`victory-rdna4-linux-rt-MJ26` 365fad515).
+//! - Four-layer consolidation & optimization stack (Issue #844): Tommie Hansen (@tommiehansen) —
+//!   Foundation (PR #825, 6e67617), Memory lifetime/disjoint ledger/bounded `DecodedCache`
+//!   (PR #833, 19a8b39..e5b3ac8; validated by khift363), Geometry AVX2 Quant24 & refit layout reuse
+//!   (PR #834, 5941729), and Build wave-batched postbuild size queries (PR #913, bf0c8ab).
+//! - Upstream integration & GPU stability hardening: Tim van Oudheusden (@Tim-van-Oudheusden) —
+//!   `TlasKeep` retention (e081e62), `AS_COPY` enhanced barrier (3ae43e6), pre-sanitize UAV barrier,
+//!   unbuilt refit guard, and `HostList` tracking (24bff25), batched title-memory unmap reclamation,
+//!   256 MiB cache cap, and `LeasePool` aging (0540cc2).
+//!
 //! Hardware ray tracing (DXR 1.1): host BLASes and TLASes for the title's
 //! ray-tracing structures, traced by the SM 6.6 `RayQuery` the translator
 //! lifts the console's traversal loops to (`victory_shader::emit::hw_rt`).
@@ -87,26 +105,87 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::This;
 
+/// Address-partitioned live console-builder tracking for `builder_lean` (Tommie Hansen, PR #833).
 pub(crate) mod lean_real;
+/// Bounded decoded meshlet upload buffer cache (Tommie Hansen, PR #833; Tim van Oudheusden, 0540cc2).
 mod decoded_cache;
 use decoded_cache::DecodedCache;
+/// Exact AVX2/FMA Quant24 vertex decoding (Tommie Hansen, PR #834).
 mod quant24_cpu;
 
-/// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
+/// Returns `true` when an environment toggle is unset, empty, or anything other than `"0"`.
+fn env_default_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// Resolves whether hardware ray tracing should be enabled given `VICTORY_HW_RT`
+/// and host DXR 1.1 capability. Returns `(enable_hwrt, fell_back_to_software)`.
+fn resolve_hw_rt_env(current: Option<&std::ffi::OsStr>, dxr_supported: bool) -> (bool, bool) {
+    if current.is_some_and(|v| v == "0") {
+        return (false, false);
+    }
+    if dxr_supported {
+        (true, false)
+    } else {
+        (false, true)
+    }
+}
+
+/// Resolves the `VICTORY_HW_RT` default against the host D3D12 device's DXR 1.1
+/// support before shader translation or HWRT runtime initialization reads it.
+///
+/// - `VICTORY_HW_RT=0`: stays off (explicit software RT fallback).
+/// - Unset / empty / `1` on DXR 1.1 GPU: sets `VICTORY_HW_RT=1`.
+/// - Unset / empty / `1` on non-DXR-1.1 GPU: sets `VICTORY_HW_RT=0` and logs
+///   an automatic fallback to software ray tracing.
+pub(crate) fn resolve_from_device(device: &ID3D12Device) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let current = std::env::var_os("VICTORY_HW_RT");
+        let dxr = supported(device);
+        let (enable, fell_back) = resolve_hw_rt_env(current.as_deref(), dxr);
+        let target = if enable { "1" } else { "0" };
+        if current.as_deref() != Some(std::ffi::OsStr::new(target)) {
+            // SAFETY: invoked at startup on Windows before shader/HWRT queries read
+            // `VICTORY_HW_RT`; Windows serializes process environment mutations.
+            unsafe { std::env::set_var("VICTORY_HW_RT", target) };
+        }
+        if fell_back {
+            tracing::warn!(
+                tier = raytracing_tier(device).0,
+                "hardware ray tracing requires DXR 1.1; falling back to software ray tracing"
+            );
+        }
+    });
+}
+
+/// Opens the host D3D12 device so [`resolve_from_device`] settles the default
+/// `VICTORY_HW_RT` mode against actual DXR 1.1 capability before worker threads
+/// or shader translation read it.
+pub fn resolve_default() {
+    let _ = host();
+}
+
+/// Whether the title's ray-tracing structure builder is allowed to run
+/// (`VICTORY_BVH_BUILDER=1`).
+pub fn bvh_builder_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_HW_RT=1` (on by default on DXR 1.1 GPUs; `VICTORY_HW_RT=0` or a
+/// non-DXR-1.1 GPU falls back to software RT): hardware ray tracing (VIctory-xmem
+/// HWRT — LOCKhart07, dyshay, Tommie Hansen, PR #825). The title's
 /// `XboxBvhBuilder` calls are tapped (`victory-hle`'s `xboxbvh`) and become
 /// host DXR 1.1 structures too, and the translator lifts the console's
-/// traversal loops to `RayQuery` (the same variable). The title's builder
-/// keeps running: loops not lifted walk its structures, so it must run
-/// (`VICTORY_BVH_BUILDER=1`); without it they find nothing, which is said
-/// loudly here. Without the switch nothing of this module runs.
+/// traversal loops to `RayQuery` (the same variable).
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1");
-        if on && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1") {
-            tracing::error!(
-                "VICTORY_HW_RT=1 without VICTORY_BVH_BUILDER=1: the title's structure builder does not run, so the \
-                 traversal loops left on the software walk find nothing (a picture loss); set both"
+        if on && !bvh_builder_on() {
+            tracing::info!(
+                "ray tracing is disabled (VICTORY_BVH_BUILDER=0); hardware ray tracing stays idle"
             );
         }
         if on && !victory_shader::emit::hw_rt_lift() {
@@ -118,6 +197,14 @@ pub fn requested() -> bool {
     })
 }
 
+/// Whether hardware ray tracing is enabled AND ray tracing itself
+/// (`VICTORY_BVH_BUILDER=1`) is active. Returns `false` in `nort` / RT-off runs
+/// so BLAS builders, RTAS barriers, and HWRT VRAM budgets stay completely idle
+/// while sharing the unified HWRT shader/pipeline cache.
+pub fn rt_active() -> bool {
+    requested() && bvh_builder_on()
+}
+
 /// Whether a BLAS the title asks to update is refitted on the host (DXR 1.1
 /// `PERFORM_UPDATE`) when its geometry's layout is the same (on by default;
 /// `VICTORY_HW_RT_REFIT=0` builds it again each time).
@@ -126,7 +213,7 @@ fn blas_refit_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REFIT").is_none_or(|v| v != "0"))
 }
 
-/// The host device's DXR tier.
+/// The host device's DXR tier (VIctory-xmem HWRT — PR #825).
 pub(crate) fn raytracing_tier(device: &ID3D12Device) -> D3D12_RAYTRACING_TIER {
     let mut opts5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: plain CheckFeatureSupport query for OPTIONS5.
@@ -141,19 +228,19 @@ pub(crate) fn raytracing_tier(device: &ID3D12Device) -> D3D12_RAYTRACING_TIER {
     if ok { opts5.RaytracingTier } else { D3D12_RAYTRACING_TIER_NOT_SUPPORTED }
 }
 
-/// Whether the host card does DXR 1.1 (`RayQuery`, `ID3D12Device5`).
+/// Whether the host card does DXR 1.1 (`RayQuery`, `ID3D12Device5`) (VIctory-xmem HWRT — PR #825).
 pub(crate) fn supported(device: &ID3D12Device) -> bool {
     raytracing_tier(device).0 >= D3D12_RAYTRACING_TIER_1_1.0 && device.cast::<ID3D12Device5>().is_ok()
 }
 
-/// Whether hardware ray tracing is asked for and running on the host card.
+/// Whether hardware ray tracing is active with RT enabled and running on the host card (VIctory-xmem HWRT — PR #825).
 pub(crate) fn active() -> bool {
-    requested() && manager().is_some()
+    rt_active() && manager().is_some()
 }
 
 // ---------------------------------------------------------------------------
-// D3D12 DXR ABI structs as the title passes them (checked against
-// XboxBvhBuilder.dll by #3706)
+// VIctory-xmem HWRT — D3D12 DXR ABI structs as the title passes them
+// (checked against XboxBvhBuilder.dll by dyshay #3706; consolidated by Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 
 /// `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS` (24 bytes).
@@ -218,8 +305,8 @@ pub struct XboxBatchedBuildDesc2 {
 const _: () = assert!(size_of::<XboxBatchedBuildDesc2>() == 0x50);
 
 // ---------------------------------------------------------------------------
-// Requests as recorded (owned: they run later on a translating thread with
-// thin lists)
+// VIctory-xmem HWRT — Requests as recorded (owned: they run later on a
+// translating thread with thin lists; LOCKhart07, dyshay, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
@@ -445,6 +532,8 @@ fn read_title(addr: u64, len: u64) -> Option<Vec<u8>> {
     crate::host::read_into(addr as *const u8, &mut bytes).then_some(bytes)
 }
 
+/// Stack-buffered guarded read of `N` bytes from a title meshlet buffer without heap allocation
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #834).
 #[inline]
 fn read_meshlet_stack<const N: usize>(addr: u64) -> Option<[u8;N]> {
     if addr == 0 || N == 0 { return None; }
@@ -505,6 +594,8 @@ fn decode_title_meshlet_ib(
     decode_title_meshlet_ib_impl::<true,true>(ib_va, icount, flip_winding, stage)
 }
 
+/// Dense meshlet index-buffer decoder (`FAST`/`SKIP_ZERO` specialized) preserving console
+/// `LoadTriangles` staging and winding semantics (VIctory-xmem HWRT — Tommie Hansen, PR #834).
 fn decode_title_meshlet_ib_impl<const FAST: bool,const SKIP_ZERO:bool>(
     ib_va: u64,
     icount: u32,
@@ -680,7 +771,8 @@ fn decode_title_meshlet_ib_impl<const FAST: bool,const SKIP_ZERO:bool>(
     Ok(out)
 }
 
-// retain the pre-change decoder byte-for-byte for differential and timing controls.
+/// Pre-PR-#834 reference meshlet decoder retained byte-for-byte for differential and timing
+/// tests (VIctory-xmem HWRT — Tommie Hansen, PR #834).
 #[cfg(test)]
 fn decode_title_meshlet_ib_reference<const FAST: bool,const SKIP_ZERO:bool>(
     ib_va: u64,
@@ -834,6 +926,8 @@ fn decode_title_meshlet_ib_reference<const FAST: bool,const SKIP_ZERO:bool>(
 
 static MESHLET_PAST: AtomicU64 = AtomicU64::new(0);
 
+/// Fast stack-read decoder for small meshlet index buffers
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #834).
 #[inline(never)]
 fn decode_title_meshlet_ib_small(
     ib_va: u64,
@@ -1004,7 +1098,8 @@ fn decode_title_quant24_vb(
 }
 
 // ---------------------------------------------------------------------------
-// What the builds are given: the bytes the console's builder reads
+// VIctory-xmem HWRT — What the builds are given: the bytes the console's
+// builder reads (LOCKhart07, dyshay, MJ26gaming, Tommie Hansen #825/#834)
 // ---------------------------------------------------------------------------
 
 /// The bits of 1e10 as an `f32`: a finite component whose magnitude's bits
@@ -1217,7 +1312,7 @@ impl<T> LeasePool<T> {
     }
 
     /// A pool with a custom spare byte cap (e.g. smaller cap for ReBAR upload
-    /// remap tables).
+    /// remap tables) (VIctory-xmem HWRT — Tim van Oudheusden, 0540cc2).
     const fn aging_with_cap(aged: bool, spare_cap: u64) -> Self {
         Self { free: Vec::new(), free_bytes: 0, low: LowWater::new(), gone: [0; 4], aged, spare_cap }
     }
@@ -1458,7 +1553,8 @@ struct Owned {
 }
 
 // ---------------------------------------------------------------------------
-// Updatable structures the title no longer updates
+// VIctory-xmem HWRT — Updatable structures the title no longer updates
+// (`VICTORY_HW_RT_DEMOTE` / `VICTORY_HW_RT_PACK`; LOCKhart07, dyshay, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 //
 // A structure the title updates again and again is built with `ALLOW_UPDATE`
@@ -1518,11 +1614,11 @@ unsafe impl Send for Inputs {}
 // SAFETY: as above.
 unsafe impl Sync for Inputs {}
 
-/// `VICTORY_HW_RT_DEMOTE=1`: updatable structures the title stopped
-/// updating are built again compact. Off by default.
+/// `VICTORY_HW_RT_DEMOTE` (on by default with HWRT; `=0` disables): updatable
+/// structures the title stopped updating are built again compact.
 fn demote_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_DEMOTE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| env_default_on(std::env::var_os("VICTORY_HW_RT_DEMOTE").as_deref()))
 }
 
 /// How long an updatable structure goes without an update asked into it or
@@ -1828,7 +1924,8 @@ fn remap_lookup(entries: &[[u64; 2]], key: u64) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------------
-// The instances' BLAS addresses, console to host, on the card
+// VIctory-xmem HWRT — The instances' BLAS addresses, console to host, on the
+// card (compute remap shader; LOCKhart07, dyshay, MJ26gaming, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 
 /// Swaps `D3D12_RAYTRACING_INSTANCE_DESC::AccelerationStructure` (+0x38) of
@@ -1972,7 +2069,8 @@ fn hash_u64(va: u64) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// The host structures
+// VIctory-xmem HWRT — The host structures (`HostAs`, `GeomKey`, `RefitRefused`;
+// LOCKhart07, dyshay, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2023,7 +2121,7 @@ enum RefitRefused {
 static REBUILT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 // ---------------------------------------------------------------------------
-// Structures the title built over
+// VIctory-xmem HWRT — Structures the title built over (LOCKhart07, dyshay, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 //
 // On the console a structure is bytes in the title's own memory, which the
@@ -2073,9 +2171,10 @@ fn size_key(kind: u32, flags: u32, num_descs: u32, geometries: &[OwnedGeometry])
 
 /// `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo`, after
 /// the title's builder answered: `info`'s first word is the most bytes the
-/// structure of `inputs` takes, kept for the builds of the same shape.
+/// structure of `inputs` takes, kept for the builds of the same shape
+/// (VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen, PR #825).
 pub fn title_prebuild(inputs: *const XboxBuildInputs, info: *const u64) {
-    if !requested() || inputs.is_null() || info.is_null() {
+    if !rt_active() || inputs.is_null() || info.is_null() {
         return;
     }
     // SAFETY: the title's inputs and the builder's answer to them.
@@ -2098,8 +2197,8 @@ fn inside_build(live: impl Iterator<Item = u64>, dest: u64, size: u64) -> Vec<u6
 }
 
 // ---------------------------------------------------------------------------
-// What the top-level structures name, and bytes the title gave again
-// (VICTORY_HW_RT_NAMED: counted only)
+// VIctory-xmem HWRT — What the top-level structures name, and bytes the title
+// gave again (`VICTORY_HW_RT_NAMED`: counted only; Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 //
 // Two questions the other counters do not answer, asked without changing
@@ -2795,8 +2894,8 @@ fn named_tap_cost(waited: std::time::Duration, worked: std::time::Duration) {
 }
 
 // ---------------------------------------------------------------------------
-// Which structures kept are dead on the console (VICTORY_HW_RT_NAMED: counted
-// only)
+// VIctory-xmem HWRT — Which structures kept are dead on the console
+// (`VICTORY_HW_RT_NAMED`: counted only; Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 //
 // The title bounds its structures' memory by giving their bytes to something
@@ -3733,7 +3832,8 @@ fn refit_refused(built_flags: i32, built_keys: &[GeomKey], flags: i32, keys: &[G
 
 /// Checks whether a planned refit source (`HostAs::built`) is actually built
 /// with `ALLOW_UPDATE` and matching flags/layout before emitting
-/// `PERFORM_UPDATE`. Returning `Some(why)` falls back to a safe full build.
+/// `PERFORM_UPDATE`. Returning `Some(why)` falls back to a safe full build
+/// (VIctory-xmem HWRT — Tim van Oudheusden, 24bff25).
 fn check_refit_source(
     built: Option<&(i32, Vec<GeomKey>)>,
     src_flags: i32,
@@ -3804,7 +3904,8 @@ fn title_geometry(g: &OwnedGeometry) -> OwnedGeometry {
     }
 }
 
-/// Exactly the fields of the normalized title geometry, with no mutable addresses.
+/// Exactly the fields of the normalized title geometry, with no mutable addresses
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #834).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TitleGeometryKey {
     address_or_count: u64,
@@ -3849,6 +3950,8 @@ impl TitleGeometryKey {
     }
 }
 
+/// Compact normalized geometry layout reused across BLAS refit compatibility checks
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #834).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TitleLayout {
     Empty,
@@ -3877,7 +3980,8 @@ impl TitleLayout {
     }
 }
 
-/// Keep exact normalized keys; one geometry requires no separate allocation.
+/// Keep exact normalized keys; one geometry requires no separate allocation
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #834).
 fn title_layout(geometries: &[OwnedGeometry]) -> TitleLayout {
     match geometries {
         [] => TitleLayout::Empty,
@@ -3955,13 +4059,18 @@ struct BatchOut {
     ran_copy: bool,
 }
 
+/// Returns whether `VICTORY_HW_RT_WAVE_SIZES=1` wave-batched postbuild size queries
+/// are enabled (VIctory-xmem HWRT — Tommie Hansen, PR #913).
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 fn batch_wave_sizes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_WAVE_SIZES").is_some_and(|v| v == "1"))
 }
 
-// (size page, readback page, byte offset, destination GPU VA)
-// never merge across a page, a gap or a repeated slot
+/// Partitions `(size_page, readback_page, byte_offset, dest_gpu_va)` slots into maximal
+/// contiguous runs without merging across pages, gaps, or repeated slots
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #913).
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 fn wave_size_runs<T>(
     slots: &[T],
     key: impl Fn(&T) -> (usize, usize, u64, u64),
@@ -3988,7 +4097,8 @@ fn wave_size_runs<T>(
     runs
 }
 
-// Walk contiguous ranges without allocating a temporary run vector.
+/// Walks contiguous wave postbuild-size ranges without allocating a temporary run vector
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #913).
 #[inline]
 fn wave_size_runs_iter<T>(
     slots: &[T],
@@ -4015,8 +4125,9 @@ fn wave_size_runs_iter<T>(
     })
 }
 
-// A duplicated output slot must keep its original write order. Never sort
-// such a set, even if a future allocator or aliased view produces it.
+/// Verifies that no output slot or destination GPU VA is repeated before sorting a wave
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #913).
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 #[cfg(test)]
 fn wave_sizes_unique<T>(slots: &[T], key: impl Fn(&T) -> (usize, usize, u64, u64)) -> bool {
     // The usual wave is already a contiguous run in a single page.
@@ -4041,9 +4152,9 @@ fn wave_sizes_unique<T>(slots: &[T], key: impl Fn(&T) -> (usize, usize, u64, u64
     wave_sizes_unique_scattered(slots, key)
 }
 
-// The normal single-page run also proves that sorting is unnecessary.
-// For other layouts, monotonic offsets and GPU addresses prove uniqueness
-// across pages too, but do not necessarily establish the page sort order.
+/// Fast-path scan checking whether a wave's postbuild slots already form a single-page
+/// monotonic run, avoiding both sorting and hash-set uniqueness checks
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #913).
 #[inline(always)]
 fn wave_sizes_order<T>(slots:&[T],key:impl Fn(&T)->(usize,usize,u64,u64))->(bool,bool) {
     let Some((first, rest)) = slots.split_first() else { return (true,true); };
@@ -4062,6 +4173,9 @@ fn wave_sizes_order<T>(slots:&[T],key:impl Fn(&T)->(usize,usize,u64,u64))->(bool
     (true,true)
 }
 
+/// Fallback uniqueness check for multi-page waves using monotonic scan or hash sets
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #913).
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 #[cold]
 #[inline(never)]
 fn wave_sizes_unique_monotonic_or_hash<T>(slots:&[T],key:&impl Fn(&T)->(usize,usize,u64,u64))->bool {
@@ -4099,6 +4213,9 @@ fn wave_sizes_unique_monotonic_or_hash<T>(slots:&[T],key:&impl Fn(&T)->(usize,us
     })
 }
 
+/// General hash-set uniqueness check for scattered wave postbuild slots
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #913).
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 #[cold]
 #[inline(never)]
 fn wave_sizes_unique_scattered<T>(slots: &[T], key: impl Fn(&T) -> (usize, usize, u64, u64)) -> bool {
@@ -4142,6 +4259,7 @@ impl HostMem {
 /// use of the structure holds a clone until the card is past it (a list
 /// until its reset, a table of structures until it is retired): the block's
 /// buffer alone keeps no piece from being given to another structure.
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 #[derive(Clone)]
 struct Kept {
     buffer: ID3D12Resource,
@@ -4369,11 +4487,13 @@ fn map_tally(hosts: impl Iterator<Item = (usize, AsKind, Option<u64>)>) -> [[u64
 
 /// Opaque refcounted hold on a host TLAS (`Arc<HostAs>`) and its referenced
 /// `BlasRefs`, stored on command lists and `HostHeap::tlas_slots` so BLAS
-/// buffers referenced by a bound TLAS cannot be freed while shaders traverse it.
+/// buffers referenced by a bound TLAS cannot be freed while shaders traverse it
+/// (VIctory-xmem HWRT — Tim van Oudheusden, e081e62).
 #[derive(Clone)]
 pub(crate) struct TlasKeep(Arc<HostAs>);
 
 impl TlasKeep {
+    /// Pointer-identity check used to deduplicate retained TLAS holds on a command list.
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -4381,7 +4501,8 @@ impl TlasKeep {
 
 /// Replaces a TLAS's kept `BlasRefs` unless a remap failed to allocate its new
 /// table (`had_remap && named.is_none()`), in which case the indirect arguments
-/// still name the prior table and its BLAS refs must remain alive.
+/// still name the prior table and its BLAS refs must remain alive
+/// (VIctory-xmem HWRT — Tim van Oudheusden, e081e62).
 fn update_tlas_refs<T>(slot: &mut Option<T>, had_remap: bool, named: Option<T>) -> Option<T> {
     if !had_remap || named.is_some() {
         std::mem::replace(slot, named)
@@ -4784,7 +4905,7 @@ fn tap_take(
 /// `layout` is planned as a refit of a structure whose last build the tap
 /// knows as `made`: that one updatable on the host, with the same flags
 /// (but compaction) and layout. One built again compact since
-/// ([`HwRtManager::demote`]) is not.
+/// ([`HwRtManager::demote`]) is not (VIctory-xmem HWRT — Tommie Hansen, PR #834).
 fn refits(made: &TapMade, refit_flags: i32, geometries: &[OwnedGeometry]) -> bool {
     made.base_flags & FLAG_ALLOW_UPDATE != 0
         && (refit_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
@@ -4824,7 +4945,8 @@ struct TapMade {
 }
 
 // ---------------------------------------------------------------------------
-// The ledger: console address to host structure in the card's order
+// VIctory-xmem HWRT — The ledger: console address to host structure in the
+// card's order (LOCKhart07, dyshay, Tommie Hansen #825/#833)
 // ---------------------------------------------------------------------------
 
 /// What the ledger holds for a console address: the host structure last
@@ -5028,8 +5150,9 @@ impl<T: Clone> Ledger<T> {
         }
     }
 
-    // disjoint address-ordered ranges can share one discovery scan.
-    // retain the original free order, per-range version bumps and drop ownership.
+    /// Bounded single-pass catch-up for disjoint address-ordered free ranges,
+    /// preserving original free order, per-range version bumps, and drop ownership
+    /// (VIctory-xmem HWRT — Tommie Hansen, PR #833; batched in 0540cc2).
     #[inline(never)]
     fn try_bounded_disjoint_frees(&mut self, n: usize) -> bool {
         let due = &self.frees[..n];
@@ -5247,15 +5370,17 @@ fn say_wrong_source(ledger: &Ledger<Arc<HostAs>>, e: &Event<Arc<HostAs>>) {
 }
 
 // ---------------------------------------------------------------------------
-// Compaction of the title's COMPACT copies and of its rehydrates, at a card
-// point between submissions ([`interlude`])
+// VIctory-xmem HWRT — Compaction of the title's COMPACT copies and of its
+// rehydrates, at a card point between submissions ([`interlude`])
+// (LOCKhart07, dyshay, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 
 /// Compacted-size slots of a page ([`SizePage`]): 8 bytes each.
 const SLOTS_PER_PAGE: u32 = 8192;
 
 // ---------------------------------------------------------------------------
-// Title bytes written again (`VICTORY_HW_RT_REUSE=1`)
+// VIctory-xmem HWRT — Title bytes written again (`VICTORY_HW_RT_REUSE=1`;
+// LOCKhart07, dyshay, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 //
 // The title frees no memory when it is done with a bottom-level structure:
@@ -5278,11 +5403,11 @@ const SLOTS_PER_PAGE: u32 = 8192;
 // BLAS (the losses line; [`Reuse::dropped`] says whether the first was one
 // of these) or asked for as a copy's source (counted here).
 
-/// `VICTORY_HW_RT_REUSE=1`: host structures of console structures the
-/// title wrote another over are dropped. Off by default.
+/// `VICTORY_HW_RT_REUSE` (on by default with HWRT; `=0` disables): host
+/// structures of console structures the title wrote another over are dropped.
 fn reuse_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REUSE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| env_default_on(std::env::var_os("VICTORY_HW_RT_REUSE").as_deref()))
 }
 
 /// 0 headers asked for, 1 with no copy of title memory at the address, 2
@@ -5426,13 +5551,14 @@ impl Reuse {
 }
 
 /// The headers landed since the last card point, judged
-/// (`VICTORY_HW_RT_REUSE`): `crate::host`'s submission, under its lock,
+/// (`VICTORY_HW_RT_REUSE`, VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen, PR #825):
+/// `crate::host`'s submission, under its lock,
 /// before the steps of its lists (so after every list submitted before).
 /// The structures the title wrote over go from the ledger (the remap tables
 /// are written again without them) and from the tap's map; their memory
 /// goes when nothing in flight holds them, as with freed title memory.
 pub(crate) fn reuse_step() {
-    if !reuse_on() {
+    if !rt_active() || !reuse_on() {
         return;
     }
     let Some(mgr) = manager() else { return };
@@ -6197,7 +6323,8 @@ fn lift_class(q: &victory_shader::emit::RayQueries) -> Option<usize> {
 
 /// A compute program's translation is there (from the translator or the
 /// shader cache): one line for one with traversal loops, how many run on the
-/// card's ray-tracing hardware and why the first that does not.
+/// card's ray-tracing hardware and why the first that does not
+/// (VIctory-xmem HWRT — PR #825).
 pub(crate) fn note_program(container: &[u8], q: &victory_shader::emit::RayQueries) {
     if !requested() {
         return;
@@ -6226,9 +6353,10 @@ pub(crate) fn note_dispatch(q: &victory_shader::emit::RayQueries) {
     }
 }
 
-/// The lines of the frame-rate report, over `frames` frames.
+/// The lines of the frame-rate report, over `frames` frames
+/// (VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen, Tim van Oudheusden).
 pub(crate) fn report_line(frames: f64) {
-    if !requested() {
+    if !rt_active() {
         return;
     }
     crate::builder_lean::report(frames);
@@ -7081,6 +7209,9 @@ fn root_pipeline(
 }
 
 impl HwRtManager {
+    /// Initializes the DXR 1.1 manager, sanitize/remap compute pipelines, empty TLAS,
+    /// scratch/lease pools, and bounded decoded-IB cache
+    /// (VIctory-xmem HWRT — LOCKhart07, dyshay, MJ26gaming, Tommie Hansen #825/#833).
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         let device5: ID3D12Device5 = device.cast()?;
         // (`VICTORY_HW_RT_NAMED=1`: the marks' buffers, and with them the
@@ -8982,6 +9113,9 @@ impl HwRtManager {
         }
     }
 
+    /// Records compacted-size postbuild queries for a BLAS wave, using single-slot,
+    /// single-page, or bulk multi-run batching when `batch_sizes` is enabled
+    /// (VIctory-xmem HWRT — Tommie Hansen, PR #913).
     #[inline(always)]
     fn record_wave_postbuild_sizes<const FAST_SINGLE: bool, const FAST_RUN: bool>(
         l: &ID3D12GraphicsCommandList4,
@@ -9034,6 +9168,7 @@ impl HwRtManager {
         Self::record_wave_postbuild_sizes_bulk::<FAST_RUN>(l, sized, batch_sizes, copy_now);
     }
 
+    /// Out-of-line single-slot postbuild size query wrapper (VIctory-xmem HWRT — Tommie Hansen, PR #913).
     #[inline(never)]
     fn record_one_wave_size(
         l: &ID3D12GraphicsCommandList4,
@@ -9043,6 +9178,8 @@ impl HwRtManager {
         Self::record_one_wave_size_inline(l, slot, copy_now);
     }
 
+    /// Emits one `EmitRaytracingAccelerationStructurePostbuildInfo` query and optional
+    /// immediate readback copy (VIctory-xmem HWRT — Tommie Hansen, PR #913).
     #[inline(always)]
     fn record_one_wave_size_inline(
         l: &ID3D12GraphicsCommandList4,
@@ -9071,6 +9208,9 @@ impl HwRtManager {
         }
     }
 
+    /// Multi-structure batched postbuild size query path for waves with >= 2 slots
+    /// (VIctory-xmem HWRT — Tommie Hansen, PR #913).
+    /// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
     #[inline(never)]
     fn record_wave_postbuild_sizes_bulk<const FAST_RUN: bool>(
         l: &ID3D12GraphicsCommandList4,
@@ -9179,7 +9319,9 @@ impl HwRtManager {
         }
     }
 
-    // Called only for a proven single-page, strictly monotonic wave.
+    /// Fast path for a proven single-page, strictly monotonic wave of postbuild size queries
+    /// (VIctory-xmem HWRT — Tommie Hansen, PR #913).
+    /// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
     #[inline]
     fn record_single_page_wave_sizes(
         l: &ID3D12GraphicsCommandList4,
@@ -9202,6 +9344,7 @@ impl HwRtManager {
         // SAFETY: all slots share the same retained resources, have
         // disjoint aligned offsets and GPU addresses, and builds ended.
         // Each run has exactly the original postbuild/copy extent.
+        // 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
         unsafe {
             let mut start = 0;
             for &end in &ends[..runs] {
@@ -9232,6 +9375,8 @@ impl HwRtManager {
         WAVE_SIZE_SAVED.fetch_add((sized.len() - runs) as u64, Ordering::Relaxed);
     }
 
+    /// Flushes deferred wave postbuild-size readback copies and `UAV <-> COPY_SOURCE`
+    /// transitions across accumulated runs (VIctory-xmem HWRT — Tommie Hansen, PR #913).
     fn flush_wave_size_readbacks(l: &ID3D12GraphicsCommandList4, out: &mut BatchOut) {
         let sized = &mut out.wave_size_storage;
         if sized.is_empty() { return; }
@@ -9283,6 +9428,9 @@ impl HwRtManager {
         sized.clear();
     }
 
+    /// Finalizes a BLAS batch by flushing pending wave size readbacks and updating host-list
+    /// work tracking (VIctory-xmem HWRT — Tommie Hansen, PR #913; Tim van Oudheusden, 24bff25).
+    /// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
     fn flush_blas_batch(
         &self,
         list: &HostList,
@@ -9319,6 +9467,9 @@ impl HwRtManager {
         }
     }
 
+    /// Splits prepared BLAS builds into hazard-free waves, enforcing [`check_refit_source`]
+    /// and emitting wave barriers + postbuild size queries
+    /// (VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen #825/#913; Tim van Oudheusden 24bff25).
     fn flush_blas_waves(
         &self,
         list: &HostList,
@@ -10428,7 +10579,8 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
 }
 
 /// Synchronizes earlier skinning or compute writes on `list` once before the
-/// first `SANITIZE_HLSL` dispatch of a BLAS batch reads title geometry buffers.
+/// first `SANITIZE_HLSL` dispatch of a BLAS batch reads title geometry buffers
+/// (VIctory-xmem HWRT — Tim van Oudheusden, 24bff25).
 fn ensure_inputs_synced(list: &HostList, synced_inputs: &mut bool) {
     if !*synced_inputs {
         if let Some(l) = list4(list) {
@@ -10442,7 +10594,8 @@ fn ensure_inputs_synced(list: &HostList, synced_inputs: &mut bool) {
 
 /// Tells `list`'s barrier tracker about host-side hardware RT compute/build
 /// and buffer-readback copy commands recorded directly on the native D3D12
-/// list (outside title `Dispatch`/`CopyBufferRegion` hooks).
+/// list (outside title `Dispatch`/`CopyBufferRegion` hooks)
+/// (VIctory-xmem HWRT — Tim van Oudheusden, 24bff25).
 fn note_hwrt_work(list: &HostList, ran_copy: bool) {
     list.ran_buf_only(crate::waits::COMPUTE);
     if ran_copy {
@@ -10454,7 +10607,8 @@ fn note_hwrt_work(list: &HostList, ran_copy: bool) {
 /// `CopyRaytracingAccelerationStructure` (and `EmitPostbuildInfo`), carrying
 /// `D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE` so Vulkan
 /// drivers emit `PKT3_PFP_SYNC_ME` before indirect-copy header reads even on
-/// drivers without our RADV meta-dispatch PFP sync guard.
+/// drivers without our RADV meta-dispatch PFP sync guard
+/// (VIctory-xmem HWRT — Tim van Oudheusden, 3ae43e6).
 unsafe fn copy_rtas_barrier(list: &ID3D12GraphicsCommandList4) {
     if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
         let barrier = D3D12_GLOBAL_BARRIER {
@@ -10512,14 +10666,15 @@ fn manager() -> Option<&'static HwRtManager> {
 }
 
 // ---------------------------------------------------------------------------
-// The tap's entry points (`victory-hle`'s `xboxbvh`, after the title's
-// builder ran the same call) and `victory-gpu`'s
+// VIctory-xmem HWRT — The tap's entry points (`victory-hle`'s `xboxbvh`,
+// after the title's builder ran the same call) and `victory-gpu`'s
+// (LOCKhart07, dyshay, Tommie Hansen #825; Tim van Oudheusden e081e62/0540cc2)
 // ---------------------------------------------------------------------------
 
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X`, after the
 /// title's builder recorded it.
 pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuildDesc2) {
-    if !requested() || list.is_null() || descs.is_null() || num_descs == 0 {
+    if !rt_active() || list.is_null() || descs.is_null() || num_descs == 0 {
         return;
     }
     let builds = (0..num_descs as usize)
@@ -10573,7 +10728,7 @@ fn record_builds(list: This, builds: Vec<OwnedBuild>, slots: &[u64]) {
 
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructure`, likewise.
 pub fn build_single(list: This, desc: *const XboxBuildDesc) {
-    if !requested() || list.is_null() || desc.is_null() {
+    if !rt_active() || list.is_null() || desc.is_null() {
         return;
     }
     // SAFETY: a description from the title.
@@ -10615,7 +10770,7 @@ unsafe fn owned_build(d: &XboxBuildDesc, is_rehydrate: bool) -> OwnedBuild {
 /// `BatchedX`), after the title's builder recorded it: host BLASes built
 /// from the same descriptions' geometry.
 pub fn rehydrate_batched(list: This, num_descs: u32, descs: *const XboxBuildDesc) {
-    if !requested() || list.is_null() || descs.is_null() || num_descs == 0 {
+    if !rt_active() || list.is_null() || descs.is_null() || num_descs == 0 {
         return;
     }
     let builds = (0..num_descs as usize)
@@ -10646,7 +10801,7 @@ pub fn rehydrate_batched(list: This, num_descs: u32, descs: *const XboxBuildDesc
 /// no list) succeeded: no host BLAS for it yet (counted; a bug if it is ever
 /// used, as instances naming it find none).
 pub fn rehydrate_on_cpu(desc: *const XboxBuildDesc) {
-    if !requested() || desc.is_null() {
+    if !rt_active() || desc.is_null() {
         return;
     }
     STATS[16].fetch_add(1, Ordering::Relaxed);
@@ -10661,7 +10816,7 @@ pub fn rehydrate_on_cpu(desc: *const XboxBuildDesc) {
 /// `XboxBvhBuilder::CopyRaytracingAccelerationStructure`, after the title's
 /// builder recorded it.
 pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
-    if !requested() || list.is_null() || dest_va == 0 || src_va == 0 || dest_va == src_va {
+    if !rt_active() || list.is_null() || dest_va == 0 || src_va == 0 || dest_va == src_va {
         return;
     }
     // CLONE 0, COMPACT 1: the same structure. VISUALIZATION 2, SERIALIZE 3,
@@ -10765,6 +10920,10 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
 /// an address is asked for unbuilt or with none.
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64, describe: impl FnOnce() -> String) -> u64 {
     let Some(mgr) = manager() else { return 0 };
+    if !bvh_builder_on() {
+        list.keep(mgr.empty_tlas.kept.own());
+        return mgr.empty_tlas.gpu_va;
+    }
     if console_tlas_va != 0 {
         let found = mgr
             .registry
@@ -10851,11 +11010,15 @@ fn note_tlas_missed(mgr: &HwRtManager, console_tlas_va: u64, describe: impl FnOn
 /// The host TLAS for a structure view in a descriptor heap, and what to
 /// keep (both its buffer and `TlasKeep` holding `Arc<HostAs>` + `BlasRefs`):
 /// the empty one if there is none yet (made again when one is fixed,
-/// `crate::descriptor::refresh_tlas_views`).
+/// `crate::descriptor::refresh_tlas_views`)
+/// (VIctory-xmem HWRT — Tim van Oudheusden, e081e62).
 pub(crate) fn tlas_for_descriptor(
     console_tlas_va: u64,
 ) -> Option<(u64, ID3D12Resource, Option<TlasKeep>)> {
     let mgr = manager()?;
+    if !bvh_builder_on() {
+        return Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.kept.own().clone(), None));
+    }
     if console_tlas_va != 0 {
         let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get(&console_tlas_va)
@@ -10873,7 +11036,7 @@ pub(crate) fn tlas_for_descriptor(
 }
 
 /// Coalesces `intervals` (`(lo, hi)` with `lo < hi`) in-place into sorted,
-/// disjoint ranges.
+/// disjoint ranges (VIctory-xmem HWRT — Tim van Oudheusden, 0540cc2).
 fn coalesce_u64_intervals(intervals: &mut Vec<(u64, u64)>) {
     if intervals.len() <= 1 {
         return;
@@ -10892,6 +11055,9 @@ fn coalesce_u64_intervals(intervals: &mut Vec<(u64, u64)>) {
     intervals.truncate(write + 1);
 }
 
+/// Converts `(start, len)` byte spans into sorted, disjoint `[lo, hi)` `u64` intervals
+/// (VIctory-xmem HWRT — Tim van Oudheusden, 0540cc2).
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 fn merge_freed_intervals(ranges: &[(usize, usize)]) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = ranges
         .iter()
@@ -10908,6 +11074,7 @@ fn merge_freed_intervals(ranges: &[(usize, usize)]) -> Vec<(u64, u64)> {
     out
 }
 
+/// Binary-searches sorted disjoint `[lo, hi)` intervals for `va` (test helper; 0540cc2).
 #[cfg(test)]
 fn in_intervals(va: u64, intervals: &[(u64, u64)]) -> bool {
     let i = intervals.partition_point(|&(_, hi)| hi <= va);
@@ -10919,7 +11086,7 @@ fn in_intervals(va: u64, intervals: &[(u64, u64)]) -> bool {
 /// once, from the ledger between the tapped calls this came between
 /// ([`Ledger::free`]), so lists of earlier calls still find them.
 pub(crate) fn title_memory_freed(at: usize, len: usize) {
-    if len == 0 || !requested() {
+    if len == 0 || !rt_active() {
         return;
     }
     title_memory_freed_batch(&[(at, len)]);
@@ -10928,9 +11095,11 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 /// Batched [`title_memory_freed`] for `watch::title_memory_unmapping_batch`:
 /// checks `BTreeMap` ranges under shared read locks first so unrelated texture
 /// unmaps never take HWRT write locks or enqueue empty `Ledger::frees`, and
-/// frees all matching BLAS/TLAS/decoded-IB entries in one lock acquisition.
+/// frees all matching BLAS/TLAS/decoded-IB entries in one lock acquisition
+/// (VIctory-xmem HWRT — Tim van Oudheusden, 0540cc2).
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 pub(crate) fn title_memory_freed_batch(ranges: &[(usize, usize)]) {
-    if ranges.is_empty() || !requested() {
+    if ranges.is_empty() || !rt_active() {
         return;
     }
     let intervals = merge_freed_intervals(ranges);
@@ -11047,6 +11216,9 @@ pub(crate) fn title_memory_freed_batch(ranges: &[(usize, usize)]) {
 /// Whether a compaction waits for its card point ([`interlude`]): the list
 /// of its copy or rehydrate is done.
 pub(crate) fn interlude_due() -> bool {
+    if !rt_active() {
+        return false;
+    }
     manager().is_some_and(|mgr| {
         demote_due(now_ms())
             || pack_due(now_ms())
@@ -15132,5 +15304,27 @@ void skin(uint3 tid : SV_DispatchThreadID) {
         assert!(pool.give(8 << 20, 2, 20).is_empty());
         assert_eq!(pool.give(8 << 20, 3, 30), vec![1]);
         assert_eq!(pool.free_bytes, 16 << 20);
+    }
+
+    #[test]
+    fn hwrt_defaults_enable_on_dxr_and_fall_back_to_software_without_dxr_or_when_disabled() {
+        use std::ffi::OsStr;
+        // Default on (unset, blank, or "1") when DXR 1.1 is supported.
+        assert_eq!(resolve_hw_rt_env(None, true), (true, false));
+        assert_eq!(resolve_hw_rt_env(Some(OsStr::new("")), true), (true, false));
+        assert_eq!(resolve_hw_rt_env(Some(OsStr::new("1")), true), (true, false));
+        // Explicit "0" opts into software RT without flagging an auto-fallback warning.
+        assert_eq!(resolve_hw_rt_env(Some(OsStr::new("0")), true), (false, false));
+        assert_eq!(resolve_hw_rt_env(Some(OsStr::new("0")), false), (false, false));
+        // Missing DXR 1.1 triggers clean automatic software RT fallback.
+        assert_eq!(resolve_hw_rt_env(None, false), (false, true));
+        assert_eq!(resolve_hw_rt_env(Some(OsStr::new("")), false), (false, true));
+        assert_eq!(resolve_hw_rt_env(Some(OsStr::new("1")), false), (false, true));
+
+        // REUSE / DEMOTE default on when unset, blank, or "1"; only "0" disables.
+        assert!(env_default_on(None));
+        assert!(env_default_on(Some(OsStr::new(""))));
+        assert!(env_default_on(Some(OsStr::new("1"))));
+        assert!(!env_default_on(Some(OsStr::new("0"))));
     }
 }

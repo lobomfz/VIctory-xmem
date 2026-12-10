@@ -130,6 +130,11 @@ if [ -f "$root/run.conf" ]; then
 fi
 export VICTORY_MENU_FILE=$(win "$root/run.conf") VICTORY_MENU_STATE=$(win "$root/local") VICTORY_MENU_DEFS=$(win "$root/run.conf.default")
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# Hardware ray tracing (DXR 1.1) is the default RT path; VICTORY_HW_RT=0 falls
+# back to software RT, and GPUs lacking DXR 1.1 fall back automatically inside victory.exe.
+if [ "${VICTORY_HW_RT:-1}" != 0 ]; then
+  export VICTORY_HW_RT=1
+fi
 # VICTORY_DSP_DUMP=1: the audio DSP's impulse responses go to local/dsp.
 if [ "${VICTORY_DSP_DUMP:-}" = 1 ]; then mkdir -p "$root/local/dsp"; export VICTORY_DSP_DUMP=$(win "$root/local/dsp"); fi
 # RADV keeps its command buffers and push-data uploads in system memory
@@ -271,6 +276,9 @@ if [ ! -f /proc/self/fd/1 ]; then
 fi
 echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe | RADV_PERFTEST=${RADV_PERFTEST:-}"
 if [ "$mode" = play ]; then source "$root/tools/audio-preflight.sh"; audio_preflight; fi
+source "$root/tools/memory-preflight.sh"
+swap_limit=$(memory_swap_limit "${SWAP_MAX_MB:-}") || exit 1
+if [ "$mode" = play ]; then gtt_preflight; fi
 # Play in a world runs at 10 GiB and more of its own (besides the title's
 # graphics memory, which is the driver's): under a cap below that it swaps,
 # and frames take seconds (both sessions play-1201: an 8.2 GiB cap, reached,
@@ -292,9 +300,33 @@ inhibit=()
 if command -v systemd-inhibit >/dev/null && systemd-inhibit --what=sleep:idle true 2>/dev/null; then
   inhibit=(systemd-inhibit --what=sleep:idle --who=VIctory "--why=game running ($mode)")
 fi
-"${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
-  unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+# Steam uses the caller's UID in its overlay socket name. Keep the existing
+# root mapping outside Steam and for system Wine (which can bind-mount a patched server).
+uid_map=-rnm
+case "${STEAM_UID_MAP:-auto}" in
+  auto)
+    if [ "$mode" = play ] && [ -n "${PROTON_DIR:-}" ] &&
+       [ -n "${SteamGameId:-}${SteamOverlayGameId:-}${SteamAppId:-}" ]; then
+      uid_map=-cnm
+    fi
+    ;;
+  0) ;;
+  1)
+    if [ -z "${PROTON_DIR:-}" ]; then
+      echo "STEAM_UID_MAP=1 requires Proton; system Wine uses the root mapping." >&2
+      exit 1
+    fi
+    uid_map=-cnm
+    ;;
+  *) echo "STEAM_UID_MAP must be auto, 0 or 1." >&2; exit 1;;
+esac
+"${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_limit" -- \
+  unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 code=$?
+if [ "$code" -eq 53 ]; then
+  echo "exit code 53 (STATUS_DLL_NOT_FOUND): Wine/Proton (${PROTON_DIR:-$WINE_BIN}) is missing a required Windows 10 DLL or the prefix is incomplete." >&2
+  echo "  Install a newer GE-Proton / Proton Experimental, set PROTON=/path/to/proton in run.conf, or re-run with VERBOSE=1." >&2
+fi
 next=
 if [ -f "$root/local/restart" ]; then
   # The in-game menu asked for a restart with the settings it saved.

@@ -12,6 +12,7 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gio, GLib, Gtk
 
+from victory_launcher import host
 from victory_launcher.core.cache_status import PipelineCacheFolder, format_bytes
 from victory_launcher.core.recommendations import RecommendationPlan
 from victory_launcher.core.settings_catalog import DisplaySetting, lookup_setting
@@ -45,7 +46,9 @@ def choose_folder(
         except GLib.Error:
             return
         if gfile is not None and (path := gfile.get_path()):
-            on_selected(Path(path))
+            raw = Path(path)
+            resolved = host.resolve_portal_path(raw)
+            on_selected(resolved if resolved is not None else raw)
 
     dialog.select_folder(parent, None, _done)
 
@@ -552,4 +555,42 @@ def ask_clone_location(
             on_confirm(chosen["parent"], name)
 
     dialog.connect("response", _on_resp)
+    dialog.present(parent)
+
+
+def ask_distrobox_name(
+    parent: Gtk.Window,
+    *,
+    suggested: str,
+    containers: tuple[str, ...],
+    on_confirm: Callable[[str], None],
+) -> None:
+    from victory_launcher.core.install import valid_distrobox_name
+
+    dialog = Adw.AlertDialog(
+        heading="Create Build Container",
+        body="Choose an unused container name using letters, numbers, dots, underscores or hyphens.",
+    )
+    group = Adw.PreferencesGroup()
+    name_row = Adw.EntryRow(title="Container Name")
+    name_row.set_text(suggested)
+    group.add(name_row)
+    dialog.set_extra_child(group)
+    dialog.add_response("cancel", "Cancel")
+    dialog.add_response("create", "Create")
+    dialog.set_response_appearance("create", Adw.ResponseAppearance.SUGGESTED)
+    dialog.set_default_response("cancel")
+    dialog.set_close_response("cancel")
+
+    def _changed(_row: Adw.EntryRow) -> None:
+        dialog.set_response_enabled("create", valid_distrobox_name(name_row.get_text().strip(), containers))
+
+    def _response(_dlg: Adw.AlertDialog, response: str) -> None:
+        name = name_row.get_text().strip()
+        if response == "create" and valid_distrobox_name(name, containers):
+            on_confirm(name)
+
+    name_row.connect("changed", _changed)
+    _changed(name_row)
+    dialog.connect("response", _response)
     dialog.present(parent)

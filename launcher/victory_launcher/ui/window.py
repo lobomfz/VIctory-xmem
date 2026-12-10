@@ -38,12 +38,14 @@ from victory_launcher.core.install import (
     clone_command,
     create_distrobox_command,
     next_distrobox_name,
+    valid_distrobox_name,
     distrobox_install_command,
     host_install_command,
     install_script,
     is_immutable_os,
     is_newer,
     parse_install_first,
+    parse_outdated_modules,
     read_checkout_launcher_version,
     reinstall_launcher_command,
 )
@@ -146,6 +148,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._host_immutable = False
         self._missing_programs: tuple[list[str], list[str]] = ([], [])
         self._task_install_first: list[str] = []
+        self._outdated_modules: dict[str, str] = {}
         self._checkout_launcher_version = ""
 
         self._active_task: host.StreamingTask | None = None
@@ -296,8 +299,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self.select_section("settings")
         self._settings.focus_search()
 
-    def toast(self, message: str) -> None:
-        self.toast_overlay.add_toast(Adw.Toast(title=message))
+    def toast(self, message: str, *, button_label: str = "", action_name: str = "") -> None:
+        toast = Adw.Toast(title=message)
+        if button_label and action_name:
+            toast.set_button_label(button_label)
+            toast.set_action_name(action_name)
+        self.toast_overlay.add_toast(toast)
 
     # --- Sidebar Navigation ---
 
@@ -357,6 +364,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         )
 
     def _set_repo_path(self, path: Path) -> None:
+        if host.is_flatpak_portal_path(path):
+            self.toast(
+                "Flatpak could not resolve that folder's host path (/run/flatpak/doc/…). "
+                "Grant filesystem access in Flatseal or move the repo into your home folder."
+            )
+            return
         ok, msg = validate_repo_dir(path)
         if not ok:
             self.toast(msg)
@@ -381,10 +394,17 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         )
 
     def _set_game_dir(self, path: Path) -> None:
-        if not (path / "game_scarlett_master.exe").is_file():
+        if host.is_flatpak_portal_path(path):
+            self.toast(
+                "Flatpak returned a sandbox-only path (/run/flatpak/doc/…) that run.sh cannot use. "
+                "Set GAME=/real/host/path in run.conf or grant folder access in Flatseal."
+            )
+            return
+        if not host.check_game_dir(str(path)):
             self.toast("That folder does not contain game_scarlett_master.exe.")
             return
-        self._save_run_conf_edits({"GAME": str(path.resolve())})
+        resolved = path if host.in_flatpak() and not path.exists() else path.resolve()
+        self._save_run_conf_edits({"GAME": str(resolved)})
 
     def open_profile_dir(self) -> None:
         if self._repo is None:
@@ -431,12 +451,15 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 protected_folders=protected,
                 preferred_active_folder=preferred,
             )
+            game_dir = doc.explicit.get("GAME", "")
+            game_dir_ok = host.check_game_dir(game_dir)
             readiness = inspect_readiness(
                 repo,
                 doc,
                 expected_source_id=expected_id,
                 cache=cache,
                 gamescope_hdr=gamescope_hdr,
+                game_dir_valid=game_dir_ok,
             )
             history = host.query_version_history(repo, saved_return_branch=saved_branch)
             catalog = host.query_branch_catalog(
@@ -518,8 +541,9 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if wrote:
             if edits.get("VICTORY_HDR") == "1":
                 self.toast("Saved run.conf — warning: HDR is currently broken and prevents the game from booting.")
-            elif edits.get("VICTORY_HW_RT") == "1":
-                self.toast("Saved Hardware RT — run Translate Shaders & Warm Pipelines on Play & Status.")
+            elif "VICTORY_HW_RT" in edits:
+                mode_label = "Software RT fallback" if edits.get("VICTORY_HW_RT") == "0" else "Hardware RT"
+                self.toast(f"Saved {mode_label} — check Setup & Readiness on Play & Status if shaders/warm are needed.")
             else:
                 self.toast("Saved changes to run.conf.")
         else:
@@ -642,7 +666,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._sync_running_ui()
 
     def _append_task_output(self, line: str) -> bool:
-        if "install first:" in line:
+        if "install first:" in line or "does not satisfy requirement)" in line:
             self._task_install_first.append(line)
         self._dashboard.append_log(line)
         self._prepare.append_log(line)
@@ -659,16 +683,20 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
         if self._task_install_first:
             self._missing_programs = parse_install_first(self._task_install_first)
+            self._outdated_modules = parse_outdated_modules(
+                self._task_install_first, self._missing_programs[1]
+            )
             self._task_install_first = []
             self._show_missing_programs()
             if code != 0:
                 self.select_section("prepare")
-                self.toast("Setup needs a few programs first — see Missing Programs.")
+                self.toast("Setup dependencies need installation or updates — see Setup Dependencies.")
                 self._queued_steps.clear()
                 self.refresh_all()
                 return GLib.SOURCE_REMOVE
         elif code == 0 and "Setup" in label:
             self._missing_programs = ([], [])
+            self._outdated_modules = {}
             self._show_missing_programs()
 
         if callable(on_finished):
@@ -696,7 +724,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             return GLib.SOURCE_REMOVE
         else:
             self._queued_steps.clear()
-            self.toast(f"{label} exited with code {code} — see log.")
+            hint = (
+                f"{label} exited with code 53 (missing Windows DLL / outdated Proton) — see log."
+                if code == 53
+                else f"{label} exited with code {code} — see log."
+            )
+            self.toast(hint, button_label="Create Report", action_name="win.diagnostic-report")
         self.refresh_all()
         self.trigger_update_check(silent_if_ok=True)
         return GLib.SOURCE_REMOVE
@@ -1450,7 +1483,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         programs, modules = self._missing_programs
         names = [*programs, *modules]
         _kind, where = self._install_target()
-        self._prepare.show_missing_programs(names, where)
+        self._prepare.show_missing_programs(names, where, self._outdated_modules)
 
     def _install_missing_programs(self) -> None:
         programs, modules = self._missing_programs
@@ -1472,6 +1505,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         def _after(code: int) -> None:
             if code == 0:
                 self._missing_programs = ([], [])
+                self._outdated_modules = {}
                 self._show_missing_programs()
                 self.toast("Installed. Run Setup again to continue.")
             else:
@@ -1481,7 +1515,15 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._start_streaming_task("Install Missing Programs", cmd, on_finished=_after)
 
     def _create_distrobox(self) -> None:
-        name = next_distrobox_name(self._distroboxes)
+        dialogs.ask_distrobox_name(
+            self, suggested=next_distrobox_name(self._distroboxes),
+            containers=tuple(self._distroboxes), on_confirm=self._create_named_distrobox,
+        )
+
+    def _create_named_distrobox(self, name: str) -> None:
+        if not valid_distrobox_name(name, self._distroboxes):
+            self.toast("Choose a valid, unused container name.")
+            return
 
         def _after(code: int) -> None:
             if code == 0:
