@@ -557,7 +557,9 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
-    // SAFETY: imports are bound; from here on we run title code.
+    #[cfg(windows)]
+    load_host_dlls(image.base(), image.info().size_of_image as u64, exe);
+    // SAFETY: imports are bound and host DLLs have been notified; from here on we run title code.
     #[cfg(windows)]
     let main = unsafe {
         Arc::new(image).spawn_main_with(dlls, victory_hle::modules::placement::title_thread)?
@@ -601,6 +603,132 @@ fn hang_watch() {
             }
         }
     });
+}
+
+/// `VICTORY_LOAD_DLLS=<path>;<path>` loads each host DLL before the title's main thread starts
+/// and calls its `victory_on_title_mapped(&TitleInfo)` export, if present. Entries must be
+/// unquoted absolute paths (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`
+/// is used so each DLL can resolve private dependencies in its own directory). Duplicate modules
+/// are only notified once; any DLL that fails to load, lacks the export, or returns nonzero is
+/// logged so the title keeps running.
+///
+/// Host DLLs should keep `DllMain` minimal (other host threads such as `hang_watch` are already
+/// running under the loader lock) and perform real initialization inside `victory_on_title_mapped`:
+///
+/// ```c
+/// struct TitleInfo {
+///     uint32_t struct_size; // sizeof(TitleInfo)
+///     uint32_t version;     // 1
+///     void*    image_base;
+///     uint64_t image_size;
+///     const wchar_t* exe_path;
+/// };
+/// int32_t victory_on_title_mapped(const TitleInfo* info);
+/// ```
+///
+/// Optional `VICTORY_HOST_EXE_DIR=<dir>` overrides the directory part of `TitleInfo::exe_path`
+/// while preserving the original executable filename, allowing host DLLs (e.g. ScriptHook /
+/// trainer loaders) to store writable state outside a read-only game dump directory.
+#[cfg(windows)]
+fn load_host_dlls(base: usize, size: u64, exe: &Path) {
+    use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+
+    #[repr(C)]
+    struct TitleInfo {
+        struct_size: u32,
+        version: u32,
+        image_base: *mut core::ffi::c_void,
+        image_size: u64,
+        exe_path: *const u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(
+            name: *const u16,
+            file: *mut core::ffi::c_void,
+            flags: u32,
+        ) -> *mut core::ffi::c_void;
+        fn GetModuleFileNameW(module: *mut core::ffi::c_void, buf: *mut u16, size: u32) -> u32;
+        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> usize;
+    }
+    let Ok(list) = std::env::var("VICTORY_LOAD_DLLS") else {
+        return;
+    };
+    let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() };
+    let effective_exe = match std::env::var("VICTORY_HOST_EXE_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => {
+            let mut p = std::path::PathBuf::from(dir.trim());
+            if let Some(name) = exe.file_name() {
+                p.push(name);
+            }
+            p
+        }
+        _ => exe.to_path_buf(),
+    };
+    // Kept for the whole run: the DLL may hold on to the path.
+    let exe_w: &'static [u16] = Vec::leak(wide(effective_exe.as_os_str()));
+    let mut notified = HashSet::new();
+    for path in list.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let path_w = wide(std::ffi::OsStr::new(path));
+        // SAFETY: a NUL-terminated path; the module stays loaded for the run.
+        let module = unsafe {
+            LoadLibraryExW(
+                path_w.as_ptr(),
+                core::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        };
+        if module.is_null() {
+            eprintln!(
+                "VIctory: host dll {path}: not loaded ({})",
+                std::io::Error::last_os_error()
+            );
+            continue;
+        }
+        let mut resolved_buf = vec![0u16; 4096];
+        // SAFETY: `module` is a valid loaded HMODULE and `resolved_buf` is writable for its full length.
+        let resolved_len = unsafe {
+            GetModuleFileNameW(module, resolved_buf.as_mut_ptr(), resolved_buf.len() as u32)
+        } as usize;
+        let resolved = if resolved_len > 0 && resolved_len < resolved_buf.len() {
+            OsString::from_wide(&resolved_buf[..resolved_len])
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            path.to_owned()
+        };
+        if !notified.insert(module as usize) {
+            eprintln!(
+                "VIctory: host dll {path} ({resolved}): already initialized, skipping duplicate"
+            );
+            continue;
+        }
+        // SAFETY: a NUL-terminated name and a loaded module.
+        let entry = unsafe { GetProcAddress(module, c"victory_on_title_mapped".as_ptr().cast()) };
+        if entry == 0 {
+            eprintln!(
+                "VIctory: host dll {path} ({resolved}): loaded, no victory_on_title_mapped export"
+            );
+            continue;
+        }
+        let info = TitleInfo {
+            struct_size: size_of::<TitleInfo>() as u32,
+            version: 1,
+            image_base: base as *mut _,
+            image_size: size,
+            exe_path: exe_w.as_ptr(),
+        };
+        // SAFETY: the export's documented signature; `info` outlives the call.
+        let entry: unsafe extern "C" fn(*const TitleInfo) -> i32 =
+            unsafe { std::mem::transmute(entry) };
+        let rc = unsafe { entry(&info) };
+        eprintln!("VIctory: host dll {path} ({resolved}): victory_on_title_mapped returned {rc}");
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
