@@ -271,7 +271,7 @@ pub fn run(
         victory_hle::modules::fidelityfx::use_host_dir(dir)
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
-        if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1") {
+        if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1" || v == "4") {
             match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
                 Ok(dll) => println!("frame gen      {dll}"),
                 Err(why) => eprintln!("VIctory: no frame generation: {why}"),

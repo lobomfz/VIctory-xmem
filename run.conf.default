@@ -71,6 +71,9 @@ VICTORY_RENDER_SCALE=
 # AMD frame generation on top of FSR 4. Set it together with
 # VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1 and VICTORY_UI_PLANE=3840x2160:
 # without them the interface glitches and fewer frames are rendered.
+# 4 selects the driver's ML generator (direct only); falls back to 3.x if
+# unavailable. Requires an MLFG-capable Proton bridge and ./setup.sh win11.
+# choices: 0|1|4
 # label: Frame generation
 VICTORY_FIDELITYFX_FRAMEGEN=
 

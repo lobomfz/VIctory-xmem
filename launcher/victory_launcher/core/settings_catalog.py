@@ -318,12 +318,13 @@ _CURATED: dict[str, SettingMeta] = {
         summary=(
             "Generates an extra interpolated frame between rendered frames on top of FSR 4 (~2× displayed FPS, with some "
             "ghosting on fast motion). Must be paired with Direct Frame Generation = On, Separate 4K HUD = 3840×2160, "
-            "FSR 4 enabled, and './setup.sh fsr4'."
+            "FSR 4 enabled, and './setup.sh fsr4'. ML mode also needs an MLFG-capable Proton bridge and './setup.sh win11'."
         ),
         default_label="Default (Off)",
         choice_labels={
             "0": "Off — Rendered frames only",
             "1": "On — Generate intermediate frames (needs Direct + 4K HUD)",
+            "4": "ML — AMD 4.x (direct, RDNA 4)",
         },
         impacts=("Smoothness: High", "Requires FSR 4 + Direct + 4K HUD"),
     ),

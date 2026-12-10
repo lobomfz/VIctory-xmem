@@ -71,6 +71,7 @@ impl Recording<'_> {
                 motion,
                 frame,
                 camera: crate::framegen::read_camera(),
+                pose: None,
             },
         );
     }

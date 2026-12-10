@@ -277,7 +277,6 @@ class SettingsPage(Gtk.Box):
         self._refresh_unsaved_bar()
 
     def _on_apply_framegen_trio(self, _banner: Adw.Banner) -> None:
-        self._record_edit("VICTORY_FIDELITYFX_FRAMEGEN", "1")
         self._record_edit("VICTORY_FIDELITYFX_FRAMEGEN_DIRECT", "1")
         self._record_edit("VICTORY_UI_PLANE", "3840x2160")
         self._rebuild_ui()
@@ -337,7 +336,7 @@ class SettingsPage(Gtk.Box):
         hwrt_val, _ = self._doc.effective_value("VICTORY_HW_RT", pending=self._pending)
         hwrt_reuse_val, _ = self._doc.effective_value("VICTORY_HW_RT_REUSE", pending=self._pending)
 
-        need_fg_hint = fg_val == "1" and (fg_dir != "1" or ui_plane != "3840x2160")
+        need_fg_hint = fg_val in ("1", "4") and ((fg_val == "1" and fg_dir != "1") or ui_plane != "3840x2160")
         self._fg_banner.set_revealed(need_fg_hint)
         need_ui_hint = not need_fg_hint and needs_ui_plane_for_scaling(
             output=output_val,
