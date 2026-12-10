@@ -46,7 +46,7 @@ const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 const OK: u32 = 0;
 const RUNTIME_ERROR: u32 = 3;
 const ML_PREFIX: &[u8] = b"4.";
-const ML_NEEDS: &str = "use ./setup.sh win11 and an MLFG-capable Proton bridge (./setup.sh fsr4)";
+const ML_NEEDS: &str = "AMD 4.x ML frame generation requires an RDNA 4 GPU, a Windows 11 prefix (./setup.sh win11) and an MLFG-capable Proton bridge (./setup.sh fsr4)";
 
 // FidelityFX SDK v2.4.0: ffx_api.h, ffx_framegeneration.h, ffx_api_dx12.h
 // and dx12/ffx_api_framegeneration_dx12.h.
