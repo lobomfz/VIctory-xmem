@@ -180,7 +180,7 @@ if [ "$mode" = play ] && [ -n "${VICTORY_BENCH_ROUTE:-}" ]; then
   route=${route%"${route##*[![:space:]]}"}
   route=${route,,}
   case "$route" in
-    downtown|drive) ;;
+    downtown|drive) export VICTORY_BENCH_ROUTE="$route";;
     *) echo "VICTORY_BENCH_ROUTE must be downtown or drive (got '$VICTORY_BENCH_ROUTE')"; exit 1;;
   esac
 fi
