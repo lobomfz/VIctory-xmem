@@ -6206,7 +6206,7 @@ impl HostList {
         if pending==0 { return; }
         #[cfg(test)]
         self.twin_publications.fetch_add(1,Ordering::Relaxed);
-        let mut publish=|u:&mut TwinUse| {
+        let publish=|u:&mut TwinUse| {
             if u.writing {
                 u.writing=false;
                 u.behind[0]=Some(true);
