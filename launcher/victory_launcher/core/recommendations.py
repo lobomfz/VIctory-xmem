@@ -80,8 +80,8 @@ def needs_ui_plane_for_scaling(
     """Return True when the configured output is below 4K and needs `VICTORY_UI_PLANE=3840x2160`.
 
     The engine's built-in split UI plane only auto-activates at 1920x1080 without host FSR
-    on Series X; with FSR enabled, or at 1440p / 936p / 720p, leaving `VICTORY_UI_PLANE`
-    unset leaves menus and HUD oversized unless `3840x2160` is explicitly configured.
+    on Series X. Regular 1440p Series X play also defaults to a 4K plane via run.sh.
+    Other smaller outputs may still require an explicit plane.
     """
     if (ui_plane or "").strip().lower() == "3840x2160":
         return False
@@ -95,6 +95,8 @@ def needs_ui_plane_for_scaling(
         return cons == "series-s" and fsr_on
 
     if out == "3840x2160":
+        return False
+    if out == "2560x1440" and cons in ("", "series-x") and not (ui_plane or "").strip():
         return False
     if "x" not in out:
         return False
@@ -111,6 +113,51 @@ def needs_ui_plane_for_scaling(
         return (ui_plane or "").strip() == "0"
 
     return True
+
+
+SERIES_X_4K_MAX_RENDER_SCALE = 0.67
+
+
+def render_scale_exceeds_4k_budget(
+    *,
+    output: str | None,
+    console: str | None,
+    render_scale: str | None,
+) -> bool:
+    """Return True when `VICTORY_RENDER_SCALE` exceeds 0.67 at 4K on Series X.
+
+    Series X's fixed 2,199 MiB write-combined GPU heap is sized for 2560x1440
+    internal render targets (3840x2160 * 2/3). Above 0.67 at 4K without active
+    FSR 4 (including when deps/fsr4/ DLLs are missing), startup clears the
+    scale back to default 2/3 instead of letting the title hit +0x2219650 (#1017).
+    """
+    cons = (console or "").strip().lower()
+    if cons == "series-s":
+        return False
+
+    raw_scale = (render_scale or "").strip()
+    if not raw_scale:
+        return False
+    try:
+        scale = float(raw_scale)
+    except ValueError:
+        return False
+    if not (0.5 <= scale <= 1.0) or scale <= SERIES_X_4K_MAX_RENDER_SCALE:
+        return False
+
+    out = (output or "").strip().lower()
+    if not out:
+        return False
+    if out == "native":
+        return True
+    if "x" not in out:
+        return True
+    try:
+        w_str, h_str = out.split("x", 1)
+        w, h = int(w_str.strip()), int(h_str.strip())
+    except ValueError:
+        return True
+    return w > 2560 or h > 1440
 
 
 def normalize_output_resolution(detected: str, *, max_height: int = 2160) -> str:
@@ -308,7 +355,7 @@ def generate_recommendations(
             "3840x2160",
             (
                 f"Keeps menus and HUD scaled properly below 4K ({target_res}); "
-                "leaving Separate 4K HUD Plane unset does not activate with FSR or at 1440p."
+                "explicitly setting it keeps scaling consistent across launch and benchmark profiles."
             ),
         )
 

@@ -43,14 +43,14 @@ const FACTORY: Guid = Guid::new(
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
 );
 /// The most reading threads unless `VICTORY_DSTORAGE_WORKERS` says another
-/// number ([`workers`]).
-const WORKERS: usize = 8;
+/// number ([`workers`]). Capped at 4 by default so streaming bursts do not
+/// saturate all physical cores against title frame threads and `victory-submit`
+/// (peak downtown demand is ~2.2 workers).
+const WORKERS: usize = 4;
 
-/// The reading threads: `VICTORY_DSTORAGE_WORKERS=<n>` (1 to 64), else one
-/// per logical processor, [`WORKERS`] at most. Each read is synchronous on
-/// its thread, so the threads are the queue depth the drive sees: more of
-/// them can shorten late textures while streaming, at no gain in frame
-/// rate.
+/// The reading threads: `VICTORY_DSTORAGE_WORKERS=<n>` (1 to 64), else
+/// `logical / 4` clamped to `[2, WORKERS]`. Each read is synchronous on its
+/// thread, so the threads are the queue depth the drive sees.
 fn workers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
@@ -59,8 +59,19 @@ fn workers() -> usize {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|n| (1..=64).contains(n))
-            .unwrap_or(logical.min(WORKERS))
+            .unwrap_or((logical / 4).clamp(2, WORKERS))
     })
+}
+
+/// Worker thread priority (`VICTORY_DSTORAGE_PRIORITY`, default
+/// `THREAD_PRIORITY_LOWEST = -2`, which Wine maps to Linux `nice +6` — ~4x
+/// lower CFS weight than title/submit threads so decompression bursts yield
+/// under contention without starving world loading).
+fn worker_priority() -> i32 {
+    std::env::var("VICTORY_DSTORAGE_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(-2)
 }
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -170,7 +181,13 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File {
+            files,
+            name: kept.rsplit(['\\', '/']).next().unwrap_or(&kept).to_owned(),
+        },
+    );
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -294,6 +311,7 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    name: String,
 }
 
 /// A file as the workers read it: the handle the title opened, and one for
@@ -536,7 +554,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let workers = workers();
-        let priority = -1;
+        let priority = worker_priority();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -1474,6 +1492,31 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// Names the source on the error path, without consulting the open-file history.
+fn request_source_name(request: &Request) -> &str {
+    if request.source.is_null()
+        || request.options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0
+    {
+        return "unknown";
+    }
+    if request.options & MEMORY_SOURCE != 0 {
+        return "memory";
+    }
+    if request.destination.is_null() {
+        return "unknown";
+    }
+    // SAFETY: as in read_into, the title keeps the file object open until completion.
+    &unsafe { &*request.source.cast::<Instance<File>>() }.state.name
+}
+
+fn request_failure_hint(request: &Request, hr: HRESULT, why: &str) -> &'static str {
+    if hr == INVALID_DATA && why == "zlib" && request.options & MEMORY_SOURCE == 0 {
+        "Invalid compressed data; verify the source file against a known-good copy."
+    } else {
+        ""
+    }
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 #[cfg(test)]
 fn execute(request: &Request) -> Result<(), HRESULT> {
@@ -1489,6 +1532,8 @@ fn execute_with_queued(
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
             options = format_args!("{options:#x}"),
+            source_file = request_source_name(request),
+            hint = request_failure_hint(request, hr, why),
             offset = request.offset,
             source_size = request.source_size,
             destination_size = request.destination_size,
@@ -1537,7 +1582,11 @@ fn execute_with_queued(
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => {
+            let written = inflate(&source, out).map_err(|hr| fail(hr, "zlib"))?;
+            super::gameinput::prompts::rewrite(&mut out[..written]);
+            Ok(written)
+        }
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1728,6 +1777,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         // never learns of a failed read.
         tracing::warn!(
             %error,
+            source_file = request_source_name(request),
             offset = request.offset,
             size = out.len(),
             done,
@@ -1745,6 +1795,47 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     result
 }
 
+/// Runs `fill` into `dst[..len]`, bouncing through cached system RAM when
+/// `bounce_wc` is true (uncached write-combined PCIe BAR VRAM, e.g. static `1w`
+/// pools under `VICTORY_PAGES=0`) so LZ77 decompression and Adler-32 readbacks
+/// never stall at ~8 MB/s reading back over PCIe (#944).
+unsafe fn fill_into_destination(
+    dst: *mut u8,
+    len: usize,
+    bounce_wc: bool,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<usize, HRESULT> {
+    if !bounce_wc {
+        // SAFETY: caller guarantees `dst[..len]` is writable and exclusive.
+        let out = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+        return fill(out);
+    }
+    const RETAIN_CAP: usize = 16 << 20;
+    thread_local! {
+        static WC_BOUNCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    WC_BOUNCE.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.resize(len, 0);
+        let result = fill(&mut buf[..len]);
+        if let Ok(n) = result
+            && n <= len
+            && n > 0
+        {
+            // SAFETY: `dst[..n]` is valid, writable, and non-overlapping with our
+            // thread-local RAM buffer; single sequential WC write burst.
+            unsafe {
+                std::ptr::copy_nonoverlapping(buf.as_ptr(), dst, n);
+            }
+        }
+        if buf.capacity() > RETAIN_CAP {
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+        result
+    })
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
@@ -1760,6 +1851,7 @@ fn into_destination(
         if victory_gpu::um::lazy::bound(request.destination as usize, len) {
             return into_bound(request.destination as usize, len, queued, fill);
         }
+        let bounce_wc = victory_gpu::um::touches_card(request.destination as usize, len);
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there. Also mark the range coming so texture uploads wait
@@ -1768,8 +1860,9 @@ fn into_destination(
         let writing = victory_gpu::kernel_writing(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
-        let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out);
+        let filled = unsafe {
+            fill_into_destination(request.destination.cast::<u8>(), len, bounce_wc, fill)
+        };
         drop(writing);
         drop(coming);
         let n = match filled {
@@ -2149,6 +2242,43 @@ mod tests {
         let (packed, rc) = zlib_rs::compress_slice(&mut buf, plain, zlib_rs::DeflateConfig::new(6));
         assert_eq!(rc, zlib_rs::ReturnCode::Ok);
         packed.to_vec()
+    }
+
+    #[test]
+    fn corrupt_file_request_identifies_the_source() {
+        let plain = pattern(8192);
+        let mut packed = compress_zlib(&plain);
+        *packed.last_mut().unwrap() ^= 1;
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(&packed);
+        let (_dir, file) = file_with(&bytes);
+        let mut out = vec![0; plain.len()];
+        let r = request(
+            ZLIB,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            file,
+            128,
+            packed.len(),
+        );
+        assert_eq!(request_source_name(&r), "data.bin");
+        assert_eq!(execute(&r), Err(INVALID_DATA));
+        assert!(request_failure_hint(&r, INVALID_DATA, "zlib").contains("verify the source file"));
+        let memory = Request {
+            options: ZLIB | MEMORY_SOURCE,
+            source: packed.as_ptr().cast(),
+            offset: 0,
+            ..r
+        };
+        assert_eq!(request_source_name(&memory), "memory");
+        assert_eq!(execute(&memory), Err(INVALID_DATA));
+        assert_eq!(request_failure_hint(&memory, INVALID_DATA, "zlib"), "");
+        let invalid = Request {
+            source: std::ptr::null(),
+            ..r
+        };
+        assert_eq!(request_source_name(&invalid), "unknown");
+        assert_eq!(request_failure_hint(&r, E_INVALIDARG, "copying"), "");
     }
 
     #[test]
@@ -2818,5 +2948,34 @@ mod tests {
         assert!(libdeflate_from(None));
         assert!(!libdeflate_from(Some("0")));
         assert!(libdeflate_from(Some("1")));
+    }
+
+    #[test]
+    fn wc_bounce_buffer_copies_exact_bytes_without_touching_tail_or_on_error() {
+        let plain = pattern(4096);
+        let packed = compress_zlib(&plain);
+        let mut dst = vec![0xCCu8; plain.len() + 64];
+        let n = unsafe {
+            fill_into_destination(dst.as_mut_ptr(), plain.len() + 32, true, |buf| {
+                // Verify bounce buffer is not aliased to destination.
+                assert_ne!(buf.as_ptr(), dst.as_ptr());
+                inflate_whole(&packed, buf)
+            })
+        }
+        .expect("bounced inflate");
+        assert_eq!(n, plain.len());
+        assert_eq!(&dst[..plain.len()], &plain[..]);
+        assert!(dst[plain.len()..].iter().all(|&b| b == 0xCC));
+
+        // On error, destination stays untouched.
+        let mut untouched = vec![0x5Au8; 128];
+        let err = unsafe {
+            fill_into_destination(untouched.as_mut_ptr(), 128, true, |buf| {
+                buf.fill(0x11);
+                Err(INVALID_DATA)
+            })
+        };
+        assert_eq!(err, Err(INVALID_DATA));
+        assert!(untouched.iter().all(|&b| b == 0x5A));
     }
 }
