@@ -228,7 +228,7 @@ fn window_range_on_card(state: &[AtomicU8], grain: usize, grain_shift: u32, offs
     }
     let first = offset >> grain_shift;
     let end = offset.saturating_add(len).div_ceil(grain).min(state.len());
-    (first..end).all(|c| state[c].load(Ordering::Acquire) == ON_CARD)
+    (first..end).any(|c| state[c].load(Ordering::Acquire) == ON_CARD)
 }
 
 pub(super) fn opened(id: usize, window: usize, bytes: u64, grain: usize) {
