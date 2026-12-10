@@ -68,7 +68,12 @@ VICTORY_FSR_SHARPNESS=0.0
 VICTORY_RENDER_SCALE=
 
 # AMD frame generation on top of FSR 4. Set it together with
-# VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1 and VICTORY_UI_PLANE=3840x2160:
+# VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=
+
+# Experimental direct FrameGen pacing: wait for the preceding present's GPU fence after queuing the new copy (1: on, default off).
+# choices: 0|1
+# label: Direct FrameGen fence pacing
+VICTORY_FIDELITYFX_FRAMEGEN_DIRECT_PACE=01 and VICTORY_UI_PLANE=3840x2160:
 # without them the interface glitches and fewer frames are rendered.
 # label: Frame generation
 VICTORY_FIDELITYFX_FRAMEGEN=

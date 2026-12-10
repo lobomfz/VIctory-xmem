@@ -23,6 +23,13 @@ const LONGEST_MS: f64 = 250.0;
 const STALE: Duration = Duration::from_millis(250);
 const KEPT: usize = 8;
 
+/// Never wait for the copy just queued; only for the preceding present.
+pub(crate) fn previous_present_fence(previous: &mut u64, flown: u64, enabled: bool) -> u64 {
+    let before = *previous;
+    *previous = if enabled { flown } else { 0 };
+    if enabled && flown != 0 && before < flown { before } else { 0 }
+}
+
 pub(crate) struct Slot {
     period_ms: Option<f64>,
     cost_ms: Option<f64>,
@@ -268,6 +275,21 @@ mod tests {
             slot.presented(Trigger::Flush, at, n * 10, n * 10);
         }
         at
+    }
+
+    #[test]
+    fn direct_pacing_waits_only_for_previous_present() {
+        let mut previous = 0;
+        assert_eq!(previous_present_fence(&mut previous, 100, true), 0);
+        assert_eq!(previous_present_fence(&mut previous, 106, true), 100);
+        assert_eq!(previous_present_fence(&mut previous, 200, true), 106);
+        assert_eq!(previous_present_fence(&mut previous, 203, true), 200);
+        assert_eq!(previous_present_fence(&mut previous, 203, true), 0);
+        assert_eq!(previous_present_fence(&mut previous, 0, true), 0);
+        assert_eq!(previous_present_fence(&mut previous, 300, true), 0);
+        assert_eq!(previous_present_fence(&mut previous, 310, false), 0);
+        assert_eq!(previous, 0);
+        assert_eq!(previous_present_fence(&mut previous, 400, true), 0);
     }
 
     #[test]
