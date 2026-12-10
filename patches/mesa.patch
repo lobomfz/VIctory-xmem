@@ -627,9 +627,9 @@ index 6abb751..966842f 100644
 +         }
 +      }
 +
-+      const bool can_defer_l2_wb = pdev->info.gfx_level >= GFX10 && !pdev->info.cp_sdma_ge_use_system_memory_scope;
-+      const bool can_defer_rb_wb = can_defer_l2_wb && device->ws->cs_mark_l2_wb_flags &&
++      const bool can_defer_l2_wb = pdev->info.gfx_level >= GFX10 && !pdev->info.cp_sdma_ge_use_system_memory_scope &&
 +                                   cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cmd_buffer->gang.cs;
++      const bool can_defer_rb_wb = can_defer_l2_wb && device->ws->cs_mark_l2_wb_flags;
 +      if (cmd_buffer->state.l2_wb_pending && !can_defer_rb_wb &&
 +          !(cmd_buffer->state.flush_bits & (AC_BARRIER_INV_L2 | AC_BARRIER_WB_L2))) {
 +         cmd_buffer->state.flush_bits |= AC_BARRIER_WB_L2;

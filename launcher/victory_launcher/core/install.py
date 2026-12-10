@@ -110,7 +110,9 @@ PROGRAM_PACKAGES: Mapping[str, Mapping[str, Sequence[str]]] = {
 MESA_DEV_PACKAGES: Mapping[str, Sequence[str]] = {
     "dnf": ["libdrm-devel", "libxcb-devel", "libX11-devel", "libXrandr-devel", "libxshmfence-devel",
             "wayland-devel", "wayland-protocols-devel"],
-    "apt": ["libdrm-dev", "libxcb1-dev", "libx11-dev", "libx11-xcb-dev", "libxrandr-dev", "libxshmfence-dev",
+    "apt": ["libdrm-dev", "libxcb1-dev", "libxcb-randr0-dev", "libxcb-dri3-dev", "libxcb-present-dev",
+            "libxcb-shm0-dev", "libxcb-sync-dev", "libxcb-xfixes0-dev", "libx11-dev", "libx11-xcb-dev",
+            "libxrandr-dev", "libxshmfence-dev",
             "libwayland-dev", "wayland-protocols"],
     "pacman": ["libdrm", "libxcb", "libx11", "libxrandr", "libxshmfence", "wayland", "wayland-protocols"],
 }
@@ -150,6 +152,23 @@ def parse_install_first(lines: Iterable[str]) -> tuple[list[str], list[str]]:
             if (not is_pc or _PC_MODULE_RE.match(tok)) and tok not in target:
                 target.append(tok)
     return programs, modules
+
+
+_OUTDATED_MODULE_RE = re.compile(
+    r"^\s*([a-z0-9_+\-]+)\s+(>=|<=|=|>|<)\s+([^\s()]+)"
+    r"\s+\(installed: ([^\s();]+); does not satisfy requirement\)\s*$"
+)
+
+
+def parse_outdated_modules(lines: Iterable[str], modules: Sequence[str]) -> dict[str, str]:
+    """Version details from setup.sh, restricted to the reported pkg-config modules."""
+    wanted = set(modules)
+    outdated: dict[str, str] = {}
+    for line in lines:
+        match = _OUTDATED_MODULE_RE.fullmatch(line)
+        if match and match[1] in wanted:
+            outdated[match[1]] = f"installed {match[4]}; requires {match[2]} {match[3]}"
+    return outdated
 
 
 def packages_for(manager: str, programs: Sequence[str], modules: Sequence[str]) -> tuple[list[str], list[str]]:

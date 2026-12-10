@@ -30,6 +30,8 @@ chain_next = take(r"(next_acs->chain_rb_wb_dirty =\s*[^;]+;)")
 count_pass = take(r"(if \(c->needs_l2_wb_tail\)\n\s*need_l2_wb = true;\n\s*if \(c->[^)]*\) \{\n\s*pending_rb_wb = true;\n\s*need_l2_wb = true;\n\s*\} else if \(c->clears_rb_l2_wb\) \{\n\s*pending_rb_wb = false;\n\s*\})")
 insert_pass = take(r"(if \(c->[^)]*\)\n\s*p_rb_wb = true;\n\s*else if \(c->clears_rb_l2_wb\)\n\s*p_rb_wb = false;)")
 
+end_cb = take(r"(const bool can_defer_l2_wb =.*?)(?=\n\s*/\* Since NGG)")
+
 source = r"""
 #include <stdbool.h>
 #include <stdio.h>
@@ -55,6 +57,27 @@ static bool count_pass(struct radv_amdgpu_cs *c, bool pending_rb_wb, bool *tail)
 static bool insert_pass(struct radv_amdgpu_cs *c, bool p_rb_wb) {
 """ + insert_pass + r"""
     return p_rb_wb;
+}
+#define GFX10 10
+#define VK_COMMAND_BUFFER_LEVEL_PRIMARY 0
+#define AC_BARRIER_INV_L2 1u
+#define AC_BARRIER_WB_L2 2u
+static unsigned end_cb_flush(bool gfx10, bool system_scope, bool tail, bool flags,
+                             bool primary, bool gang, bool rb, bool buf, unsigned initial) {
+    struct { struct { unsigned gfx_level; bool cp_sdma_ge_use_system_memory_scope; } info; }
+        pdev_data = {{gfx10 ? 10u : 9u, system_scope}};
+    const __typeof__(pdev_data) *pdev = &pdev_data;
+    struct { bool cs_mark_l2_wb_tail, cs_mark_l2_wb_flags; } ws = {tail, flags};
+    struct { __typeof__(ws) *ws; } device_data = {&ws};
+    const __typeof__(device_data) *device = &device_data;
+    struct {
+        struct { unsigned level; } vk;
+        struct { bool cs; } gang;
+        struct { bool l2_wb_pending, l2_buf_wb_pending; unsigned flush_bits; } state;
+    } cb = {{primary ? 0u : 1u}, {gang}, {rb, buf, initial}};
+    __typeof__(cb) *cmd_buffer = &cb;
+""" + end_cb + r"""
+    return cb.state.flush_bits;
 }
 static unsigned checks, failures;
 #define CHECK(expr) do { ++checks; if (!(expr)) { ++failures; \
@@ -89,6 +112,18 @@ int main(void) {
         CHECK(insert_pass(&b, a.chain_rb_wb_dirty) == expected);
         struct radv_amdgpu_cs target = {.needs_pre_rb_l2_wb = true};
         CHECK(chain(&b, &target) == !expected);
+    }
+    /* secondary and gang buffers cannot export a reliable submit tail */
+    for (unsigned bits = 0; bits < 512; ++bits) {
+        const bool gfx10 = bits & 1, system_scope = bits & 2;
+        const bool tail = bits & 4, flags = bits & 8;
+        const bool primary = bits & 16, gang = bits & 32;
+        const bool rb = bits & 64, buf = bits & 128;
+        const unsigned initial = bits & 256 ? AC_BARRIER_INV_L2 : 0;
+        const bool exportable = gfx10 && !system_scope && primary && !gang;
+        const bool local = rb ? !(exportable && flags) : buf && !(exportable && tail);
+        const unsigned expected = initial ? initial : local ? AC_BARRIER_WB_L2 : 0;
+        CHECK(end_cb_flush(gfx10, system_scope, tail, flags, primary, gang, rb, buf, initial) == expected);
     }
     printf("deferred GL2 production fragments: %u checks, %u failures\n", checks, failures);
     return failures ? 10 : 0;
