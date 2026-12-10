@@ -2160,6 +2160,7 @@ mod x86 {
             st.phase[g] = 3;
             st.left[g] = 1;
             st.x[g] = xs[g];
+            st.model[g] = u32::from(model);
             models.set(t, g, model);
         }
         let (src, mut records, widths) = ([0u8; 8], [0u8; 64], [7u8; 16]);
