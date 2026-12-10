@@ -514,6 +514,52 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
     Some(contours)
 }
 
+/// How far a curve's control point may lie from the middle of its chord for
+/// the curve to be drawn as a straight line.
+const NEARLY_STRAIGHT_TWIPS: i32 = 10;
+
+/// `contours` with every curve whose control point lies within
+/// `NEARLY_STRAIGHT_TWIPS` of the middle of its chord drawn as a straight
+/// line. Such a curve leaves that line by at most half of that, a quarter of
+/// a pixel in a cell of 64, and costs two coordinates less.
+fn straightened(contours: Vec<Contour>) -> Vec<Contour> {
+    contours
+        .into_iter()
+        .map(|contour| {
+            let mut at = contour.start;
+            let edges = contour
+                .edges
+                .into_iter()
+                .map(|edge| match edge {
+                    Edge::Curve { control, to } => {
+                        let middle = Point {
+                            x: (at.x + to.x) / 2,
+                            y: (at.y + to.y) / 2,
+                        };
+                        at = to;
+                        let (dx, dy) = (control.x - middle.x, control.y - middle.y);
+                        let nearly =
+                            dx * dx + dy * dy <= NEARLY_STRAIGHT_TWIPS * NEARLY_STRAIGHT_TWIPS;
+                        if nearly {
+                            Edge::Line(to)
+                        } else {
+                            Edge::Curve { control, to }
+                        }
+                    }
+                    Edge::Line(to) => {
+                        at = to;
+                        Edge::Line(to)
+                    }
+                })
+                .collect();
+            Contour {
+                start: contour.start,
+                edges,
+            }
+        })
+        .collect()
+}
+
 /// The icon number a class name ends in, after its last `_`.
 const ICON_PREFIX: &[u8] = b"platform_xbsx.input_icons.Main_Button_";
 
@@ -686,7 +732,8 @@ fn key_caps_for(
         let Some(keys) = controls(*number).and_then(|c| input_labels_for(layout, c)) else {
             continue;
         };
-        let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
+        let Some(label) =
+            label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &straightened(label)))
         else {
             continue;
         };
@@ -1066,6 +1113,114 @@ mod tests {
             "pc_pad keycaps ({}) must stay smaller than fallback ({}) to fit the 28,148 B Series payload",
             pc_pad.len(),
             fallback.len()
+        );
+    }
+
+    #[test]
+    fn a_curve_lying_on_its_chord_is_drawn_as_a_line() {
+        use victory_formats::gfx::{Contour, Edge, Point};
+
+        use super::straightened;
+
+        let point = |x, y| Point { x, y };
+        let contours = vec![Contour {
+            start: point(0, 0),
+            edges: vec![
+                // Its control point is the middle of its chord.
+                Edge::Curve {
+                    control: point(10, 4),
+                    to: point(20, 8),
+                },
+                // This one lies 12 twips off it.
+                Edge::Curve {
+                    control: point(30, 20),
+                    to: point(40, 8),
+                },
+                Edge::Line(point(0, 0)),
+            ],
+        }];
+
+        assert_eq!(
+            straightened(contours),
+            vec![Contour {
+                start: point(0, 0),
+                edges: vec![
+                    Edge::Line(point(20, 8)),
+                    Edge::Curve {
+                        control: point(30, 20),
+                        to: point(40, 8),
+                    },
+                    Edge::Line(point(0, 0)),
+                ],
+            }]
+        );
+    }
+
+    /// The Series movie's payload is 28,148 bytes, and the key caps drawn
+    /// over its icons have to fit in it.
+    #[cfg(windows)]
+    #[test]
+    fn azerty_key_caps_fit_the_series_payload_with_host_fonts() {
+        use std::collections::HashMap;
+
+        use victory_core::keyboard::Layout;
+        use victory_formats::gfx::{Contour, Movie};
+
+        use super::{
+            BLACK, ICONS, KeyLayout, compact_key_label, fixtures, gfx, label, straightened,
+        };
+
+        /// The bytes a shape of `contours` takes.
+        fn bytes(contours: &[Contour]) -> usize {
+            let body = gfx::shape(1, BLACK, contours).unwrap();
+            let base = fixtures::movie(&[1], &[], &[]);
+            let redrawn = Movie::parse(&base)
+                .unwrap()
+                .replace_shapes(&[body])
+                .unwrap();
+            redrawn.len() - base.len() + fixtures::picture(1).len()
+        }
+
+        // On AZERTY, A and Z sit where a US keyboard has Q and W.
+        let mut scan_to_vk = [0u8; 256];
+        let mut vk_to_scan = [0u8; 256];
+        for (vk, scan) in [(b'A', 0x10), (b'Z', 0x11), (b'Q', 0x1E), (b'W', 0x2C)] {
+            scan_to_vk[usize::from(scan)] = vk;
+            vk_to_scan[usize::from(vk)] = scan;
+        }
+        let azerty = Layout::new(scan_to_vk, vk_to_scan);
+        let keys = |pad: &[PadControl]| -> Option<Vec<&'static str>> {
+            pad.iter()
+                .map(|&control| {
+                    compact_key_label(azerty.to_layout(KeyLayout::Native.key(control)?))
+                })
+                .collect()
+        };
+        let fonts = super::font::Fonts::open();
+        let mut glyphs = HashMap::new();
+        for character in ICONS
+            .iter()
+            .filter_map(|&(_, pad)| keys(pad))
+            .flat_map(|keys| keys.into_iter().flat_map(str::chars))
+        {
+            if let Some(found) = fonts.glyph(character) {
+                glyphs.insert(character, found);
+            }
+        }
+        let mut labels = 0;
+        for &(_, pad) in ICONS {
+            let Some(contours) = keys(pad).and_then(|keys| label(&keys, &glyphs)) else {
+                continue;
+            };
+            labels += bytes(&straightened(contours));
+        }
+        // Redrawn with labels of 6,321 bytes, before curves lying on their
+        // chord were drawn as lines, the movie came to 28,463 bytes: its
+        // labels may take 28,148 - (28,463 - 6,321) bytes.
+        const LABEL_BUDGET: usize = 28_148 - (28_463 - 6_321);
+        assert!(
+            labels <= LABEL_BUDGET,
+            "{labels} bytes of labels, {LABEL_BUDGET} at most"
         );
     }
 
