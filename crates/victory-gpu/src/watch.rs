@@ -1905,6 +1905,10 @@ fn placeholder(block: usize) -> bool {
 /// reusing it. The caller also bounds it to a VirtualQuery uncommitted run.
 /// Failed or inconsistent region queries only classify the current block.
 fn placeholder_region(block: usize, limit: usize) -> (bool, usize) {
+    placeholder_region_status(block, limit).0
+}
+
+fn placeholder_region_status(block: usize, limit: usize) -> ((bool, usize), i32) {
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -1944,7 +1948,7 @@ fn placeholder_region(block: usize, limit: usize) -> (bool, usize) {
         )
     };
     if status < 0 {
-        return (false, block.saturating_add(1));
+        return ((false, block.saturating_add(1)), status);
     }
     let is_placeholder = region.region_type & PLACEHOLDER_RESERVATION != 0;
     let address = block * BLOCK;
@@ -1954,7 +1958,7 @@ fn placeholder_region(block: usize, limit: usize) -> (bool, usize) {
         .map_or(block.saturating_add(1), |end| end / BLOCK)
         .min(limit)
         .max(block.saturating_add(1));
-    (is_placeholder, next)
+    ((is_placeholder, next), status)
 }
 
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
@@ -4031,14 +4035,32 @@ mod tests {
         (result, queries)
     }
 
+    // A runtime without region-information queries must take the exact
+    // per-block fallback, not pretend the native cache was exercised.
+    fn region_query_unavailable(at: usize) -> bool {
+        let ((kind, next), status) = super::placeholder_region_status(at / BLOCK, at / BLOCK + 1);
+        if matches!(status as u32, 0xc0000002 | 0xc0000003 | 0xc00000bb) {
+            assert_eq!((kind, next), (false, at / BLOCK + 1));
+            eprintln!("placeholder region query unsupported ({status:#x}); checking fallback");
+            return true;
+        }
+        assert!(status >= 0, "unexpected placeholder query status {status:#x}");
+        false
+    }
+
     #[test]
     fn placeholder_region_cache_matches_split_reservations() {
         let at = placeholder(4);
         let first = at / BLOCK;
         let old = placeholder_region_walk(first, first + 4, false);
         let new = placeholder_region_walk(first, first + 4, true);
-        assert_eq!(old.0, vec![true; 4]);
-        assert_eq!(old.0, new.0);
+        if region_query_unavailable(at) {
+            assert_eq!(old, (vec![false; 4], 4));
+            assert_eq!(new, old);
+        } else {
+            assert_eq!(old.0, vec![true; 4]);
+            assert_eq!(old.0, new.0);
+        }
         for block in 0..4 {
             // SAFETY: the four separately reserved placeholders.
             assert_ne!(unsafe { VirtualFree((at + block * BLOCK) as *mut _, 0, MEM_RELEASE) }, 0);
@@ -4052,8 +4074,13 @@ mod tests {
         let first = at / BLOCK;
         let old = placeholder_region_walk(first, first + 3, false);
         let new = placeholder_region_walk(first, first + 3, true);
-        assert_eq!(old.0, [true, false, true]);
-        assert_eq!(new.0, old.0);
+        if region_query_unavailable(at) {
+            assert_eq!(old, (vec![false; 3], 3));
+            assert_eq!(new, old);
+        } else {
+            assert_eq!(old.0, [true, false, true]);
+            assert_eq!(new.0, old.0);
+        }
         for block in 0..3 {
             // SAFETY: the three separately reserved allocations.
             assert_ne!(unsafe { VirtualFree((at + block * BLOCK) as *mut _, 0, MEM_RELEASE) }, 0);
