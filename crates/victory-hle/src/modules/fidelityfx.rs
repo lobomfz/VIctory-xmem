@@ -11,7 +11,7 @@
 //! 0x0100_0002; on PC type 2 with the host device), and a dispatch names the
 //! title's command list and resources (their host list and host copies, in
 //! the states the title gives, see `victory_gpu::external`). The rest passes
-//! through unchanged: sizes, flags, jitter, motion-vector scale, camera
+//! through unchanged unless explicitly overridden: sizes, flags, jitter, motion-vector scale, camera
 //! values, the resource descriptions, the context. Only the upscaler: other
 //! effects the title asks for (frame generation) are refused. The host makes
 //! its own from the upscale's depth and motion with
@@ -31,6 +31,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::core::Interface;
 
 use crate::{HleModule, hle_export};
+
+mod exposure;
 
 /// The PC build's upscaler, which has the five functions itself.
 const DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
@@ -450,6 +452,7 @@ extern "C" fn ffxCreateContext(
     }
     // SAFETY: an upscaler description, by its type.
     let mut upscale = Box::new(unsafe { desc.cast::<CreateUpscale>().read() });
+    exposure::configured().apply_flags(&mut upscale.flags);
     let mut backend = Box::new(Backend {
         header: Header {
             kind: HOST_BACKEND,
@@ -778,6 +781,7 @@ fn record_dispatch(
         dispatch.settings[0] = 1;
         dispatch.settings[1] = sharpness.to_bits();
     }
+    exposure::configured().apply_dispatch(&mut dispatch.settings);
     dispatch.list = list.commands().as_raw();
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
@@ -794,6 +798,8 @@ fn record_dispatch(
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
+                pre_exposure = f32::from_bits(dispatch.settings[3]),
+                flags = format_args!("{:#x}", ctx.creation.description.flags),
                 "FidelityFX 4 recorded the title's temporal dispatch");
         });
     } else {
