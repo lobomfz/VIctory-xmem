@@ -85,7 +85,7 @@ if [ -f "$root/local/menu.conf" ]; then
   mv "$root/local/menu.conf" "$root/local/menu.conf.moved"
   echo "Moved the menu's settings from local/menu.conf into run.conf."
 fi
-export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1
+export VICTORY_BVH_BUILDER=1
 # A preset is a base below run.conf and the command line.
 preset=
 if [ -f "$root/run.conf" ]; then
@@ -239,6 +239,12 @@ if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
   mkdir -p "$benchdir"
   export VICTORY_BENCH_DIR=$(win "$benchdir")
   echo "Benchmark (ray tracing $([ "$bench" = rt ] && echo on || echo off)${VICTORY_BENCH_ROUTE:+, route $VICTORY_BENCH_ROUTE}${bench_desc}): the game closes itself after $VICTORY_BENCH_MINUTES min of frames. Results: $benchdir"
+fi
+# Match the final RT setting (including fixed benchmarks) unless the user
+# explicitly requests the in-place node-test path. This also applies to
+# shaders and warm, so preparation uses the same translation settings.
+if [ -z "${VICTORY_BVH_IN_PLACE:-}" ]; then
+  export VICTORY_BVH_IN_PLACE=$([ "${VICTORY_BVH_BUILDER:-}" = 1 ] && echo 1 || echo 0)
 fi
 source "$root/tools/ui-plane-default.sh"
 ui_plane_default "$mode" "$bench"
