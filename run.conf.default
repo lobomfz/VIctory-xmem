@@ -39,6 +39,10 @@ VICTORY_OUTPUT=2560x1440
 # label: Fullscreen
 VICTORY_FULLSCREEN=
 
+# Fullscreen monitor index: 0 is primary, others ordered by desktop coordinates. Blank = primary.
+# label: Fullscreen monitor
+VICTORY_FULLSCREEN_MONITOR=
+
 # Full screen size, if not the screen's.
 # choices: 1280x720|1664x936|1920x1080|2560x1440|3840x2160
 # label: Fullscreen resolution

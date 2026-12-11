@@ -342,6 +342,7 @@ lists the same settings with an explanation of each.
 | Setting | What it does |
 |---|---|
 | `VICTORY_OUTPUT=1920x1080` | The size the picture is shown at |
+| `VICTORY_FULLSCREEN_MONITOR=1` | Fullscreen monitor index (0 = primary; others ordered by desktop coordinates, listed in the startup log) |
 | `VICTORY_FULLSCREEN_RES=1920x1080` | The full-screen size, if it should differ from your screen's |
 | `VICTORY_FSR=quality` | FSR 4 upscaling: `quality`, `balanced` or `performance`. A lower setting renders fewer pixels and runs faster |
 | `VICTORY_FRAME_INTERVAL_MS=33` | `33` holds the game at about 30 fps, which feels steadier. `10` lets it run as fast as it can |
