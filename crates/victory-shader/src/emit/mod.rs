@@ -110,6 +110,7 @@ pub mod ray_probe;
 mod rect;
 mod sampler;
 mod shader;
+pub mod lighting_uint;
 pub mod shadow_mask;
 pub mod glass_dirt;
 pub mod glass_dither;
@@ -1160,6 +1161,7 @@ fn emit_program(
         early_depth,
         loop_probe::applies_to(c.bytes),
         loop_probe::tag_of(c.bytes),
+        lighting_uint::applies_to(c.bytes),
     )?;
     let wave_size = l.wave_size;
     let shader = HostShader {
