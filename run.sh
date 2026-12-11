@@ -3,7 +3,7 @@
 mapfile -d '' given < <(env -0)
 restart_env=()
 for kv in "${given[@]}"; do
-  case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|VICTORY_BENCH_GROUND_WAIT=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*|BENCH_PROFILE=*) ;; *) restart_env+=("$kv");; esac
+  case "$kv" in VICTORY_INTERNAL_RUN_LOCK_FD=*|VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|VICTORY_BENCH_GROUND_WAIT=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*|BENCH_PROFILE=*) ;; *) restart_env+=("$kv");; esac
 done
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 source "$root/tools/built.sh"
@@ -37,6 +37,26 @@ if [ ! -d "${GAME:-}" ]; then stop "no game" "write GAME=/path/to/your/dump in $
 # One run at a time: two share the prefix and the caches, the second fails
 # with "Access denied (os error 5)" and its exit stops the wineserver under
 # the first (both runs of 11:09 and of 11:22 on 2026-12-02 ended together).
+# Hold an atomic per-checkout lock before checking the systemd scopes.
+# Keep the file in place: deleting it would allow a second lock inode.
+mkdir -p "$state" || stop "cannot lock the run" "could not create $state"
+run_lock_path=$state/run.lock
+run_lock_fd=${VICTORY_INTERNAL_RUN_LOCK_FD:-}
+unset VICTORY_INTERNAL_RUN_LOCK_FD
+# A menu restart inherits the same open file description, not a second lock.
+if ! [[ $run_lock_fd =~ ^[1-9][0-9]+$ && /proc/self/fd/$run_lock_fd -ef "$run_lock_path" ]]; then
+  exec {run_lock_fd}>>"$run_lock_path" || stop "cannot lock the run" "could not open $run_lock_path"
+fi
+if flock -n -E 75 "$run_lock_fd"; then
+  :
+else
+  lock_result=$?
+  if [ "$lock_result" = 75 ]; then
+    echo "already running or starting ($root): wait for the other invocation to finish."
+    exit 1
+  fi
+  stop "cannot lock the run" "flock failed (exit $lock_result)"
+fi
 running=$(systemctl --user list-units --state=active --no-legend 'um-*.scope' 2>/dev/null | awk '{print $1; exit}')
 if [ -n "$running" ]; then
   echo "already running ($running): it shows no window while it prepares shaders and pipelines."
@@ -272,7 +292,7 @@ fi
 if [ ! -f /proc/self/fd/1 ]; then
   log=$state/run/$mode-$(date +%Y%m%d-%H%M%S).log
   ln -sfn "$log" "$state/run/last.log"
-  exec > >(tee "$log") 2>&1
+  exec > >(tee "$log" {run_lock_fd}>&-) 2>&1
 fi
 echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe | RADV_PERFTEST=${RADV_PERFTEST:-}"
 if [ "$mode" = play ]; then source "$root/tools/audio-preflight.sh"; audio_preflight; fi
@@ -321,7 +341,7 @@ case "${STEAM_UID_MAP:-auto}" in
   *) echo "STEAM_UID_MAP must be auto, 0 or 1." >&2; exit 1;;
 esac
 "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_limit" -- \
-  unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+  unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}" {run_lock_fd}>&-
 code=$?
 if [ "$code" -eq 53 ]; then
   echo "exit code 53 (STATUS_DLL_NOT_FOUND): Wine/Proton (${PROTON_DIR:-$WINE_BIN}) is missing a required Windows 10 DLL or the prefix is incomplete." >&2
@@ -362,6 +382,6 @@ if [ -n "$again" ]; then
     sleep 1
   done
   sleep 3
-  exec env -i "${restart_env[@]}" "$root/run.sh" "$mode" "${restart_args[@]}"
+  exec env -i "${restart_env[@]}" VICTORY_INTERNAL_RUN_LOCK_FD="$run_lock_fd" "$root/run.sh" "$mode" "${restart_args[@]}"
 fi
 exit $code
