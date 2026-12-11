@@ -1,6 +1,11 @@
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 [ -f "$root/run.conf" ] && source "$root/run.conf"
 state=$root/local
+# Debian/Ubuntu may install clang-cl alongside the versioned clang binary.
+if ! command -v clang-cl >/dev/null 2>&1 && clang_bin=$(command -v clang) &&
+   clang_real=$(readlink -f "$clang_bin") && [ -x "${clang_real%/*}/clang-cl" ]; then
+  export PATH="$PATH:${clang_real%/*}"
+fi
 export WINEPREFIX=$state/prefix
 export WINEDEBUG=${WINEDEBUG:--all}
 export WINEFSYNC=${WINEFSYNC:-1}
