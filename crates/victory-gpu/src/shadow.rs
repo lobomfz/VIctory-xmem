@@ -1417,6 +1417,17 @@ impl Shadow {
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);
+        if crate::compression::census_enabled() && self.place.is_none() && !self.data.is_null() {
+            // SAFETY: when `self.place` is `None`, `self.data` maps `self.len` bytes
+            // of the CPU staging copy and no writer overlaps after `take_all`.
+            let slice = unsafe { std::slice::from_raw_parts(self.data, self.len as usize) };
+            crate::compression::census_sample(
+                self.id,
+                slice,
+                self.changes_only.load(Ordering::Relaxed),
+                bytes > 0,
+            );
+        }
         {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
