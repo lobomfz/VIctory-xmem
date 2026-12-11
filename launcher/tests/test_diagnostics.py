@@ -193,6 +193,36 @@ class DiagnosticsTests(unittest.TestCase):
         ).query)
         self.assertIn(exit_line, query["title"][0])
 
+    def test_wine_backtrace_preserves_faulting_frame_not_unwind(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        error = "Unhandled exception: page fault on read access to 0x0000000000000020"
+        fault = "=>0 0x006fc7388a8024 in driver.dll (+0x8024) (0x1234)"
+        unwind = "  29 0x007ff79728c390 catch_unwind+0x96() [/rustc/library/std/src/panic.rs:359]"
+        wine_exit = "Wine exited with code 5 (client: /usr/bin/wine; server: /usr/bin/wineserver)"
+        play_exit = "=== VIctory Play exited with code 5 ==="
+        lines = [error, "Backtrace:", fault, unwind, wine_exit, play_exit]
+        highlights = find_highlights(lines)
+        self.assertEqual(highlights, [error, fault, wine_exit, play_exit])
+        report = DiagnosticReport(text="", highlights=highlights)
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn(error, query["title"][0])
+        self.assertIn(fault, query["body"][0])
+        self.assertNotIn("catch_unwind", query["body"][0])
+
+    def test_wine_exit_only_remains_reportable(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        wine_exit = "Wine exited with code 3 (client: wine; server: wineserver)"
+        play_exit = "=== VIctory Play exited with code 3 ==="
+        report = DiagnosticReport(text="", highlights=find_highlights([wine_exit, play_exit]))
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn(wine_exit, query["title"][0])
+
     def test_issue_url_shrinks_to_fit(self) -> None:
         from victory_launcher.core.diagnostics import DiagnosticReport
 
