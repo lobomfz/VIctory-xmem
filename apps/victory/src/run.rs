@@ -223,7 +223,8 @@ pub fn run(
         .then(victory_loader::resolution::asked_output)
         .flatten();
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let mut prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)
+        .with_context(|| format!("preparing {} ({} bytes)", exe.display(), original.len()))?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
