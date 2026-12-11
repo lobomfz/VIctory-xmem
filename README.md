@@ -348,6 +348,7 @@ lists the same settings with an explanation of each.
 | `VICTORY_FRAME_INTERVAL_MS=33` | `33` holds the game at about 30 fps, which feels steadier. `10` lets it run as fast as it can |
 | `CONSOLE=series-s` | Run the game with the Series S profile instead of Series X |
 | `VICTORY_BVH_BUILDER=0` | Ray tracing off. The example settings have it off |
+| `VICTORY_BVH_IN_PLACE=0` or `1` | Override the Linux launcher's automatic in-place BVH setting (defaults to the final RT builder setting). Changes may require shader and pipeline cache preparation |
 | `VICTORY_SKIP_INTRO=1` | Skip the intro movie |
 | `MUTE=1` | No sound |
 
