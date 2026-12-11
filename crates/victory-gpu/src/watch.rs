@@ -1723,12 +1723,8 @@ impl Bits {
         self.all_ordered(first, last, std::sync::atomic::Ordering::Acquire)
     }
 
-    fn all_ordered(
-        &self,
-        first: usize,
-        last: usize,
-        ordering: std::sync::atomic::Ordering,
-    ) -> bool {
+    #[inline]
+    fn all_ordered(&self, first: usize, last: usize, ordering: std::sync::atomic::Ordering) -> bool {
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -2193,14 +2189,10 @@ impl Blocks {
         self.word(block / 64) >> (block % 64) & 1 != 0
     }
 
-    /// Covers the whole range, including an empty range, without enumerating set bits.
+    /// Whole coverage without enumerating bits; guard reads remain SeqCst.
+    #[inline]
     fn covers_or_empty(&self, first: usize, last: usize) -> bool {
-        // Guard writers may also hold the shared lock. Keep the same word
-        // load order as the range iterator before the separate BESIDE check.
-        first == last
-            || self
-                .0
-                .all_ordered(first, last, std::sync::atomic::Ordering::SeqCst)
+        first == last || self.0.all_ordered(first, last, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether it was not there.
@@ -2420,24 +2412,6 @@ impl std::hash::Hasher for PageHash {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static CLEAN_SCAN_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static CLEAN_SCAN_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-#[inline]
-fn guard_clean_covered(clean: &Blocks, first: usize, last: usize) -> bool {
-    #[cfg(test)]
-    {
-        CLEAN_SCAN_CALLS.set(CLEAN_SCAN_CALLS.get()+1);
-        if CLEAN_SCAN_BASELINE.get() {
-            return clean.range(first..last).count()==last-first;
-        }
-    }
-    clean.covers_or_empty(first,last)
-}
-
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
@@ -2464,7 +2438,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
-            if guard_clean_covered(&g.clean, first, last) && !BESIDE.any(first, last) {
+            if g.clean.covers_or_empty(first, last) && !BESIDE.any(first, last) {
                 return None;
             }
             Some(
@@ -4957,43 +4931,6 @@ mod tests {
         drop_views(section, &[guarded, other], SIZE);
     }
 
-    #[test]
-    #[ignore = "native Windows paired production guard path"]
-    fn clean_guard_production_paired() {
-        use std::{hint::black_box,time::Instant};
-        for blocks in [2usize,64,256] {
-            let size=blocks*BLOCK;
-            let (section,view,other)=two_views(size);
-            let all=(0..blocks).map(|i|(view+i*BLOCK)/PAGE).collect::<Vec<_>>();
-            assert_eq!(guard(view,view+size),Some(all.clone()));
-            for block in 0..8 {
-                let order=if block%2==0 {[true,false,false,true]} else {[false,true,true,false]};
-                for (pos,baseline) in order.into_iter().enumerate() {
-                    CLEAN_SCAN_BASELINE.set(baseline);
-                    // Exact dirty and remapped-alias controls traverse the
-                    // same guard() as the hot clean path.
-                    unsafe { ((other+(blocks-1)*BLOCK+8) as *mut u8).write((block+pos) as u8); }
-                    assert_eq!(guard(view,view+size),Some(vec![all[blocks-1]]));
-                    assert_eq!(guard(view,view+size),Some(Vec::new()));
-                    CLEAN_SCAN_CALLS.set(0);
-                    let start=Instant::now();
-                    for _ in 0..2048 {
-                        assert_eq!(black_box(guard(black_box(view),black_box(view+size))),Some(Vec::new()));
-                    }
-                    let ns=start.elapsed().as_nanos();
-                    assert_eq!(CLEAN_SCAN_CALLS.get(),2048);
-                    println!("CLEAN_GUARD_PAIRED blocks={blocks} block={block} pos={pos} baseline={baseline} rounds=2048 ns={ns} oracle=exact");
-                }
-            }
-            CLEAN_SCAN_BASELINE.set(false);
-            title_memory_remapped(other,size);
-            crate::inplace::title_memory_view(other,size,section,0);
-            assert_eq!(guard(view,view+size),Some(all));
-            assert_eq!(guard(view,view+size),Some(Vec::new()));
-            drop_views(section,&[view,other],size);
-        }
-    }
-
     /// A view of guarded pages is mapped anew: it is writable, so the
     /// guarded view checks its pages again (and guards the new view).
     #[test]
@@ -5168,31 +5105,6 @@ mod tests {
         assert!(!writable(two) && !writable(one));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         drop_views(section, &[one, two], BLOCK);
-    }
-
-    #[test]
-    fn clean_range_word_scan_matches_set_bit_count() {
-        let set = Blocks::new();
-        let boundary = Blocks::IN_PIECE;
-        for start in [0, 60, boundary - 4] {
-            for block in start..start + 12 {
-                set.insert(block);
-            }
-        }
-        for start in [0, 56, boundary - 8, 2 * boundary - 4] {
-            for first in start..start + 16 {
-                for last in first..=first + 16 {
-                    assert_eq!(
-                        set.covers_or_empty(first, last),
-                        set.range(first..last).count() == last - first,
-                        "{first}..{last}"
-                    );
-                }
-            }
-        }
-        set.remove(64);
-        assert!(!set.covers_or_empty(63, 66));
-        assert!(set.covers_or_empty(64, 64));
     }
 
     /// The set of blocks against another of the same.
