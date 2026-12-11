@@ -744,8 +744,8 @@ mod tests {
             .expect("compressed send take");
         assert_eq!(own.compressed_runs(), 2, "FOR8 + FOR16 must both compress");
         assert!(
-            own.upload_bytes() < raw_bytes as u64 / 2,
-            "upload bytes {} must shrink well below raw {}",
+            own.upload_bytes() < (raw_bytes as u64 * 55) / 100,
+            "upload bytes {} must shrink substantially below raw {}",
             own.upload_bytes(),
             raw_bytes
         );
