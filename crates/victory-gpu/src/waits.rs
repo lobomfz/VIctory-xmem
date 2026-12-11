@@ -772,6 +772,40 @@ pub(crate) const CLAMPED_RENEWED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
     AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
 };
 
+#[cfg(windows)]
+const CLAMPED_RENEWED_NATIVE: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
+    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+    SyncAfter: D3D12_BARRIER_SYNC(
+        D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+    ),
+    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    AccessAfter: D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+    ),
+};
+
+#[cfg(windows)]
+pub(crate) fn running_under_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: look up an export in the already-loaded ntdll.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn clamped_renewed() -> &'static D3D12_GLOBAL_BARRIER {
+    if running_under_wine() {
+        &CLAMPED_RENEWED
+    } else {
+        &CLAMPED_RENEWED_NATIVE
+    }
+}
+
 /// Compute-only UAV visibility barrier: flushes prior compute UAV stores to L2
 /// and invalidates compute SRV/UAV caches without stalling graphics raster/CB/DB.
 #[cfg(windows)]
@@ -923,7 +957,9 @@ pub(crate) unsafe fn record_buffer_or_global(
     list: &ID3D12GraphicsCommandList7,
     barrier: &D3D12_GLOBAL_BARRIER,
 ) {
-    if let Some(sentinel) = buffer_sentinel() {
+    if running_under_wine()
+        && let Some(sentinel) = buffer_sentinel()
+    {
         unsafe { record_buffer(list, sentinel, barrier) };
     } else {
         unsafe { record(list, barrier) };
