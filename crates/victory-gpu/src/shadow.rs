@@ -1417,17 +1417,6 @@ impl Shadow {
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);
-        if crate::compression::census_enabled() && self.place.is_none() && !self.data.is_null() {
-            // SAFETY: when `self.place` is `None`, `self.data` maps `self.len` bytes
-            // of the CPU staging copy and no writer overlaps after `take_all`.
-            let slice = unsafe { std::slice::from_raw_parts(self.data, self.len as usize) };
-            crate::compression::census_sample(
-                self.id,
-                slice,
-                self.changes_only.load(Ordering::Relaxed),
-                bytes > 0,
-            );
-        }
         {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
@@ -1972,6 +1961,28 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// while that has room. `by_address`: memory the programs that find it by
 /// address read ([`by_address`]); else a buffer's (the lists' upload memory,
 /// `crate::upload`), of which the pages written go up whole.
+/// Standalone two-sided card shadow for isolated send/compression tests
+/// without polluting global `CARDED`/`TOUCHED`.
+#[cfg(test)]
+pub(crate) fn test_two_sided(len: u64) -> Option<Arc<Shadow>> {
+    let host = host()?;
+    let size = len.next_multiple_of(1 << 16);
+    let (staging, data) = host.shared_buffer(size)?;
+    let buffer = host.uav_buffer(size)?;
+    // SAFETY: live D3D12 buffer created above.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, 0x1000_0000, len);
+    shadow.card = Some(Card {
+        staging,
+        dirty: Mutex::default(),
+        touched: Default::default(),
+        me: Default::default(),
+        size,
+        on_card: true,
+    });
+    Some(Arc::new(shadow))
+}
+
 fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     // At most so much on the card's own memory, and while it has room; past

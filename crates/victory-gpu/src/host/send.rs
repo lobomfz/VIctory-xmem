@@ -79,7 +79,7 @@ fn pass(host: &Host) -> Option<&'static Pass> {
 }
 
 /// Memory a submission's sends come from, mapped.
-pub(super) struct Memory {
+pub(crate) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
@@ -282,7 +282,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 /// what is kept ([`kept`]) goes, and every [`TRIM_EVERY`] what no submission
 /// needed in that time. Those are spare, with no submission, and the ones
 /// they were with have run: dropped here.
-pub(super) fn give_back(memory: Memory) {
+pub(crate) fn give_back(memory: Memory) {
     let mut gone = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -317,15 +317,35 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
-/// bytes), and its pairs (where in the memory, how many).
+/// bytes), compressed FOR8/FOR16 runs unpacked on the GPU, and its pairs
+/// (where in the memory, how many).
 struct Copy {
     runs: Vec<(usize, u64, usize)>,
+    compressed: Vec<CompressedRun>,
     pairs: (u64, u32),
 }
 
+struct CompressedRun {
+    dst_off: u32,
+    bases_off: u32,
+    payload_off: u32,
+    blocks: u32,
+    codec: crate::compression::Codec,
+}
+
+struct PackJob {
+    src_addr: usize,
+    src_len: usize,
+    bases_off: u32,
+    payload_off: u32,
+    prepared: crate::compression::PreparedUpload,
+}
+
 /// Where a submission's bytes are taken to.
-pub(super) struct Own {
+pub(crate) struct Own {
     memory: Memory,
+    #[cfg(test)]
+    upload_bytes: u64,
     copies: Vec<Copy>,
 }
 
@@ -337,16 +357,92 @@ pub(super) fn take(
     host: &Host,
     dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
 ) -> Option<Own> {
+    take_impl(host, dirty, crate::compression::enabled())
+}
+
+#[cfg(test)]
+pub(crate) fn take_with_compression(
+    host: &Host,
+    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    compress: bool,
+) -> Option<Own> {
+    take_impl(host, dirty, compress)
+}
+
+fn take_impl(
+    host: &Host,
+    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    compress: bool,
+) -> Option<Own> {
     let began = crate::clock::Instant::now();
     pass(host)?;
+    let use_compress = compress && crate::compression::decompress_pipelines(host).is_some();
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
+    let mut pack_jobs: Vec<PackJob> = Vec::new();
+    for (shadow, ranges) in dirty {
         let mut runs = Vec::new();
+        let mut compressed = Vec::new();
+        let can_compress_shadow =
+            use_compress && shadow.card_side().is_some() && !shadow.card_data().is_null();
+        let from = shadow.card_data() as usize;
+        let shadow_len = shadow.width() as usize;
         for &(a, b) in ranges.iter().filter(|r| !short(r)) {
+            let prefix = (16 - (a & 15)) & 15;
+            let comp_from = a + prefix;
+            if can_compress_shadow
+                && b <= shadow_len
+                && b >= comp_from + crate::compression::MIN_COMPRESS_BYTES
+            {
+                let aligned_len = ((b - comp_from) / crate::compression::BLOCK_BYTES)
+                    * crate::compression::BLOCK_BYTES;
+                if comp_from + aligned_len <= u32::MAX as usize {
+                    // SAFETY: `[comp_from, comp_from + aligned_len)` lies strictly
+                    // inside the owned dirty staging span for `shadow` taken for
+                    // this submission (`card_dirty`), with no concurrent writer.
+                    let src_slice = unsafe {
+                        std::slice::from_raw_parts((from + comp_from) as *const u8, aligned_len)
+                    };
+                    if let Some(prepared) = crate::compression::analyze_for_upload(src_slice) {
+                        let prefix_aligned = (prefix as u64).next_multiple_of(16);
+                        let tail = b - (comp_from + aligned_len);
+                        let needed = at + prefix_aligned + prepared.total_aligned_bytes();
+                        if needed <= u32::MAX as u64 {
+                            if prefix > 0 {
+                                runs.push((a, at, prefix));
+                                at += prefix_aligned;
+                            }
+                            let bases_off = at as u32;
+                            at += (prepared.bases_bytes as u64).next_multiple_of(16);
+                            let payload_off = at as u32;
+                            at += (prepared.payload_bytes as u64).next_multiple_of(16);
+                            compressed.push(CompressedRun {
+                                dst_off: comp_from as u32,
+                                bases_off,
+                                payload_off,
+                                blocks: prepared.blocks as u32,
+                                codec: prepared.codec,
+                            });
+                            pack_jobs.push(PackJob {
+                                src_addr: from + comp_from,
+                                src_len: aligned_len,
+                                bases_off,
+                                payload_off,
+                                prepared,
+                            });
+                            if tail > 0 {
+                                runs.push((comp_from + aligned_len, at, tail));
+                                at += (tail as u64).next_multiple_of(16);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                crate::compression::record_stats(crate::compression::Codec::Raw, 0, 0);
+            }
             runs.push((a, at, b - a));
             at += ((b - a) as u64).next_multiple_of(16);
         }
@@ -357,6 +453,7 @@ pub(super) fn take(
             .sum();
         copies.push(Copy {
             runs,
+            compressed,
             pairs: (at, words as u32),
         });
         at += (words as u64 * 8).next_multiple_of(16);
@@ -365,6 +462,22 @@ pub(super) fn take(
         return None;
     }
     let memory = memory(host, at)?;
+    for job in &pack_jobs {
+        // SAFETY: `job.src_addr..+job.src_len` lies within the taken dirty range, and
+        // `bases_off`/`payload_off` reserve disjoint regions in `memory.data`.
+        unsafe {
+            let src_slice =
+                std::slice::from_raw_parts(job.src_addr as *const u8, job.src_len);
+            let dst_bases = (memory.data as *mut u8).add(job.bases_off as usize);
+            let dst_payload = (memory.data as *mut u8).add(job.payload_off as usize);
+            crate::compression::pack_into_upload(src_slice, &job.prepared, dst_bases, dst_payload);
+        }
+        crate::compression::record_stats(
+            job.prepared.codec,
+            job.src_len as u64,
+            (job.prepared.bases_bytes + job.prepared.payload_bytes) as u64,
+        );
+    }
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
@@ -414,15 +527,30 @@ pub(super) fn take(
     );
     crate::shadow::copy_all(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own {
+        memory,
+        #[cfg(test)]
+        upload_bytes: at,
+        copies,
+    })
 }
 
 impl Own {
+    #[cfg(test)]
+    pub(crate) fn upload_bytes(&self) -> u64 {
+        self.upload_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compressed_runs(&self) -> usize {
+        self.copies.iter().map(|c| c.compressed.len()).sum()
+    }
+
     /// Records the sends into `list`; the copies start in the common state.
     ///
     /// # Safety
     /// An open list of ours, whose compute state is set anew behind this.
-    pub(super) unsafe fn record(
+    pub(crate) unsafe fn record(
         &self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
@@ -437,7 +565,7 @@ impl Own {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
             }
-            if copy.pairs.1 > 0 && !copy.runs.is_empty() {
+            if !copy.runs.is_empty() && (copy.pairs.1 > 0 || !copy.compressed.is_empty()) {
                 first.push(transition(&shadow.buffer, dest, write));
             }
         }
@@ -445,6 +573,31 @@ impl Own {
         unsafe {
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
+            }
+            if let Some(pipes) = crate::compression::decompress_pipelines(host)
+                && self.copies.iter().any(|c| !c.compressed.is_empty())
+            {
+                let src_gpu = source.GetGPUVirtualAddress();
+                for ((shadow, _), copy) in dirty
+                    .iter()
+                    .zip(&self.copies)
+                    .filter(|(_, c)| !c.compressed.is_empty())
+                {
+                    let dst_gpu = shadow.buffer.GetGPUVirtualAddress();
+                    for run in &copy.compressed {
+                        crate::compression::dispatch_decompress(
+                            list,
+                            pipes,
+                            run.codec,
+                            src_gpu,
+                            dst_gpu,
+                            run.dst_off,
+                            run.bases_off,
+                            run.payload_off,
+                            run.blocks,
+                        );
+                    }
+                }
             }
             if let Some(pass) = pass(host)
                 && self.copies.iter().any(|c| c.pairs.1 > 0)
@@ -474,7 +627,7 @@ impl Own {
     }
 
     /// The memory, to be kept until the submission has run.
-    pub(super) fn memory(self) -> Memory {
+    pub(crate) fn memory(self) -> Memory {
         self.memory
     }
 }
