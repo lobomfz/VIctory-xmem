@@ -198,6 +198,46 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn("old GPU reset", report.text)
             self.assertFalse(any("GPU reset" in line for line in report.highlights))
 
+    def test_shader_failure_does_not_inherit_previous_play_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            run_dir = repo / "local" / "run"
+            run_dir.mkdir(parents=True)
+            old = run_dir / "play-20261207-100000.log"
+            old.write_text("wine: Unhandled exception 0xc0000005\n", encoding="utf-8")
+            current = run_dir / "shaders-20261207-120000.log"
+            current.write_text("error: shader translation failed\n", encoding="utf-8")
+            (run_dir / "last.log").symlink_to(current)
+            report = collect_report(
+                repo, runner=fake_runner, launcher_version="test",
+                in_flatpak=False, os_release_paths=[], home="", user="",
+            )
+            self.assertIn("Unhandled exception", report.text)
+            self.assertIn("old GPU reset", report.text)
+            self.assertEqual(report.highlights, ["error: shader translation failed"])
+
+    def test_last_play_target_wins_over_newer_mtime_play(self) -> None:
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            run_dir = repo / "local" / "run"
+            run_dir.mkdir(parents=True)
+            current = run_dir / "play-20261207-100000.log"
+            current.write_text("error: current run\n", encoding="utf-8")
+            stale = run_dir / "play-20261207-090000.log"
+            stale.write_text("error: previous run\n", encoding="utf-8")
+            os.utime(current, (100, 100))
+            os.utime(stale, (200, 200))
+            (run_dir / "last.log").symlink_to(current)
+            report = collect_report(
+                repo, runner=fake_runner, launcher_version="test",
+                in_flatpak=False, os_release_paths=[], home="", user="",
+            )
+            self.assertIn("previous run", report.text)
+            self.assertIn("error: current run", report.highlights)
+            self.assertNotIn("error: previous run", report.highlights)
+            self.assertTrue(any("GPU reset begin" in x for x in report.highlights))
+
     def test_issue_title_prefers_specific_error_to_play_exit(self) -> None:
         from victory_launcher.core.diagnostics import DiagnosticReport
 

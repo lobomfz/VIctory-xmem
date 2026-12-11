@@ -229,6 +229,8 @@ def collect_report(
     # --- Highlights from the logs (gathered first, written at the top) ---
     log_texts: list[tuple[str, str]] = []
     newest_play: Path | None = None
+    session_play: Path | None = None
+    prior_play_section: str | None = None
     if repo is not None:
         run_dir = repo / "local" / "run"
         last = run_dir / "last.log"
@@ -241,9 +243,19 @@ def collect_report(
             log_texts.append((f"local/run/last.log → {last_target.name if last_target else '?'}",
                               tail_file(last, LAST_LOG_TAIL_BYTES)))
         newest_play = next((p for p in recent_logs(run_dir) if p.name.startswith("play-")), None)
+        # last.log identifies the selected invocation, even if another log
+        # has a later modification time. Keep older play output for context
+        # without attributing its errors to shader/warm or another play run.
+        if last_target is not None:
+            if last_target.name.startswith("play-"):
+                session_play = last_target
+        elif not last.exists():
+            session_play = newest_play
         if newest_play is not None and newest_play != last_target:
-            log_texts.append((f"local/run/{newest_play.name} (newest play log)",
-                              tail_file(newest_play, OTHER_LOG_TAIL_BYTES)))
+            name = f"local/run/{newest_play.name} (newest play log)"
+            log_texts.append((name, tail_file(newest_play, OTHER_LOG_TAIL_BYTES)))
+            if session_play != newest_play:
+                prior_play_section = name
     if live_log.strip():
         log_texts.append(("Launcher live output", live_log[-OTHER_LOG_TAIL_BYTES:]))
 
@@ -253,13 +265,14 @@ def collect_report(
                           "grep -iE 'amdgpu|drm|gpu|ring|oom|segfault' | tail -n 150")),
     )
     highlight_src: list[str] = []
-    for _name, text in log_texts:
-        highlight_src.extend(text.splitlines())
+    for name, text in log_texts:
+        if name != prior_play_section:
+            highlight_src.extend(text.splitlines())
     # The play filename uses the host's local time, as does journalctl --since.
     # Preserve the full boot journal below, but only highlight current-session errors.
-    if newest_play is not None:
+    if session_play is not None:
         try:
-            start = _dt.datetime.strptime(newest_play.name, "play-%Y%m%d-%H%M%S.log")
+            start = _dt.datetime.strptime(session_play.name, "play-%Y%m%d-%H%M%S.log")
         except ValueError:
             pass
         else:
