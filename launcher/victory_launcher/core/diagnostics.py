@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime as _dt
 import os
 import re
+import stat
 import urllib.parse
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -148,12 +149,19 @@ def _os_release(paths: Sequence[Path]) -> tuple[str, str]:
 
 def recent_logs(run_dir: Path, limit: int = 12) -> list[Path]:
     """Newest `*.log` files in `local/run/` (symlinks such as last.log excluded)."""
+    logs: list[tuple[float, Path]] = []
     try:
-        logs = [p for p in run_dir.glob("*.log") if p.is_file() and not p.is_symlink()]
+        for path in run_dir.glob("*.log"):
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                logs.append((info.st_mtime, path))
     except OSError:
-        return []
-    logs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return logs[:limit]
+        pass
+    logs.sort(key=lambda entry: entry[0], reverse=True)
+    return [path for _, path in logs[:limit]]
 
 
 def report_filename(now: _dt.datetime | None = None) -> str:
@@ -330,7 +338,13 @@ def collect_report(
     if repo is not None:
         listing = []
         for p in recent_logs(repo / "local" / "run"):
-            st = p.stat()
+            try:
+                st = p.lstat()
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError("not a regular log file")
+            except OSError:
+                listing.append(f"{p.name} (unavailable)")
+                continue
             when = _dt.datetime.fromtimestamp(st.st_mtime, _dt.timezone.utc).strftime("%Y-%m-%d %H:%M")
             listing.append(f"{when} UTC  {st.st_size:>12,} B  {p.name}")
         parts.append(_section("Logs in local/run", "\n".join(listing) or "(none yet)"))
