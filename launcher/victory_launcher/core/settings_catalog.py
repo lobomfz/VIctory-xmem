@@ -139,7 +139,7 @@ _CURATED: dict[str, SettingMeta] = {
         group="Essential",
         summary=(
             "Applies a balanced bundle of graphics, shadow, and draw-distance settings from presets/*.conf. "
-            "Individual settings you pick below override the preset."
+            "Picking a named preset resets those settings; editing any of them switches to Custom and keeps your overrides."
         ),
         default_label="Default (Game's native console settings)",
         choice_labels={
@@ -148,6 +148,7 @@ _CURATED: dict[str, SettingMeta] = {
             "medium": "Medium — Balanced visuals, full textures, RT off (12–16 GB GPUs)",
             "high": "High — Crisp shadows & detail, FSR Quality, RT off (16 GB+ GPUs)",
             "ultra": "Ultra — Full console detail + ray tracing on, FSR Balanced (16–20 GB+)",
+            "custom": "Custom — Your own materialized preset & individual overrides",
         },
         impacts=("FPS: High", "VRAM: High"),
     ),
@@ -698,11 +699,11 @@ _CURATED: dict[str, SettingMeta] = {
         group="Performance & Memory",
         summary=(
             "Combines ready Direct and Compute GPU submissions into fewer driver calls. Helps significantly on "
-            "RX 7900 XT + 7800X3D, but can severely hurt FPS on Ryzen 5800X3D or AMD RDNA 4 (RX 9000) — turn OFF there."
+            "RX 7900 XT + 7800X3D, but can severely hurt FPS on 6-core CPUs, Ryzen 5800X3D, or AMD RDNA 4 (RX 9000) — turn OFF there."
         ),
-        default_label="Default (On — Best for RDNA 2/3 + 7800X3D)",
+        default_label="Default (On — Best for RDNA 2/3 + 8+ core CPUs)",
         choice_labels={
-            "0": "Off — Recommended for Ryzen 5800X3D & RX 9000 GPUs",
+            "0": "Off — Recommended for ≤6-core CPUs, Ryzen 5800X3D & RX 9000 GPUs",
             "1": "On — Batch Direct & Compute queues together",
         },
         impacts=("FPS: High on some CPUs/GPUs",),
