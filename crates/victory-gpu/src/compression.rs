@@ -780,6 +780,43 @@ mod tests {
             );
             rb.Unmap(0, None);
         }
+        // Reuse the same destination with new bytes, then force raw fallback.
+        // Full readback proves old generations and adjacent ranges are not reused.
+        for (next, expected_runs) in [
+            (make_pattern(for8_body.len(), 251, 0x1234_5678), 1),
+            (make_random(for8_body.len(), 0x7654_3210_ABCDEF01), 0),
+        ] {
+            expected[16..tail_start].copy_from_slice(&next);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    next.as_ptr(), shadow.card_data().cast_mut().add(16), next.len(),
+                );
+            }
+            let changed = vec![(Arc::clone(&shadow), vec![(16, tail_start)])];
+            let own = crate::host::send::take_with_compression(host, &changed, true)
+                .expect("changed generation send");
+            assert_eq!(own.compressed_runs(), expected_runs);
+            unsafe { own.record(host, &list.list, &changed) };
+            list.close();
+            host.execute(&[&list]);
+            list.reset();
+            crate::host::send::give_back(own.memory());
+            unsafe {
+                rb_list.list.CopyBufferRegion(&rb, 0, &shadow.buffer, 0, TOTAL_BYTES as u64);
+            }
+            rb_list.close();
+            host.execute(&[&rb_list]);
+            rb_list.reset();
+            unsafe {
+                host.device.GetDeviceRemovedReason().unwrap();
+                let mut ptr = std::ptr::null_mut();
+                rb.Map(0, None, Some(&mut ptr)).unwrap();
+                assert!(!ptr.is_null());
+                let actual = std::slice::from_raw_parts(ptr.cast::<u8>(), TOTAL_BYTES);
+                assert_eq!(actual, expected.as_slice(), "changed generation mismatch");
+                rb.Unmap(0, None);
+            }
+        }
         eprintln!("[sgm-test] step done");
     }
 
@@ -824,6 +861,7 @@ mod tests {
 
         let rb8 = make_readback(host, FOR_LOGICAL as u64);
         let rb16 = make_readback(host, FOR_LOGICAL as u64);
+        let rb_ctrl = make_readback(host, CTRL_LOGICAL as u64);
         let list = host.new_list().unwrap();
 
         let run_one = |dirty: &[(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)], compress: bool| -> (u128, u64, usize) {
@@ -851,59 +889,47 @@ mod tests {
         assert!(f16_up < (36 << 20), "FOR16 upload bytes too large: {f16_up}");
         assert_eq!(ctrl_up, CTRL_LOGICAL as u64);
 
-        unsafe {
-            list.list.ResourceBarrier(&[
-                transition(
-                    &sh8.buffer,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                ),
-                transition(
-                    &sh16.buffer,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                ),
-            ]);
-            list.list
-                .CopyBufferRegion(&rb8, 0, &sh8.buffer, 0, FOR_LOGICAL as u64);
-            list.list
-                .CopyBufferRegion(&rb16, 0, &sh16.buffer, 0, FOR_LOGICAL as u64);
-            list.list.ResourceBarrier(&[
-                transition(
-                    &sh8.buffer,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_COMMON,
-                ),
-                transition(
-                    &sh16.buffer,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_COMMON,
-                ),
-            ]);
-        }
-        list.close();
-        host.execute(&[&list]);
-        list.reset();
-        unsafe { host.device.GetDeviceRemovedReason().unwrap() };
-
-        for (rb, expected, tag) in [(&rb8, &for8_src, "FOR8-64MiB"), (&rb16, &for16_src, "FOR16-64MiB")] {
+        let check_outputs = || {
             unsafe {
-                let mut ptr = std::ptr::null_mut();
-                rb.Map(0, None, Some(&mut ptr)).unwrap();
-                let actual = std::slice::from_raw_parts(ptr.cast::<u8>(), FOR_LOGICAL);
-                assert_eq!(actual, expected.as_slice(), "{tag} physical GPU mismatch");
-                rb.Unmap(0, None);
+                list.list.CopyBufferRegion(&rb8, 0, &sh8.buffer, 0, FOR_LOGICAL as u64);
+                list.list.CopyBufferRegion(&rb16, 0, &sh16.buffer, 0, FOR_LOGICAL as u64);
+                list.list.CopyBufferRegion(&rb_ctrl, 0, &sh_ctrl.buffer, 0, CTRL_LOGICAL as u64);
             }
+            list.close();
+            host.execute(&[&list]);
+            list.reset();
+            unsafe { host.device.GetDeviceRemovedReason().unwrap() };
+            for (rb, expected, tag) in [
+                (&rb8, &for8_src, "FOR8-64MiB"),
+                (&rb16, &for16_src, "FOR16-64MiB"),
+                (&rb_ctrl, &ctrl_src, "RAW-16MiB"),
+            ] {
+                unsafe {
+                    let mut ptr = std::ptr::null_mut();
+                    rb.Map(0, None, Some(&mut ptr)).unwrap();
+                    assert!(!ptr.is_null());
+                    let actual = std::slice::from_raw_parts(ptr.cast::<u8>(), expected.len());
+                    assert_eq!(actual, expected.as_slice(), "{tag} physical GPU mismatch");
+                    rb.Unmap(0, None);
+                }
+            }
+        };
+        check_outputs();
+        for (dirty, bytes) in [(&d8, FOR_LOGICAL), (&d16, FOR_LOGICAL), (&d_ctrl, CTRL_LOGICAL)] {
+            let (_, upload, runs) = run_one(dirty, false);
+            assert_eq!(runs, 0);
+            assert_eq!(upload, bytes as u64);
         }
+        check_outputs();
 
         // Also run mixed unaligned prefix + tail + random + SCATTER pairs on physical GPU.
         production_send_path_for8_for16_mixed_tail_and_pairs_bit_exact();
 
         println!(
-            "SGM_COMPRESSION_CENSUS logical_bytes={} for8_phys_bytes={} for16_phys_bytes={} cpu_backing_budget={}",
-            FOR_LOGICAL, f8_up, f16_up, FOR_LOGICAL
+            "SGM_COMPRESSION_UPLOAD logical_bytes={} for8_upload_bytes={} for16_upload_bytes={} raw_control_bytes={}",
+            FOR_LOGICAL, f8_up, f16_up, ctrl_up
         );
-        println!("SGM_COMPRESSION_EXACT exact=1 invalidation_ok=1 budget_ok=1 frag_fallback_ok=1");
+        println!("SGM_COMPRESSION_EXACT exact=1 mixed_ok=1 raw_ok=1 repeat_ok=1");
 
         // 2. Paired 24-block ABBA production benchmark:
         // end-to-end live `send::take_with_compression` + `Own::record` + `host.execute`
