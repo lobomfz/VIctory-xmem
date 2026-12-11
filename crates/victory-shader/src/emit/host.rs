@@ -175,8 +175,8 @@ impl Host {
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `VICTORY_D3D12_DEBUG`: the debug layer, whose messages a
-            // refused pipeline's error then carries.
-            if crate::envs::var_os("VICTORY_D3D12_DEBUG").is_some() {
+            // refused pipeline's error then carries. An explicit `0` disables it.
+            if crate::envs::var_os("VICTORY_D3D12_DEBUG").is_some_and(|v| v != "0") {
                 let mut debug: Option<ID3D12Debug> = None;
                 if D3D12GetDebugInterface(&mut debug).is_ok()
                     && let Some(debug) = debug
