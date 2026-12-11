@@ -376,7 +376,7 @@ fn take_impl(
 ) -> Option<Own> {
     let began = crate::clock::Instant::now();
     pass(host)?;
-    let use_compress = compress && crate::compression::decompress_pipelines(host).is_some();
+    let mut compression_ready = None;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
@@ -386,16 +386,18 @@ fn take_impl(
     for (shadow, ranges) in dirty {
         let mut runs = Vec::new();
         let mut compressed = Vec::new();
-        let can_compress_shadow =
-            use_compress && shadow.card_side().is_some() && !shadow.card_data().is_null();
         let from = shadow.card_data() as usize;
-        let shadow_len = shadow.width() as usize;
+        let can_compress_shadow = compress && from != 0 && shadow.card_side().is_some();
+        let shadow_len = if can_compress_shadow { shadow.width() as usize } else { 0 };
         for &(a, b) in ranges.iter().filter(|r| !short(r)) {
             let prefix = (16 - (a & 15)) & 15;
             let comp_from = a + prefix;
             if can_compress_shadow
                 && b <= shadow_len
                 && b >= comp_from + crate::compression::MIN_COMPRESS_BYTES
+                && *compression_ready.get_or_insert_with(|| {
+                    crate::compression::decompress_pipelines(host).is_some()
+                })
             {
                 let aligned_len = ((b - comp_from) / crate::compression::BLOCK_BYTES)
                     * crate::compression::BLOCK_BYTES;
@@ -574,9 +576,10 @@ impl Own {
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
             }
-            if let Some(pipes) = crate::compression::decompress_pipelines(host)
-                && self.copies.iter().any(|c| !c.compressed.is_empty())
-            {
+            if self.copies.iter().any(|c| !c.compressed.is_empty()) {
+                // A compressed run can only have been planned with live pipelines.
+                let pipes = crate::compression::decompress_pipelines(host)
+                    .expect("planned compression pipelines");
                 let src_gpu = source.GetGPUVirtualAddress();
                 for ((shadow, _), copy) in dirty
                     .iter()
