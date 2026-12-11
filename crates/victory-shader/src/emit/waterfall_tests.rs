@@ -99,6 +99,14 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
 /// hardware GPU and on WARP (each skipped without a device) and returns,
 /// per one that ran, the UAV's 32 dwords.
 pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
+    run_with_wave_requirement(shader, views, None)
+}
+
+pub(super) fn run_with_wave_requirement(
+    shader: &HostShader,
+    views: &[View],
+    required_wave: Option<u32>,
+) -> Vec<(&'static str, Vec<u32>)> {
     let samplers = [D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -123,6 +131,13 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
                 continue;
             }
         };
+        if let Some(required) = required_wave {
+            let (min, max) = host.wave_lane_range().expect("query adapter wave support");
+            if !(min..=max).contains(&required) {
+                eprintln!("{label}: WaveSize({required}) unsupported (adapter {min}..={max}); dispatch skipped");
+                continue;
+            }
+        }
         let (root, pso) = match host.compute_pipeline(shader) {
             Ok(p) => p,
             Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
