@@ -320,15 +320,12 @@ const DECOMPRESS_FOR8_CS: &str = r#"
 cbuffer Args : register(b0) { uint dst_off; uint bases_off; uint payload_off; uint blocks; };
 ByteAddressBuffer src : register(t0);
 RWByteAddressBuffer dst : register(u0);
-groupshared uint g_base;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint tid : SV_GroupIndex, uint3 gid : SV_GroupID) {
     uint block = gid.x;
     if (block >= blocks) return;
-    if (tid == 0u) g_base = src.Load(bases_off + block * 4u);
-    GroupMemoryBarrierWithGroupSync();
-    uint base = g_base;
+    uint base = src.Load(bases_off + block * 4u);
     uint p = src.Load(payload_off + block * 256u + tid * 4u);
     uint4 vals = uint4(
         base + (p & 0xFFu),
@@ -345,15 +342,12 @@ const DECOMPRESS_FOR16_CS: &str = r#"
 cbuffer Args : register(b0) { uint dst_off; uint bases_off; uint payload_off; uint blocks; };
 ByteAddressBuffer src : register(t0);
 RWByteAddressBuffer dst : register(u0);
-groupshared uint g_base;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint tid : SV_GroupIndex, uint3 gid : SV_GroupID) {
     uint block = gid.x;
     if (block >= blocks) return;
-    if (tid == 0u) g_base = src.Load(bases_off + block * 4u);
-    GroupMemoryBarrierWithGroupSync();
-    uint base = g_base;
+    uint base = src.Load(bases_off + block * 4u);
     uint2 p = src.Load2(payload_off + block * 512u + tid * 8u);
     uint4 vals = uint4(
         base + (p.x & 0xFFFFu),
@@ -750,35 +744,34 @@ mod tests {
             raw_bytes
         );
 
+        eprintln!("[sgm-test] step own.record");
         let list = host.new_list().unwrap();
         unsafe { own.record(host, &list.list, &dirty) };
+        eprintln!("[sgm-test] step list.close");
         list.close();
+        eprintln!("[sgm-test] step host.execute");
         host.execute(&[&list]);
+        list.reset();
+        eprintln!("[sgm-test] step give_back");
         crate::host::send::give_back(own.memory());
 
+        eprintln!("[sgm-test] step rb_list.execute");
         let rb_list = host.new_list().unwrap();
         unsafe {
-            rb_list.list.ResourceBarrier(&[transition(
-                &shadow.buffer,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
             rb_list
                 .list
                 .CopyBufferRegion(&rb, 0, &shadow.buffer, 0, TOTAL_BYTES as u64);
-            rb_list.list.ResourceBarrier(&[transition(
-                &shadow.buffer,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
         }
         rb_list.close();
         host.execute(&[&rb_list]);
+        rb_list.reset();
         unsafe { host.device.GetDeviceRemovedReason().unwrap() };
 
+        eprintln!("[sgm-test] step rb.Map");
         unsafe {
             let mut ptr = std::ptr::null_mut();
             rb.Map(0, None, Some(&mut ptr)).unwrap();
+            assert!(!ptr.is_null());
             let actual = std::slice::from_raw_parts(ptr.cast::<u8>(), TOTAL_BYTES);
             assert_eq!(
                 actual,
@@ -787,6 +780,7 @@ mod tests {
             );
             rb.Unmap(0, None);
         }
+        eprintln!("[sgm-test] step done");
     }
 
     #[ignore]

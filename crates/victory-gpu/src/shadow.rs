@@ -1978,7 +1978,7 @@ pub(crate) fn test_two_sided(len: u64) -> Option<Arc<Shadow>> {
         touched: Default::default(),
         me: Default::default(),
         size,
-        on_card: true,
+        on_card: false,
     });
     Some(Arc::new(shadow))
 }
