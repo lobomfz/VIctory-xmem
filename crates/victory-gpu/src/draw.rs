@@ -778,6 +778,94 @@ impl Sent {
     }
 }
 
+/// A batch of expanded mesh draws (`crate::mesh_expansion`).
+/// Their compute passes are recorded on two side lists.
+/// Those lists run before the draws.
+/// It also tracks the state of the shared buffer on each list.
+pub(crate) struct MeshWindow {
+    at: usize,
+    scratch: std::sync::Arc<crate::mesh_expansion::Scratch>,
+    args: HostList,
+    expand: HostList,
+    expand_states: crate::mesh_expansion::States,
+    draw_states: crate::mesh_expansion::States,
+    /// The number of draws in the window.
+    next: u32,
+    /// The binding caches of the expansion list (see `State::swap_side`).
+    side: SideCache,
+}
+
+// SAFETY: D3D12 objects are free-threaded. Only the thread that records
+// the title list records the window.
+unsafe impl Send for MeshWindow {}
+
+/// A closed window: its two side lists (arguments, expansion) and where
+/// they go in the title list (`crate::list`).
+pub(crate) struct DoneWindow(pub(crate) usize, pub(crate) [HostList; 2]);
+
+// SAFETY: same as `MeshWindow`. The lists are closed and only the title
+// list's recording thread takes them.
+unsafe impl Send for DoneWindow {}
+
+/// Binding caches for a side list (the window's expansion list).
+/// They are swapped into the state while we record on that list.
+#[derive(Default)]
+struct SideCache {
+    host_pipeline: usize,
+    host_roots: [usize; 2],
+    host_heaps: [usize; 2],
+    sent: Sent,
+    settled: (u64, usize, u32),
+    card_synced: u8,
+    builder_written: Vec<(u64, u64)>,
+    builder_last_pipeline: usize,
+    builder_unknown: bool,
+}
+
+impl MeshWindow {
+    /// Opens a window whose side lists go at part `at` of the title list.
+    /// Takes a buffer from the ring and two fresh lists.
+    /// Records the reset of the allocation counter on the arguments list.
+    fn open(list: &HostList, at: usize) -> Option<MeshWindow> {
+        use crate::mesh_expansion as me;
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS as UAV;
+        let scratch = me::take_scratch(list)?;
+        let args = crate::list::side_list()?;
+        let expand = crate::list::side_list()?;
+        for l in [&args, &expand] {
+            l.keep(&scratch.records);
+            l.keep(&scratch.args);
+        }
+        let mut args_states = me::States::default();
+        args_states.want(&args, &scratch, UAV, UAV, false);
+        if !me::args_pass_for(&args, &scratch, None, Ok(0), 0, 0) {
+            return None;
+        }
+        args_states.want(&args, &scratch, UAV, UAV, true);
+        Some(MeshWindow {
+            at,
+            scratch,
+            args,
+            expand,
+            expand_states: me::States::default(),
+            draw_states: me::States::default(),
+            next: 0,
+            side: SideCache::default(),
+        })
+    }
+
+    /// Closes the side lists and returns them with their place.
+    /// Closing leaves the buffers in the common state.
+    fn close(self) -> DoneWindow {
+        self.args.close();
+        self.expand.close();
+        DoneWindow(self.at, [self.args, self.expand])
+    }
+}
+
+/// Windows opened, and draws recorded in them, since the last frame line.
+pub(crate) static MESH_WINDOWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -820,6 +908,18 @@ pub(crate) struct State {
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
+    /// The open window of expanded mesh draws (`crate::mesh_expansion`).
+    mesh_window: Option<MeshWindow>,
+    /// Where the next window's side lists go in the title list.
+    /// Set when the title list is cut for a window (`crate::list`).
+    /// Cleared when something is recorded that could write what the
+    /// window's passes read.
+    mesh_at: Option<usize>,
+    /// Closed windows that `crate::list` has not placed yet.
+    mesh_done: Vec<DoneWindow>,
+    /// The buffer used by draws expanded without a window, and its state
+    /// on this host list.
+    mesh_inline: Option<(std::sync::Arc<crate::mesh_expansion::Scratch>, crate::mesh_expansion::States)>,
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
@@ -2514,6 +2614,28 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_from(list, p, compute, compute)
+    }
+
+    /// A root SRV or CBV of ours (`param`) at `gpu`.
+    fn root_view_at(&mut self, list: &HostList, compute: bool, param: u32, gpu: u64, srv: bool) {
+        // SAFETY: the list is open and the pipeline's root signature is set.
+        // The address is in live memory.
+        unsafe { self.sent.set(list, compute, param, if srv { Arg::Srv } else { Arg::Cbv }, gpu) }
+    }
+
+    /// A root UAV of ours (`param`) at `gpu`.
+    fn root_uav_at(&mut self, list: &HostList, compute: bool, param: u32, gpu: u64) {
+        // SAFETY: as in `root_view_at`.
+        unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) }
+    }
+
+    /// Like [`Self::bind`], but the title side and the host side can differ.
+    /// `title_compute` picks which title state to read (compute or graphics).
+    /// `compute` picks which host side the pipeline binds to.
+    /// The mesh expansion needs this: it runs the title's mesh draw state as
+    /// a host compute pass.
+    fn bind_from(&mut self, list: &HostList, p: &HostPipeline, compute: bool, title_compute: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             list.gpuvm
@@ -2523,9 +2645,9 @@ impl State {
         }
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
-        self.early_textures(list, p, compute);
+        self.early_textures(list, p, title_compute);
         if crate::host::walls_trace() {
-            self.walls_census(p, compute);
+            self.walls_census(p, title_compute);
         }
         let canon = crate::records::canon();
         crate::records::ensure_heap_copy();
@@ -2568,7 +2690,7 @@ impl State {
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
-        let tested = if !compute && self.depth_state == DEPTH_READ {
+        let tested = if !title_compute && self.depth_state == DEPTH_READ {
             self.depth
         } else {
             0
@@ -2605,12 +2727,12 @@ impl State {
             let t = stage.translated();
             STORES.set(t.stores);
             WRITE_PAGES.set(stage.page_param.is_some());
-            let made = self.record_tables(list, canon, &t.tables, compute);
+            let made = self.record_tables(list, canon, &t.tables, title_compute);
             WRITE_PAGES.set(false);
             #[cfg(feature = "diagnostics")]
             {
-                self.rec_trace(&stage.shader.hash, &t.tables, compute, canon);
-                self.rec_audit(&stage.shader.hash, &t.tables, compute);
+                self.rec_trace(&stage.shader.hash, &t.tables, title_compute, canon);
+                self.rec_audit(&stage.shader.hash, &t.tables, title_compute);
             }
             if let Some(param) = stage.page_param {
                 // SAFETY: an open list with compute root signature set.
@@ -2629,6 +2751,7 @@ impl State {
                 self.ambient_tables.extend(made.iter().copied());
             }
             if compute
+                && title_compute
                 && stage.shader.ambient == Some(crate::ambient::Role::ScreenHits)
                 && let Some(miss) = self.reflection_miss.take()
                 && self.reflect_before_hits(list, t, &miss)
@@ -2664,7 +2787,7 @@ impl State {
                 };
                 #[cfg(feature = "diagnostics")]
                 let readying = crate::clock::Instant::now();
-                let ready = self.memory_ready(list, t, compute, use_);
+                let ready = self.memory_ready(list, t, title_compute, use_);
                 #[cfg(feature = "diagnostics")]
                 BURST_PARTS[1].fetch_add(readying.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 let want_sync = if compute { 1 } else { 2 };
@@ -2726,7 +2849,7 @@ impl State {
                                 }
                                 self.root_word(
                                     list,
-                                    compute,
+                                    title_compute,
                                     kind == USER_ROOT_ADDRESS,
                                     u.slot,
                                     has_uav,
@@ -2734,7 +2857,7 @@ impl State {
                                     check_want,
                                 )
                             } else {
-                                self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
+                                self.host_word(title_compute, kind, u.slot, u.dword, memory.as_ref())
                             };
                         continue;
                     }
@@ -2743,7 +2866,7 @@ impl State {
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                        None => self.user_value(title_compute, u.slot, u.root, u.dword),
                     };
                 }
                 if let Some(fields) = stage.shader.material_fields
@@ -2813,12 +2936,12 @@ impl State {
                         // if none was built). (Port of VIctory-NVIDIA PR #3706.)
                         let source = t.ray_queries.tlas_srvs.iter().find(|&&(s, _, _)| s == slot);
                         let console_va =
-                            source.map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                            source.map_or(0, |&(_, table, dword)| self.view_address(title_compute, table, dword));
                         // (Diagnostics, logged once per missed address: the
                         // program, and the descriptor the address came from.)
                         let describe = || {
                             let view = source.and_then(|&(_, table, dword)| {
-                                match self.roots_ref(compute).get(usize::from(table)) {
+                                match self.roots_ref(title_compute).get(usize::from(table)) {
                                     Some(&Root::Table(at)) => crate::descriptor::view(at + u64::from(dword) * 4),
                                     _ => None,
                                 }
@@ -2850,7 +2973,7 @@ impl State {
                         continue;
                     }
                     let tabled = srv;
-                    let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+                    let Some(&Root::View(address)) = self.roots_ref(title_compute).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
@@ -2872,7 +2995,7 @@ impl State {
                     };
                     if biased {
                         gpu -= u64::from(self.host_word(
-                            compute,
+                            title_compute,
                             victory_shader::emit::USER_VIEW_BIAS,
                             slot,
                             0,
@@ -2906,7 +3029,7 @@ impl State {
                     }
                     continue;
                 }
-                let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                let address = match self.roots_ref(title_compute).get(usize::from(slot)) {
                     Some(&Root::View(address)) => Some(address),
                     _ => {
                         once!(
@@ -2921,7 +3044,7 @@ impl State {
                 }
             }
             if writes {
-                self.root_writes(list, t, compute);
+                self.root_writes(list, t, title_compute);
             }
         }
         // Depth textures it writes through unordered access: their colour
@@ -5533,6 +5656,7 @@ impl State {
     fn dispatch_now(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
+        self.end_mesh_window();
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -6329,6 +6453,28 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.mesh_draw.is_some()
+            && let p = self.quad_pipeline(p)
+            && let Some(m) = &p.mesh_draw
+        {
+            // Do this before the expansion pass. The check in `prepare_for`
+            // comes after it.
+            #[cfg(feature = "diagnostics")]
+            if crate::pipeline::is_skipped(self.pipeline as This) {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::pipeline::note_drop(self.pipeline as This);
+                return;
+            }
+            if self.draw_expanded(list, p, m, Ok(x)) {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -6375,6 +6521,281 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// A mesh draw on a host without mesh shaders (`crate::mesh_expansion`).
+    /// `work` is `Ok(groups)` for a direct draw, or `Err(address)` of the
+    /// title's indirect record.
+    /// The passes go into the open window. If none is open, a window opens
+    /// where the title list was cut for it ([`State::mesh_at`]). Without a
+    /// cut, everything is recorded on the title list before the draw.
+    /// The expansion pass uses the mesh stage's bindings, the draw uses the
+    /// pixel stage's. Returns false if nothing was drawn.
+    fn draw_expanded(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        m: &crate::pipeline::host::MeshDraw,
+        work: Result<u32, u64>,
+    ) -> bool {
+        use crate::mesh_expansion as me;
+        if work == Ok(0) {
+            return true;
+        }
+        if self.mesh_window.is_none()
+            && let Some(at) = self.mesh_at
+        {
+            self.mesh_window = MeshWindow::open(list, at);
+            if self.mesh_window.is_some() {
+                MESH_WINDOWS[0].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let ran = match self.mesh_window.take() {
+            Some(mut w) => {
+                let ran = self.expand_in_window(list, &mut w, p, m, work);
+                if ran {
+                    MESH_WINDOWS[1].fetch_add(1, Ordering::Relaxed);
+                }
+                // Close the window when it is full, or when this draw ended
+                // it (`end_mesh_window` cleared `mesh_at`).
+                if w.next >= me::window_draws() || self.mesh_at.is_none() {
+                    self.mesh_done.push(w.close());
+                    self.mesh_at = None;
+                } else {
+                    self.mesh_window = Some(w);
+                }
+                ran
+            }
+            None => self.expand_inline(list, p, m, work),
+        };
+        if ran {
+            match work {
+                Ok(groups) => {
+                    me::DIRECT.fetch_add(1, Ordering::Relaxed);
+                    me::GROUPS.fetch_add(u64::from(groups), Ordering::Relaxed);
+                }
+                Err(_) => {
+                    me::INDIRECT.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| tracing::info!(pipeline = %p.name, ?work, "first expanded mesh draw"));
+            self.drew(list, Some(p));
+        }
+        ran
+    }
+
+    /// Records the draw of `slot`, using the arguments the arguments pass
+    /// wrote. The vertex shader finds its records through the slot's header.
+    fn expanded_draw(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        m: &crate::pipeline::host::MeshDraw,
+        scratch: &crate::mesh_expansion::Scratch,
+        slot: u32,
+    ) -> bool {
+        use crate::mesh_expansion as me;
+        let Some(draw) = host_signature(0, 16) else {
+            return false;
+        };
+        if !self.prepare_for(list, false, true) {
+            return false;
+        }
+        // `m.srv` belongs to `p`. A quad or sample mask variant made after
+        // `p` was picked may use other root parameters.
+        if self.host_pipeline != p.pso.as_raw() as usize {
+            once!("an expanded mesh draw bound another variant of its pipeline: dropped");
+            return false;
+        }
+        self.root_view_at(list, false, m.srv, me::header(scratch, slot), true);
+        me::begin_marker(list, c"mesh-expand-draw");
+        // SAFETY: the list is open, the draw is bound, and the records and
+        // arguments are readable.
+        unsafe {
+            let l = &list.list;
+            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            l.ExecuteIndirect(&draw, 1, &scratch.args, me::dispatch_at(slot) + 16, None::<&ID3D12Resource>, 0);
+        }
+        me::end_marker(list);
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        true
+    }
+
+    /// Records the expansion pass of `slot` on `on`.
+    /// The state must hold `on`'s binding caches. The arguments must be
+    /// written and the records writable.
+    fn expansion_pass(
+        &mut self,
+        on: &HostList,
+        m: &crate::pipeline::host::MeshDraw,
+        scratch: &crate::mesh_expansion::Scratch,
+        slot: u32,
+    ) -> bool {
+        use crate::mesh_expansion as me;
+        let Some(dispatch) = host_signature(2, 12) else {
+            return false;
+        };
+        if !self.bind_from(on, &m.expansion, true, false) {
+            return false;
+        }
+        self.root_uav_at(on, true, m.uav, me::header(scratch, slot));
+        me::begin_marker(on, c"mesh-expand-cs");
+        // SAFETY: the list is open and the expansion pass is bound. The
+        // arguments keep the records inside the buffer.
+        unsafe {
+            on.list
+                .ExecuteIndirect(&dispatch, 1, &scratch.args, me::dispatch_at(slot), None::<&ID3D12Resource>, 0)
+        };
+        me::end_marker(on);
+        true
+    }
+
+    /// Adds one draw to window `w`.
+    /// The arguments pass goes on the arguments list, the expansion pass on
+    /// the expansion list, and the draw on the title list.
+    fn expand_in_window(
+        &mut self,
+        list: &HostList,
+        w: &mut MeshWindow,
+        p: &HostPipeline,
+        m: &crate::pipeline::host::MeshDraw,
+        work: Result<u32, u64>,
+    ) -> bool {
+        use crate::mesh_expansion as me;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT as ARGS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE as READ,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS as UAV,
+        };
+        let slot = w.next;
+        let scratch = w.scratch.clone();
+        me::begin_marker(&w.args, c"mesh-expand-args");
+        let passed = me::args_pass_for(&w.args, &scratch, Some(slot), work, m.group_vertices, m.group_bytes);
+        me::end_marker(&w.args);
+        if !passed {
+            return false;
+        }
+        w.next += 1;
+        if w.next == 1 {
+            w.expand_states.want(&w.expand, &scratch, UAV, ARGS, false);
+        }
+        self.swap_side(&mut w.side);
+        let expanded = self.expansion_pass(&w.expand, m, &scratch, slot);
+        self.swap_side(&mut w.side);
+        if !expanded {
+            return false;
+        }
+        w.draw_states.want(list, &scratch, READ, ARGS, false);
+        self.expanded_draw(list, p, m, &scratch, slot)
+    }
+
+    /// Expands one draw on the title list alone (no window).
+    /// Order: arguments pass, barrier, expansion pass, barrier, draw.
+    fn expand_inline(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        m: &crate::pipeline::host::MeshDraw,
+        work: Result<u32, u64>,
+    ) -> bool {
+        use crate::mesh_expansion as me;
+        /// Detects a new host list, or this one after a reset.
+        const INLINE_USE: usize = usize::MAX - 0x6d65;
+        if list.first_use(INLINE_USE) {
+            self.mesh_inline = None;
+        }
+        if self.mesh_inline.is_none() {
+            self.mesh_inline = me::take_scratch(list).map(|s| (s, me::States::default()));
+        }
+        let Some((scratch, mut states)) = self.mesh_inline.take() else {
+            return false;
+        };
+        let ran = self.expand_inline_with(list, p, m, work, &scratch, &mut states);
+        self.mesh_inline = Some((scratch, states));
+        ran
+    }
+
+    fn expand_inline_with(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        m: &crate::pipeline::host::MeshDraw,
+        work: Result<u32, u64>,
+        scratch: &crate::mesh_expansion::Scratch,
+        states: &mut crate::mesh_expansion::States,
+    ) -> bool {
+        use crate::mesh_expansion as me;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT as ARGS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE as READ,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS as UAV,
+        };
+        let scratch = &*scratch;
+        states.want(list, scratch, UAV, UAV, true);
+        me::begin_marker(list, c"mesh-expand-args");
+        let passed = me::args_pass_for(list, &scratch, None, Ok(0), 0, 0) && {
+            states.want(list, &scratch, UAV, UAV, true);
+            me::args_pass_for(list, &scratch, Some(0), work, m.group_vertices, m.group_bytes)
+        };
+        me::end_marker(list);
+        // The arguments pass bound its own compute pipeline.
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        if !passed {
+            return false;
+        }
+        states.want(list, &scratch, UAV, ARGS, true);
+        if !self.expansion_pass(list, m, &scratch, 0) {
+            return false;
+        }
+        states.want(list, &scratch, READ, ARGS, false);
+        self.expanded_draw(list, p, m, &scratch, 0)
+    }
+
+    /// Swaps the binding caches of the title's list with `side`'s.
+    fn swap_side(&mut self, side: &mut SideCache) {
+        std::mem::swap(&mut self.host_pipeline, &mut side.host_pipeline);
+        std::mem::swap(&mut self.host_roots, &mut side.host_roots);
+        std::mem::swap(&mut self.host_heaps, &mut side.host_heaps);
+        std::mem::swap(&mut self.sent, &mut side.sent);
+        std::mem::swap(&mut self.settled, &mut side.settled);
+        std::mem::swap(&mut self.card_synced, &mut side.card_synced);
+        std::mem::swap(&mut self.builder_written, &mut side.builder_written);
+        std::mem::swap(&mut self.builder_last_pipeline, &mut side.builder_last_pipeline);
+        std::mem::swap(&mut self.builder_unknown, &mut side.builder_unknown);
+    }
+
+    /// Whether the next mesh draw would open a window.
+    /// True when its pipeline is expanded and no window is open or placed.
+    /// `crate::list` then cuts the title list first.
+    pub(crate) fn wants_mesh_window(&self) -> bool {
+        self.mesh_window.is_none()
+            && self.mesh_at.is_none()
+            && crate::mesh_expansion::window_draws() > 1
+            && crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.mesh_draw.is_some())
+    }
+
+    /// The title list was cut for a window. Its side lists go at `at`.
+    pub(crate) fn place_mesh_window(&mut self, at: usize) {
+        self.mesh_at = Some(at);
+    }
+
+    /// Closes the open window.
+    /// Called when something may write what the window's passes read, or
+    /// when the list ends. The next window needs a new cut.
+    pub(crate) fn end_mesh_window(&mut self) {
+        self.mesh_at = None;
+        if let Some(w) = self.mesh_window.take() {
+            self.mesh_done.push(w.close());
+        }
+    }
+
+    /// Returns the windows closed since the last call.
+    pub(crate) fn take_mesh_done(&mut self) -> Vec<DoneWindow> {
+        std::mem::take(&mut self.mesh_done)
     }
 
     /// The walls trace (`crate::host::walls_trace`): one log line per
@@ -6725,6 +7146,7 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.end_mesh_window();
         match &mut self.batch {
             Some(batch) => batch.wrote |= crate::waits::COMPUTE,
             batch => *batch = None,
@@ -6744,6 +7166,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.follow(list, false, "after");
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+            self.end_mesh_window();
             match &mut self.batch {
                 Some(batch) => batch.wrote |= crate::waits::DRAWS,
                 batch => *batch = None,
@@ -6823,6 +7246,7 @@ impl State {
     /// If the copy ran on our compute copy shader (`clobbered_compute`), force
     /// the next draw/dispatch to rebind its host pipeline and compute root state.
     pub(crate) fn copied(&mut self, clobbered_compute: bool) {
+        self.end_mesh_window();
         self.window = None;
         self.clear_builder_hazards(0);
         if self.batch.take().is_some() {
@@ -6836,6 +7260,7 @@ impl State {
     }
 
     pub(crate) fn synced(&mut self, stages: u8) {
+        self.end_mesh_window();
         if stages & crate::waits::COMPUTE != 0 {
             self.clear_builder_hazards(2);
         }
@@ -6850,6 +7275,7 @@ impl State {
     /// final ([`crate::waits::Asked::finals`]).
     pub(crate) fn group_synced(&mut self, stages: u8, writes: u8, finals: bool) {
         use crate::indirect::batch;
+        self.end_mesh_window();
         if writes & crate::waits::COMPUTE != 0 {
             self.clear_builder_hazards(2);
         }
@@ -7111,6 +7537,29 @@ impl State {
             },
             None => None,
         };
+        if kind == MESH
+            && p.mesh_draw.is_some()
+            && let p = self.quad_pipeline(p)
+            && let Some(m) = &p.mesh_draw
+        {
+            if max != 1 || counter.is_some() || stride < 12 || !args.offset(arguments).is_multiple_of(4) {
+                why("expanded mesh: only one 4-byte aligned record without a count runs");
+                return false;
+            }
+            if args.in_place() {
+                in_place_indirect(arguments, kind);
+            }
+            args.refresh(list, arguments, len);
+            list.keep(&args.buffer);
+            self.window = None;
+            let source = args.gpu(arguments);
+            if !self.draw_expanded(list, p, m, Err(source)) {
+                why("expanded mesh draw not recorded");
+                return false;
+            }
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()

@@ -1097,6 +1097,23 @@ fn create() -> windows::core::Result<Host> {
                 amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64,
             );
         }
+        // Barycentrics for pixel shaders (`SV_Barycentrics`; vkd3d-proton reports
+        // VK_KHR_fragment_shader_barycentric here, which RADV on RDNA1 lacks,
+        // and refuses every pipeline whose pixel shader reads them).
+        // `VICTORY_PASSED_BARY=1`: pixel shaders read them from what the
+        // vertex stage passes instead (`victory_shader::emit::barycentric_gs`).
+        {
+            let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            let supported = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+                .is_ok()
+                && o3.BarycentricsSupported.as_bool();
+            let passed = std::env::var_os("VICTORY_PASSED_BARY").is_some_and(|v| v == "1");
+            if passed || !supported {
+                tracing::info!(supported, passed, "host barycentrics (VICTORY_PASSED_BARY=1: passed by the vertex stage)");
+            }
+            victory_shader::emit::set_passed_barycentrics(passed);
+        }
         // The console's ray-tracing node test by the card's own instruction,
         // over title memory where the title has it: with the structures in
         // place, on a card and a driver that have it (`VICTORY_BVH_HARDWARE=0`:
@@ -1589,6 +1606,9 @@ pub(crate) struct HostList {
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many places of records of this recording are taken in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
+    /// The states this list's draws left the expansion buffers in
+    /// ([`HostList::mesh_left`]).
+    mesh_left: Mutex<Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>>,
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
@@ -4865,6 +4885,7 @@ impl Host {
                 card_budget_initialized: std::sync::atomic::AtomicBool::new(false),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
+                mesh_left: Mutex::default(),
                 coming: Mutex::default(),
                 arena_uses: Default::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
@@ -6073,6 +6094,7 @@ impl HostList {
             self.indirect_common(&scratch);
         }
         self.batches_common();
+        self.mesh_common();
         self.card_budget_out();
         self.take_coming();
         #[cfg(feature = "diagnostics")]
@@ -7482,6 +7504,33 @@ impl HostList {
 
     /// Before the list closes: the scratch buffers of the batched clamps go
     /// back to the common state, where the next recording expects them.
+    /// Notes the states the mesh expansion buffers are left in.
+    /// At close, the list moves them back to the common state, which is
+    /// what the next list expects.
+    pub(crate) fn mesh_left(&self, left: [(ID3D12Resource, D3D12_RESOURCE_STATES); 2]) {
+        let mut all = self.mesh_left.lock().unwrap_or_else(|e| e.into_inner());
+        for (buffer, state) in left {
+            match all.iter_mut().find(|(b, _)| b.as_raw() == buffer.as_raw()) {
+                Some(entry) => entry.1 = state,
+                None => all.push((buffer, state)),
+            }
+        }
+    }
+
+    fn mesh_common(&self) {
+        let left = std::mem::take(&mut *self.mesh_left.lock().unwrap_or_else(|e| e.into_inner()));
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = left
+            .iter()
+            .filter(|(_, state)| *state != D3D12_RESOURCE_STATE_COMMON)
+            .map(|(b, state)| transition(b, *state, D3D12_RESOURCE_STATE_COMMON))
+            .collect();
+        if !barriers.is_empty() {
+            // SAFETY: the list is open. The buffers are alive and in the
+            // noted states.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
+    }
+
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let used = std::mem::take(&mut args.1).div_ceil(BATCH_SLOTS) as usize;
@@ -9218,6 +9267,21 @@ impl Meter {
                     "no group"
                 }
             );
+            {
+                let [direct, indirect, groups, too_big] =
+                    crate::mesh_expansion::take_counts().map(|n| n as f64 / frames);
+                let [windows, windowed] = crate::draw::MESH_WINDOWS
+                    .each_ref()
+                    .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+                if direct + indirect + too_big > 0.0 {
+                    tracing::info!(
+                        "expanded mesh draws per frame (no host mesh shaders): {direct:.0} direct, {indirect:.0} indirect, \
+                         {groups:.0} direct groups, {too_big:.1} dropped for want of room (VICTORY_MESH_EXPANSION_MB); \
+                         {windows:.0} windows holding {windowed:.0} of them (VICTORY_MESH_WINDOW), the rest each on its own"
+                    );
+                }
+                crate::mesh_expansion::indirect_line(frames);
+            }
             crate::descriptor::sync_line(frames);
             write_pages::line(frames);
             late_line(frames);
