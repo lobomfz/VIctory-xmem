@@ -134,7 +134,16 @@ pub(crate) fn analyze_for_upload(bytes: &[u8]) -> Option<PreparedUpload> {
     let mut probe_b = 0usize;
     while probe_b < blocks {
         let off = probe_b * BLOCK_BYTES;
-        let (min_w, max_w) = block_minmax(&bytes[off..off + BLOCK_BYTES]);
+        let block = &bytes[off..off + BLOCK_BYTES];
+        // Any two words farther apart than the codec limit prove raw fallback.
+        // Most random blocks can be rejected without a full min/max scan.
+        let first = u32::from_le_bytes(block[..4].try_into().unwrap());
+        for word in block[4..16].chunks_exact(4) {
+            if first.abs_diff(u32::from_le_bytes(word.try_into().unwrap())) > 0xFFFF {
+                return None;
+            }
+        }
+        let (min_w, max_w) = block_minmax(block);
         if max_w - min_w > 0xFFFF {
             return None;
         }
@@ -953,6 +962,8 @@ mod tests {
         let (mut ct_b, mut ct_c) = (Vec::with_capacity(BLOCKS), Vec::with_capacity(BLOCKS));
         let (mut aa0_a, mut aa0_b) = (Vec::with_capacity(BLOCKS), Vec::with_capacity(BLOCKS));
         let (mut aa1_a, mut aa1_b) = (Vec::with_capacity(BLOCKS), Vec::with_capacity(BLOCKS));
+        let (mut ctrl_aa0_a, mut ctrl_aa0_b) = (Vec::with_capacity(BLOCKS), Vec::with_capacity(BLOCKS));
+        let (mut ctrl_aa1_a, mut ctrl_aa1_b) = (Vec::with_capacity(BLOCKS), Vec::with_capacity(BLOCKS));
 
         for b in 0..BLOCKS {
             let order = if b % 2 == 0 {
@@ -1000,6 +1011,20 @@ mod tests {
             ];
             aa1_a.push((aa1[0] + aa1[3]) * 0.5);
             aa1_b.push((aa1[1] + aa1[2]) * 0.5);
+            // Independent A/A controls for the previously marginal raw workload.
+            for (enabled, a, b) in [
+                (false, &mut ctrl_aa0_a, &mut ctrl_aa0_b),
+                (true, &mut ctrl_aa1_a, &mut ctrl_aa1_b),
+            ] {
+                let t = [
+                    run_one(&d_ctrl, enabled).0 as f64,
+                    run_one(&d_ctrl, enabled).0 as f64,
+                    run_one(&d_ctrl, enabled).0 as f64,
+                    run_one(&d_ctrl, enabled).0 as f64,
+                ];
+                a.push((t[0] + t[3]) * 0.5);
+                b.push((t[1] + t[2]) * 0.5);
+            }
         }
 
         let m8_b = median(f8_b) / 1e3;
@@ -1015,6 +1040,11 @@ mod tests {
         let aa1_med = median(aa1_a);
         let aa0_pct = (median(aa0_b) - aa0_med) / aa0_med * 100.0;
         let aa1_pct = (median(aa1_b) - aa1_med) / aa1_med * 100.0;
+        let ctrl_aa0_med = median(ctrl_aa0_a);
+        let ctrl_aa1_med = median(ctrl_aa1_a);
+        let ctrl_aa0_pct = (median(ctrl_aa0_b) - ctrl_aa0_med) / ctrl_aa0_med * 100.0;
+        let ctrl_aa1_pct = (median(ctrl_aa1_b) - ctrl_aa1_med) / ctrl_aa1_med * 100.0;
+        println!("SGM_COMPRESSION_CONTROL_AA aa0_pct={ctrl_aa0_pct:.2} aa1_pct={ctrl_aa1_pct:.2}");
 
         println!(
             "SGM_COMPRESSION_BENCH for8_base_us={m8_b:.1} for8_cand_us={m8_c:.1} for8_delta_pct={d8_pct:.2} for16_base_us={m16_b:.1} for16_cand_us={m16_c:.1} for16_delta_pct={d16_pct:.2} control_base_us={mc_b:.1} control_cand_us={mc_c:.1} control_delta_pct={dc_pct:.2} aa0_pct={aa0_pct:.2} aa1_pct={aa1_pct:.2}"
