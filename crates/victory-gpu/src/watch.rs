@@ -1994,7 +1994,19 @@ fn publish(pages: &[usize]) {
 /// Whether `block` lies in a placeholder: a reservation in which pages come
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
+#[cfg(test)]
 fn placeholder(block: usize) -> bool {
+    placeholder_region(block, block.saturating_add(1)).0
+}
+
+/// Return the placeholder classification and the exclusive block bound for
+/// reusing it. The caller also bounds it to a VirtualQuery uncommitted run.
+/// Failed or inconsistent region queries only classify the current block.
+fn placeholder_region(block: usize, limit: usize) -> (bool, usize) {
+    placeholder_region_status(block, limit).0
+}
+
+fn placeholder_region_status(block: usize, limit: usize) -> ((bool, usize), i32) {
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -2033,7 +2045,18 @@ fn placeholder(block: usize) -> bool {
             std::ptr::null_mut(),
         )
     };
-    status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
+    if status < 0 {
+        return ((false, block.saturating_add(1)), status);
+    }
+    let is_placeholder = region.region_type & PLACEHOLDER_RESERVATION != 0;
+    let address = block * BLOCK;
+    let end = region.allocation_base.checked_add(region.region_size);
+    let next = end
+        .filter(|&end| region.allocation_base <= address && address < end)
+        .map_or(block.saturating_add(1), |end| end / BLOCK)
+        .min(limit)
+        .max(block.saturating_add(1));
+    ((is_placeholder, next), status)
 }
 
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
@@ -2841,6 +2864,7 @@ fn protect_mapped(g: &Guards, from: usize, to: usize) {
         return;
     }
     let mut uncommitted_until = from;
+    let (mut is_placeholder, mut placeholder_until) = (false, from);
     for block in from..to {
         // (Not one question a block of a region that is not there.)
         if block >= uncommitted_until && set(block, block + 1) {
@@ -2855,7 +2879,10 @@ fn protect_mapped(g: &Guards, from: usize, to: usize) {
         }
         if block < uncommitted_until {
             g.absent.insert(block);
-            if placeholder(block) {
+            if block >= placeholder_until {
+                (is_placeholder, placeholder_until) = placeholder_region(block, uncommitted_until);
+            }
+            if is_placeholder {
                 g.held.insert(block);
             }
         }
@@ -4201,6 +4228,109 @@ mod tests {
                 },
             )
         };
+    }
+
+    // Query a real uncommitted reservation with identical baseline/candidate
+    // addresses. Count actual calls; a failed/short region result is not hidden.
+    fn placeholder_region_walk(first: usize, last: usize, cached: bool) -> (Vec<bool>, usize) {
+        let (mut kind, mut until, mut queries) = (false, first, 0);
+        let mut result = Vec::with_capacity(last - first);
+        for block in first..last {
+            if !cached || block >= until {
+                (kind, until) = super::placeholder_region(block, last);
+                queries += 1;
+            }
+            result.push(kind);
+        }
+        (result, queries)
+    }
+
+    // A runtime without region-information queries must take the exact
+    // per-block fallback, not pretend the native cache was exercised.
+    fn region_query_unavailable(at: usize) -> bool {
+        let ((kind, next), status) = super::placeholder_region_status(at / BLOCK, at / BLOCK + 1);
+        if matches!(status as u32, 0xc0000002 | 0xc0000003 | 0xc00000bb) {
+            assert_eq!((kind, next), (false, at / BLOCK + 1));
+            eprintln!("placeholder region query unsupported ({status:#x}); checking fallback");
+            return true;
+        }
+        assert!(status >= 0, "unexpected placeholder query status {status:#x}");
+        false
+    }
+
+    #[test]
+    fn placeholder_region_cache_matches_split_reservations() {
+        let at = placeholder(4);
+        let first = at / BLOCK;
+        let old = placeholder_region_walk(first, first + 4, false);
+        let new = placeholder_region_walk(first, first + 4, true);
+        if region_query_unavailable(at) {
+            assert_eq!(old, (vec![false; 4], 4));
+            assert_eq!(new, old);
+        } else {
+            assert_eq!(old.0, vec![true; 4]);
+            assert_eq!(old.0, new.0);
+        }
+        for block in 0..4 {
+            // SAFETY: the four separately reserved placeholders.
+            assert_ne!(unsafe { VirtualFree((at + block * BLOCK) as *mut _, 0, MEM_RELEASE) }, 0);
+        }
+    }
+
+    #[test]
+    fn placeholder_region_cache_never_crosses_a_private_replacement() {
+        let at = placeholder(3);
+        private_at(at + BLOCK, PAGE_READWRITE);
+        let first = at / BLOCK;
+        let old = placeholder_region_walk(first, first + 3, false);
+        let new = placeholder_region_walk(first, first + 3, true);
+        if region_query_unavailable(at) {
+            assert_eq!(old, (vec![false; 3], 3));
+            assert_eq!(new, old);
+        } else {
+            assert_eq!(old.0, [true, false, true]);
+            assert_eq!(new.0, old.0);
+        }
+        for block in 0..3 {
+            // SAFETY: the three separately reserved allocations.
+            assert_ne!(unsafe { VirtualFree((at + block * BLOCK) as *mut _, 0, MEM_RELEASE) }, 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "native Windows syscall timing"]
+    fn placeholder_region_cache_benchmark() {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const BLOCKS: usize = 512;
+        // SAFETY: a new reservation, never mapped or shared during the test.
+        let at = unsafe {
+            VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), BLOCKS * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0)
+        } as usize;
+        assert_ne!(at, 0);
+        let first = at / BLOCK;
+        let last = first + BLOCKS;
+        let old = placeholder_region_walk(first, last, false);
+        let new = placeholder_region_walk(first, last, true);
+        assert_eq!(old.0, vec![true; BLOCKS]);
+        assert_eq!(old.0, new.0);
+        assert_eq!(old.1, BLOCKS);
+        assert_eq!(new.1, 1, "cache did not activate on this native reservation");
+        let mut samples = [Vec::new(), Vec::new()];
+        for block in 0..8 {
+            let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+            for arm in order {
+                let started = std::time::Instant::now();
+                let result = std::hint::black_box(placeholder_region_walk(first, last, arm == 1));
+                samples[arm].push(started.elapsed().as_nanos());
+                assert_eq!(result.0, old.0);
+                assert_eq!(result.1, if arm == 0 { old.1 } else { new.1 });
+            }
+        }
+        // SAFETY: our unsplit reservation.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+        eprintln!("PLACEHOLDER_REGION_BENCH queries={} -> {} base_ns={:?} candidate_ns={:?}", old.1, new.1, samples[0], samples[1]);
     }
 
     /// A placeholder of `blocks` blocks, each its own.
