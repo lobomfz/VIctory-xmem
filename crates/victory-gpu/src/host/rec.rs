@@ -1,14 +1,8 @@
-//! A host list's D3D12 list, with barrier calls joined.
+//! An optionally batched recorder for a host's D3D12 list.
 //!
-//! The state changes the host asks for (`crate::list::ensure_state`, the
-//! aliasing before a texture's first upload) and the title's own barriers
-//! wait here instead of going to the list at once; they go, in the order
-//! they were asked for, in one call, at the next use of the list for
-//! anything else. Every use goes through [`Rec`]'s `Deref`, so nothing is
-//! recorded before a barrier asked for earlier. In a replay of capture
-//! replay5 joining the calls that had no work between them saved 2.4 ms of
-//! 79.5 (2,490 calls joined, 1,619 of them a texture's state change after
-//! its upload followed by the next texture's aliasing).
+//! With `VICTORY_BATCH_LEGACY_TRANSITIONS=1`, consecutive plain transitions
+//! of distinct resources share one call. Any other recorded command flushes
+//! those transitions first. Deferred indirect executions end the batch.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -53,6 +47,10 @@ impl Rec {
     /// Holds an indirect execution back: it is recorded at the next use of
     /// the list for anything else, with the records that joined it by then.
     pub(crate) fn hold(&self, run: crate::indirect::merge::Held) {
+        if batch_transitions() {
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            self.emit_transitions(&mut held);
+        }
         *self.run.lock().unwrap_or_else(|e| e.into_inner()) = Some(run);
         self.any.store(true, Relaxed);
     }
@@ -77,9 +75,13 @@ impl Rec {
         }
     }
 
-    /// The execution held back is dropped, not recorded: the list is reset.
+    /// Drop pending commands when the list is reset.
     pub(crate) fn forget(&self) {
         *self.run.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if batch_transitions() {
+            self.held.lock().unwrap_or_else(|e| e.into_inner()).0.clear();
+            self.any.store(false, Relaxed);
+        }
     }
 
     pub(crate) fn precise(&self) -> Option<&ID3D12GraphicsCommandList7> {
@@ -115,26 +117,64 @@ impl Rec {
         if barriers.is_empty() {
             return;
         }
-        // (What was held while it was on goes first.)
+        if batch_transitions()
+            && let [barrier] = barriers
+            && barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+            && barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE
+        {
+            // SAFETY: the caller keeps the transition's resource alive.
+            unsafe { self.hold_transition(barrier) };
+            return;
+        }
         if self.any.load(Relaxed) {
             self.flush();
         }
         // SAFETY: the caller's.
         unsafe { self.list.ResourceBarrier(barriers) };
-        // A resource whose state changes again: what is held goes first, so
-        // that no call holds two changes of one resource.
-        // SAFETY: a plain copy of the descriptions; nothing is released
-        // through them (their pointers are borrowed, `ManuallyDrop`).
     }
 
-    /// What is held goes to the list: the indirect execution, then the
-    /// barriers in one call.
+    unsafe fn hold_transition(&self, barrier: &D3D12_RESOURCE_BARRIER) {
+        use windows::core::Interface;
+        let resource = |barrier: &D3D12_RESOURCE_BARRIER| {
+            // SAFETY: only transitions enter this batch.
+            unsafe {
+                barrier
+                    .Anonymous
+                    .Transition
+                    .pResource
+                    .as_ref()
+                    .map(Interface::as_raw)
+            }
+        };
+        if self.any.load(Relaxed) {
+            self.record_indirect();
+        }
+        let incoming = resource(barrier);
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.0.len() == 16 || held.0.iter().any(|barrier| resource(barrier) == incoming) {
+            self.emit_transitions(&mut held);
+        }
+        // SAFETY: the transition description borrows its resource pointer.
+        held.0.push(unsafe { std::ptr::read(barrier) });
+        self.any.store(true, Relaxed);
+        STATS[0].fetch_add(1, Relaxed);
+    }
+
+    /// Flush the current recording before the next list command.
     fn flush(&self) {
         self.any.store(false, Relaxed);
+        self.record_indirect();
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        self.emit_transitions(&mut held);
+    }
+
+    fn record_indirect(&self) {
         if let Some(run) = self.run.lock().unwrap_or_else(|e| e.into_inner()).take() {
             run.record(&self.list);
         }
-        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+    }
+
+    fn emit_transitions(&self, held: &mut Held) {
         if held.0.is_empty() {
             return;
         }
@@ -158,10 +198,71 @@ impl std::ops::Deref for Rec {
     }
 }
 
+fn batch_transitions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BATCH_LEGACY_TRANSITIONS"))
+}
+
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     let [asked, made] = [0, 1].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
     if asked > 0.0 {
         tracing::info!("barrier calls per frame: {asked:.0} asked for, {made:.0} made of them");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows::core::Interface;
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 device"]
+    fn consecutive_transitions_flush_before_copies() {
+        let host = super::super::host().expect("a D3D12 device");
+        const BYTES: usize = 4096;
+        let (source, source_map) = host.shared_buffer(BYTES as u64).unwrap();
+        let (middle, middle_map) = host.shared_buffer(BYTES as u64).unwrap();
+        let (target, target_map) = host.shared_buffer(BYTES as u64).unwrap();
+        let bytes: Vec<u8> = (0..BYTES).map(|i| (i * 13 + i / 256) as u8).collect();
+        let list = host.new_list().unwrap();
+        let r = &list.list;
+        let counts = || STATS.each_ref().map(|n| n.load(Relaxed));
+        let before = counts();
+        let transition = super::super::transition;
+        let common = D3D12_RESOURCE_STATE_COMMON;
+        let read = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let write = D3D12_RESOURCE_STATE_COPY_DEST;
+        // SAFETY: the three buffers are mapped and live through the fence.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), source_map, BYTES);
+            std::ptr::write_bytes(middle_map, 0, BYTES);
+            std::ptr::write_bytes(target_map, 0, BYTES);
+
+            r.barriers(&[transition(&source, common, read)]);
+            r.barriers(&[transition(&middle, common, write)]);
+            r.CopyBufferRegion(&middle, 0, &source, 0, BYTES as u64);
+            r.barriers(&[transition(&middle, write, common)]);
+            r.barriers(&[transition(&middle, common, read)]);
+            r.barriers(&[transition(&target, common, write)]);
+            r.CopyBufferRegion(&target, 0, &middle, 0, BYTES as u64);
+
+            list.close();
+            let command: ID3D12CommandList = r.cast().unwrap();
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            host.queue.ExecuteCommandLists(&[Some(command)]);
+            host.queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            WaitForSingleObject(event, INFINITE);
+            CloseHandle(event).unwrap();
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+            assert_eq!(std::slice::from_raw_parts(target_map, BYTES), &bytes);
+        }
+        let after = counts();
+        let delta = [after[0] - before[0], after[1] - before[1]];
+        assert_eq!(delta, if batch_transitions() { [5, 3] } else { [0, 0] });
     }
 }

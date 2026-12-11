@@ -680,6 +680,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_TEXTURE_PREWARM_MB=<MB>` | Pre-warmed 64 MiB texture-pool VRAM blocks allocated during startup (defaults to `8192` MiB / 128 blocks on ≥16 GiB budgets, `0` disables) to avoid mid-gameplay `bo_create` / `vm_update_wait` stalls |
 | `VICTORY_IMAGE_FENCE=<0\|1>` | Auto by default: always fences newly allocated committed buffers before shared descriptor publication, and fences committed textures unless RADV confirms inline `RADEON_FLAG_UM_IMAGE_WAIT` (large image chunks and dedicated VRAM images) via `VK_MEMORY_ALIAS_IMAGE_WAIT_BIT_RADV`; set `=1` to force full graphics-fence waits on all committed textures too, or `=0` to disable |
 | `VICTORY_PLACE_COMPUTE_COPY=0` | On by default: routes eligible placed-buffer copies through the compute copy shader instead of `CopyBufferRegion` to avoid transfer-queue / PFP synchronization overhead |
+| `VICTORY_BATCH_LEGACY_TRANSITIONS=1` | Group consecutive legacy transition barriers for distinct resources into a single call. Off by default |
 | `VICTORY_BAKE_SOURCES_ONLY=0` | On by default: restricts placed-copy source tracking to active bake sources rather than scanning every placed resource |
 | `VICTORY_THIN_PRIORITY=<n>` | Optional Win32 thread priority override for `list::thin` background translation workers |
 | `VICTORY_DSTORAGE_WORKERS=<n>` | Optional DirectStorage worker count override (`1..=64`; default `(logical / 4).clamp(2, 4)`, 4 on 16-thread CPUs) |
