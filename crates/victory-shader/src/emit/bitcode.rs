@@ -557,6 +557,90 @@ impl Module {
         }
     }
 
+    /// Known bit mask and known bit values for the low 32 bits of `v`:
+    /// `(mask, value)` maintains `value & !mask == 0`.
+    fn vector_known_bits(&self, v: V, depth: u8, budget: &mut u32) -> (u32, u32) {
+        if *budget == 0 { return (0, 0); }
+        *budget -= 1;
+        if !matches!(v, V::Const(_) | V::Inst(_)) || self.types[self.type_of(v).0 as usize] != TypeDef::Int(32) { return (0, 0); }
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Int(value) => (u32::MAX, value as u32),
+                _ => (0, 0),
+            },
+            V::Inst(i) if depth > 0 => match self.insts[i as usize].op {
+                Op::Bin(op, a, b) => {
+                    let (ma, va) = self.vector_known_bits(a, depth - 1, budget);
+                    let (mb, vb) = self.vector_known_bits(b, depth - 1, budget);
+                    match op {
+                        Bin::And => {
+                            let zero = (ma & !va) | (mb & !vb);
+                            let one = (ma & va) & (mb & vb);
+                            (zero | one, one)
+                        }
+                        Bin::Or => {
+                            let one = (ma & va) | (mb & vb);
+                            let zero = (ma & !va) & (mb & !vb);
+                            (zero | one, one)
+                        }
+                        Bin::Xor => {
+                            let m = ma & mb;
+                            (m, (va ^ vb) & m)
+                        }
+                        Bin::Shl if mb == u32::MAX && vb < 32 => {
+                            let low_zeros = if vb == 0 { 0 } else { (1u32 << vb) - 1 };
+                            ((ma << vb) | low_zeros, va << vb)
+                        }
+                        Bin::LShr if mb == u32::MAX && vb < 32 => {
+                            let high_zeros = if vb == 0 { 0 } else { !0u32 << (32 - vb) };
+                            ((ma >> vb) | high_zeros, va >> vb)
+                        }
+                        Bin::Add | Bin::Sub => {
+                            let l = (!ma).trailing_zeros().min((!mb).trailing_zeros());
+                            if l == 0 {
+                                (0, 0)
+                            } else {
+                                let m = if l == 32 { u32::MAX } else { (1u32 << l) - 1 };
+                                let v = if op == Bin::Add {
+                                    va.wrapping_add(vb)
+                                } else {
+                                    va.wrapping_sub(vb)
+                                };
+                                (m, v & m)
+                            }
+                        }
+                        Bin::Mul => {
+                            let la = (!ma).trailing_zeros();
+                            let lb = (!mb).trailing_zeros();
+                            let za = (!ma | va).trailing_zeros();
+                            let zb = (!mb | vb).trailing_zeros();
+                            let l = (la + zb).min(lb + za).min(32);
+                            if l == 0 {
+                                (0, 0)
+                            } else {
+                                let m = if l == 32 { u32::MAX } else { (1u32 << l) - 1 };
+                                (m, va.wrapping_mul(vb) & m)
+                            }
+                        }
+                        _ => (0, 0),
+                    }
+                }
+                _ => (0, 0),
+            },
+            _ => (0, 0),
+        }
+    }
+
+    /// Stronger proof for vector clusters only; retain every existing proof.
+    pub(crate) fn vector_guest_low_bits(&self, v: V, depth: u8) -> (u32, u32) {
+        let baseline = self.low_bits_of(v, depth);
+        if baseline.0 >= 16 { return baseline; }
+        let (mask, value) = self.vector_known_bits(v, depth, &mut 64);
+        let bits = (!mask).trailing_zeros();
+        if bits <= baseline.0 { return baseline; }
+        (bits, value)
+    }
+
     pub(crate) fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
@@ -1619,6 +1703,66 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vector_guest_proof_masked_shifts_lshr_xor_mul_and_sums() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let word = m.int(32);
+        let x = m.undef(word);
+        let y = m.undef(word);
+        let k31 = m.i32(31);
+        let k4 = m.i32(4);
+        let k16 = m.i32(16);
+        let k64 = m.i32(64);
+        let mask63 = m.i32(!63);
+        let or4 = m.i32(4);
+
+        // Pattern produced by GFX10 v_lshlrev_b32: sh = And(Const(4), 31)
+        let m31_4 = m.bin(b, Bin::And, k4, k31);
+        let shl_m31 = m.bin(b, Bin::Shl, x, m31_4);
+        assert_eq!(m.vector_guest_low_bits(shl_m31, 8), (4, 0));
+
+        // Nested sum of aligned base + shifted index + constant residue
+        let aligned_base = m.bin(b, Bin::And, y, mask63);
+        let sum_with_shift = m.bin(b, Bin::Add, aligned_base, shl_m31);
+        let sum_with_off = m.bin(b, Bin::Add, sum_with_shift, k4);
+        assert_eq!(m.vector_guest_low_bits(sum_with_off, 8), (4, 4));
+
+        // Strided multiply (x * 16) + 4
+        let mul16 = m.bin(b, Bin::Mul, x, k16);
+        let mul16_plus4 = m.bin(b, Bin::Add, mul16, k4);
+        assert_eq!(m.vector_guest_low_bits(mul16_plus4, 8), (4, 4));
+
+        // ((x & !63) | 4) >> 2 => low 4 bits are 0001 (=1)
+        let base_or4 = m.bin(b, Bin::Or, aligned_base, or4);
+        let k2 = m.i32(2);
+        let lshr2 = m.bin(b, Bin::LShr, base_or4, k2);
+        assert_eq!(m.vector_guest_low_bits(lshr2, 8), (4, 1));
+
+        // ((x << 4) ^ k4) + 64 => low 4 bits are 4
+        let xored = m.bin(b, Bin::Xor, shl_m31, k4);
+        let xor_sum = m.bin(b, Bin::Add, xored, k64);
+        assert_eq!(m.vector_guest_low_bits(xor_sum, 8), (4, 4));
+
+        // Brute-force soundness check across representative inputs
+        for sx in [0u32, 1, 3, 7, 15, 0x1234_5678, u32::MAX] {
+            for sy in [0u32, 4, 63, 64, 0x8000_003F, u32::MAX] {
+                let eval = [
+                    (sum_with_off, (sy & !63).wrapping_add(sx << 4).wrapping_add(4)),
+                    (mul16_plus4, sx.wrapping_mul(16).wrapping_add(4)),
+                    (lshr2, ((sy & !63) | 4) >> 2),
+                    (xor_sum, ((sx << 4) ^ 4).wrapping_add(64)),
+                ];
+                for (expr, concrete) in eval {
+                    let (bits, res) = m.vector_guest_low_bits(expr, 8);
+                    let mask = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
+                    assert_eq!(concrete & mask, res, "soundness mismatch");
+                }
+            }
+        }
+    }
+
 
     #[test]
     fn only_a_proven_user_buffer_can_supply_uniform_guest_addresses() {

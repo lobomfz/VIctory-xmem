@@ -314,6 +314,19 @@ pub fn uniform_guest_loads() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_GUEST_LOADS").is_some_and(|v| v == "1"))
 }
 
+/// Strengthen vector cluster address congruence without changing scalar loads.
+pub fn vector_guest_proof() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_VECTOR_GUEST_PROOF.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_VECTOR_GUEST_PROOF").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_VECTOR_GUEST_PROOF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Group consecutive guest loads only where their page and guard are proven.
 pub fn cluster_guest_loads() -> bool {
     #[cfg(test)]
