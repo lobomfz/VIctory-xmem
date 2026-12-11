@@ -3061,12 +3061,29 @@ struct Idle {
     piece: Option<crate::pool::Piece>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Fate {
     Kept,
     WaitedOut,
     Emptied,
+}
+
+// Only ordinary eviction phases may be skipped before probing. Placed
+// candidates must still be examined using the original bounded probe order.
+#[cfg(any(windows, test))]
+fn idle_order_needed(
+    blocks: impl Iterator<Item = (Option<usize>, bool)>,
+    fate: &[Fate],
+    back_needed: bool,
+    room_needed: bool,
+) -> bool {
+    blocks.into_iter().any(|(block, needs_probe)| {
+        let kind = block.and_then(|b| fate.get(b).copied()).unwrap_or(Fate::Kept);
+        needs_probe || kind != Fate::Kept
+            || (block.is_none() && back_needed)
+            || (kind == Fate::Kept && room_needed)
+    })
 }
 
 #[cfg(windows)]
@@ -4085,6 +4102,29 @@ pub(crate) fn let_go_idle() {
         if !scanned_all {
             PRESSURE_FROM.store(if idx == 0 { 0 } else { cursor }, Relaxed);
         }
+        looked = visited;
+        let mut idle_in = vec![0u64; blocks.len()];
+        for candidate in &candidates {
+            waiting += candidate.6;
+            if let Some(piece) = candidate.7
+                && let Some(sum) = idle_in.get_mut(piece.block())
+            {
+                *sum += piece.bytes();
+            }
+        }
+        LET_GO_FOR[4].store(waiting, Relaxed);
+        let (fate, mut back) = block_fates(&blocks, &idle_in, keep.back);
+        let order_needed = idle_order_needed(
+            candidates.iter().map(|c| (c.7.map(|p| p.block()), c.1 != 0)),
+            &fate,
+            back < keep.back,
+            keep.room != 0,
+        );
+        // Preserve the complete probe/eviction order whenever it can matter.
+        // On a probe-free no-op sweep no eviction can consume the candidates.
+        if !order_needed {
+            candidates.clear();
+        }
         // Sort coldest/unprotected first so our bounded VirtualQuery probe
         // budget checks the best unmapped eviction candidates first.
         candidates.sort_unstable_by_key(|c| (c.4, c.5 & 0xffff_ffff));
@@ -4116,17 +4156,7 @@ pub(crate) fn let_go_idle() {
             })
             .collect();
         idle.sort_unstable_by_key(|i| i.order);
-        looked = visited;
         sorted = idle.len();
-        waiting = idle.iter().map(|i| i.bytes).sum();
-        LET_GO_FOR[4].store(waiting, Relaxed);
-        let mut idle_in = vec![0u64; blocks.len()];
-        for piece in idle.iter().filter_map(|i| i.piece) {
-            if let Some(sum) = idle_in.get_mut(piece.block()) {
-                *sum += piece.bytes();
-            }
-        }
-        let (fate, mut back) = block_fates(&blocks, &idle_in, keep.back);
         emptied = fate.iter().filter(|&&f| f == Fate::Emptied).count() as u64;
         let draining: Vec<usize> = (0..blocks.len())
             .filter(|&block| fate[block] != Fate::Kept)
@@ -6187,6 +6217,28 @@ pub(crate) fn release_test_resource(this: This) {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn idle_order_needed_preserves_all_eviction_and_probe_phases() {
+        let fate = [Fate::Kept, Fate::WaitedOut, Fate::Emptied];
+        let choices = [None, Some(0), Some(1), Some(2), Some(3)];
+        for mask in 0u32..(1 << choices.len()) {
+            for probes in 0u32..(1 << choices.len()) {
+                let items: Vec<_> = choices.iter().copied().enumerate()
+                    .filter_map(|(i, b)| ((mask >> i) & 1 != 0).then_some((b, (probes >> i) & 1 != 0)))
+                    .collect();
+                for back in [false, true] {
+                    for room in [false, true] {
+                        let kind = |b: Option<usize>| b.and_then(|i| fate.get(i).copied()).unwrap_or(Fate::Kept);
+                        let expected = items.iter().any(|&(b, probe)| probe || kind(b) != Fate::Kept)
+                            || (back && items.iter().any(|&(b, _)| b.is_none()))
+                            || (room && items.iter().any(|&(b, _)| kind(b) == Fate::Kept));
+                        assert_eq!(idle_order_needed(items.iter().copied(), &fate, back, room), expected);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
