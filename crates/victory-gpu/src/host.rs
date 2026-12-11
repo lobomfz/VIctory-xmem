@@ -1561,6 +1561,8 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    // Written only while holding twins; readers may skip an idle publication.
+    twin_write_pending: std::sync::atomic::AtomicBool,
     /// Depth planes used, since the last draw or dispatch was prepared,
     /// before the pass that gives them their twin's contents
     /// ([`HostList::twin_use`]): the pass is recorded before that draw or
@@ -4856,6 +4858,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                twin_write_pending: std::sync::atomic::AtomicBool::new(false),
                 plane_late: Mutex::default(),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -6162,7 +6165,11 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+            twins.clear();
+            self.twin_write_pending.store(false, Ordering::Release);
+        }
         self.plane_late
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -6557,7 +6564,10 @@ impl HostList {
             // Shaders write the twin when the draw or dispatch runs: what
             // the same one reads of the depth texture is prepared before
             // (`twins_written`).
-            (true, true) => u.writing = true,
+            (true, true) => {
+                u.writing = true;
+                self.twin_write_pending.store(true, Ordering::Release);
+            }
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
         }
@@ -6747,12 +6757,21 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
+        // A completed writer registration publishes the hint before unlocking.
+        // A concurrent idle reader can linearize before that registration.
+        if !self.twin_write_pending.load(Ordering::Acquire) {
+            return;
+        }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.twin_write_pending.load(Ordering::Relaxed) {
+            return;
+        }
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
             self.changed_something();
         }
+        self.twin_write_pending.store(false, Ordering::Release);
     }
 
     /// At submission: the list that moves each texture this list uses from
