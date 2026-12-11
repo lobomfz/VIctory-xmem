@@ -11,6 +11,9 @@ from victory_launcher.core.install import (
     PROGRAM_PACKAGES,
     MESA_DEV_PACKAGES,
     clone_command,
+    create_distrobox_command,
+    next_distrobox_name,
+    valid_distrobox_name,
     distrobox_install_command,
     install_script,
     is_immutable_os,
@@ -33,6 +36,25 @@ def setup_sh_programs() -> list[str]:
 
 
 class InstallTests(unittest.TestCase):
+    def test_create_additional_distrobox(self) -> None:
+        for containers, expected in (
+            ([], "development"),
+            (["work"], "development"),
+            (["development"], "development-2"),
+            (["development", "development-2", "development-4"], "development-3"),
+        ):
+            self.assertEqual(next_distrobox_name(containers), expected)
+
+    def test_custom_distrobox_name(self) -> None:
+        for name in ("my-build", "Fedora_44", "build.2"):
+            self.assertTrue(valid_distrobox_name(name, ["existing"]))
+            self.assertEqual(create_distrobox_command(name=name).argv[4], name)
+        for name in ("", "-", "--help", "../build", "two words", "a/b", "a;echo"):
+            self.assertFalse(valid_distrobox_name(name))
+            with self.assertRaises(ValueError):
+                create_distrobox_command(name=name)
+        self.assertFalse(valid_distrobox_name("existing", ["existing"]))
+
     def test_parse_install_first_programs_and_modules(self) -> None:
         programs, modules = parse_install_first([
             "install first: git ninja x86_64-w64-mingw32-gcc",

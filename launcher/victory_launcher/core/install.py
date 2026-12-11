@@ -217,9 +217,25 @@ def distrobox_install_command(container: str, script: str) -> HostCommand:
     return HostCommand(argv=("distrobox", "enter", "--no-tty", container, "--", "sudo", "sh", "-c", script))
 
 
+def next_distrobox_name(containers: Iterable[str]) -> str:
+    names = set(containers)
+    if DEFAULT_DISTROBOX_NAME not in names:
+        return DEFAULT_DISTROBOX_NAME
+    suffix = 2
+    while f"{DEFAULT_DISTROBOX_NAME}-{suffix}" in names:
+        suffix += 1
+    return f"{DEFAULT_DISTROBOX_NAME}-{suffix}"
+
+
+def valid_distrobox_name(name: str, containers: Iterable[str] = ()) -> bool:
+    return bool(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name)) and name not in containers
+
+
 def create_distrobox_command(
     name: str = DEFAULT_DISTROBOX_NAME, image: str = DEFAULT_DISTROBOX_IMAGE
 ) -> HostCommand:
+    if not valid_distrobox_name(name):
+        raise ValueError("Invalid container name")
     return HostCommand(argv=("distrobox", "create", "--yes", "--name", name, "--image", image))
 
 

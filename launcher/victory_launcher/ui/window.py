@@ -37,6 +37,8 @@ from victory_launcher.core.hardware import HardwareProfile
 from victory_launcher.core.install import (
     clone_command,
     create_distrobox_command,
+    next_distrobox_name,
+    valid_distrobox_name,
     distrobox_install_command,
     host_install_command,
     install_script,
@@ -1515,18 +1517,28 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._start_streaming_task("Install Missing Programs", cmd, on_finished=_after)
 
     def _create_distrobox(self) -> None:
+        dialogs.ask_distrobox_name(
+            self, suggested=next_distrobox_name(self._distroboxes),
+            containers=tuple(self._distroboxes), on_confirm=self._create_named_distrobox,
+        )
+
+    def _create_named_distrobox(self, name: str) -> None:
+        if not valid_distrobox_name(name, self._distroboxes):
+            self.toast("Choose a valid, unused container name.")
+            return
+
         def _after(code: int) -> None:
             if code == 0:
-                self._cfg.distrobox_name = "development"
+                self._cfg.distrobox_name = name
                 self._cfg.use_distrobox_for_build = True
                 self._cfg.save()
-                self.toast("Created the “development” container. Setup and builds now run inside it.")
+                self.toast(f"Created the “{name}” container. Setup and builds now run inside it.")
                 self._show_missing_programs()
             else:
                 self.toast(f"distrobox create exited with code {code} — is distrobox installed?")
             self.detect_build_env_async()
 
-        self._start_streaming_task("Create Build Container", create_distrobox_command(), on_finished=_after)
+        self._start_streaming_task("Create Build Container", create_distrobox_command(name=name), on_finished=_after)
 
     def prompt_clone_repo(self) -> None:
         dialogs.ask_clone_location(self, default_parent=Path.home(), on_confirm=self._clone_repo)
