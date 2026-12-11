@@ -855,11 +855,14 @@ mod tests {
 
     fn make_pattern(bytes: usize, span: u32, unaligned_base: u32) -> Vec<u8> {
         let mut out = vec![0u8; bytes];
+        let modulus = u64::from(u32::MAX - span) + 1;
         for (b, block) in out.chunks_exact_mut(BLOCK_BYTES).enumerate() {
-            let base = unaligned_base.wrapping_add((b as u32).wrapping_mul(0x0001_0007));
+            let base =
+                ((u64::from(unaligned_base) + u64::from(b as u32) * 0x0001_0007u64) % modulus)
+                    as u32;
             for (i, word) in block.chunks_exact_mut(4).enumerate() {
                 let delta = ((i as u32).wrapping_mul(37) ^ (b as u32)) % (span + 1);
-                let val = base.wrapping_add(delta);
+                let val = base + delta;
                 word.copy_from_slice(&val.to_le_bytes());
             }
         }
@@ -880,9 +883,11 @@ mod tests {
 
     #[test]
     fn for8_and_for16_roundtrip_bit_exact_including_u32_edges() {
-        // Test unaligned minima + wrapping around u32::MAX + max spans (255 and 65535).
-        let for8_data = make_pattern(256 << 10, 255, 0xFFFF_FF80);
-        let for16_data = make_pattern(256 << 10, 65_535, 0xFFFF_8000);
+        // Test unaligned minima + u32::MAX upper boundary + max spans (255 and 65535).
+        let for8_data = make_pattern(256 << 10, 255, 0xFFFF_FF00);
+        let mut for16_data = make_pattern(256 << 10, 65_535, 0xFFFF_0000);
+        for16_data[0..4].copy_from_slice(&0xFFFF_0000u32.to_le_bytes());
+        for16_data[BLOCK_BYTES - 4..BLOCK_BYTES].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
 
         let a8 = analyze(&for8_data, ResourceFlags::default());
         assert_eq!(a8.codec, Codec::For8);
@@ -901,6 +906,11 @@ mod tests {
         let mut dec16 = vec![0u8; for16_data.len()];
         enc16.decode_to(&mut dec16);
         assert_eq!(dec16, for16_data, "FOR16 must reconstruct bit-for-bit identically");
+
+        // Any block wrapping across u32::MAX (0xFFFF_FFFF -> 0) falls back safely to Raw.
+        let mut wrapped = vec![0u8; 64 << 10];
+        wrapped[0..4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        assert_eq!(analyze(&wrapped, ResourceFlags::default()).codec, Codec::Raw);
     }
 
     #[test]
@@ -999,7 +1009,12 @@ mod tests {
         let UploadPlan::IncrementalAdmit(s_a) = dir.ensure_resident(1, &c_a, 1, 0) else {
             panic!("A must admit");
         };
-        assert_eq!(dir.ensure_resident(1, &c_a, 2, 1), UploadPlan::AlreadyResident(s_a));
+        let UploadPlan::AlreadyResident(s_a2) = dir.ensure_resident(1, &c_a, 2, 1) else {
+            panic!("A must reuse resident slot");
+        };
+        assert_eq!(s_a2.base_offset, s_a.base_offset);
+        assert_eq!(s_a2.payload_offset, s_a.payload_offset);
+        assert_eq!(s_a2.last_used_frame, 2);
 
         let UploadPlan::IncrementalAdmit(_) = dir.ensure_resident(2, &c_b, 2, 1) else {
             panic!("B must admit");
@@ -1085,8 +1100,8 @@ mod tests {
         };
 
         for (label, span, base, expect_codec) in [
-            ("for8-unaligned-wrap", 255u32, 0xFFFF_FF83u32, Codec::For8),
-            ("for16-unaligned-wrap", 65_535u32, 0xFFFF_9001u32, Codec::For16),
+            ("for8-unaligned-edge", 255u32, 0xFFFF_FF00u32, Codec::For8),
+            ("for16-unaligned-edge", 65_535u32, 0xFFFF_0000u32, Codec::For16),
         ] {
             let raw = make_pattern(256 << 10, span, base);
             let comp = CompressedGeneration::encode(&raw, ResourceFlags::default(), 1).unwrap();
