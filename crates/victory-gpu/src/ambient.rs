@@ -39,6 +39,8 @@
 //! holds the sky's light everywhere, and the dust and smoke of a room show
 //! as white specks and a pale veil. `VICTORY_AMBIENT_ALPHA` bounds that
 //! volume as the air's, right after the program that writes it.
+//! `VICTORY_AMBIENT_VOLUME_FAR` controls the directional contribution to
+//! both caps: 1 preserves the original blend, 0 uses only the slow mean.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -245,7 +247,7 @@ pub(crate) fn on() -> bool {
 
 /// The title's leftover light is kept between these multiples of the
 /// estimate: with rays, the band's; without, at least the estimate and at
-/// most `VICTORY_AMBIENT_MOST` (default 4.0) times it.
+/// most `VICTORY_AMBIENT_MOST` (default 2.2) times it.
 fn bounds() -> (f32, f32) {
     static MOST: OnceLock<f32> = OnceLock::new();
     match rt_band() {
@@ -264,7 +266,7 @@ fn bounds() -> (f32, f32) {
 }
 
 /// The most the air scatters, as a multiple of the light around
-/// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
+/// (`VICTORY_AMBIENT_AIR=<multiple>`; unset: 1.5; 0: what the title has).
 fn air() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
@@ -304,6 +306,22 @@ fn alpha_from(set: &str) -> f32 {
         .ok()
         .filter(|v: &f32| v.is_finite() && *v > 0.0)
         .unwrap_or(0.0)
+}
+
+fn volume_far_from(set: &str) -> f32 {
+    set.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        .unwrap_or(1.0)
+}
+
+fn volume_far() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = std::env::var("VICTORY_AMBIENT_VOLUME_FAR").unwrap_or_default();
+        volume_far_from(&v)
+    })
 }
 
 fn reflect_cap() -> f32 {
@@ -456,7 +474,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -471,7 +489,7 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; uint probe;
     float jump; float fresh; float dt; float least;
-    float filter;
+    float filter; float volume_far;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -656,6 +674,10 @@ void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 
 #ifdef AIR
 RWTexture3D<float3> scattered : register(u0);
+float volume_cap(float room, float direction, float far, float weight, float scale) {
+    if (weight == 0.0) return scale * room;
+    return scale * lerp(room, direction, far * weight);
+}
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
 // window the air outside may be as bright as the sky is).
@@ -667,9 +689,14 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h || at.z >= d) return;
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float room = dot(cells[CELLS].rgb, LUMA);
+    float direction = room;
+    if (volume_far > 0.0) {
+        float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        direction = dot(seen_there, LUMA);
+    }
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap = volume_cap(room, direction, far, volume_far, air);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -1092,7 +1119,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 17];
+    let mut words = [0u32; 18];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -1113,6 +1140,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
     words[16] = filter().to_bits();
+    words[17] = volume_far().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1120,7 +1148,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(list);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -1252,6 +1280,16 @@ mod tests {
         assert_eq!(alpha_from("off"), 0.0);
         assert_eq!(alpha_from(" 1 "), 1.0);
         assert_eq!(alpha_from("0.75"), 0.75);
+    }
+
+    #[test]
+    fn volume_far_setting() {
+        for value in ["", "bad", "NaN", "inf", "-0.1", "1.1"] {
+            assert_eq!(volume_far_from(value), 1.0);
+        }
+        assert_eq!(volume_far_from("0"), 0.0);
+        assert_eq!(volume_far_from(" 0.5 "), 0.5);
+        assert_eq!(volume_far_from("1"), 1.0);
     }
 
     #[test]
