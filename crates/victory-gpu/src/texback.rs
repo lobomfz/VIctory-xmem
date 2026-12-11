@@ -77,6 +77,20 @@ struct Ticket {
     busy: Mutex<()>,
 }
 
+impl Ticket {
+    fn key(&self) -> (usize, usize, usize) {
+        (self.owner, self.at, self.end)
+    }
+
+    fn keep_snapshot(&self, bytes: Vec<u8>) {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        // Check under the same lock used to remove invalid snapshots.
+        if self.valid.load(Ordering::Acquire) {
+            kept.push((self.key(), bytes));
+        }
+    }
+}
+
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
@@ -304,7 +318,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
 
 impl Back {
     fn key(&self) -> (usize, usize, usize) {
-        (self.ticket.owner, self.ticket.at, self.ticket.end)
+        self.ticket.key()
     }
 }
 
@@ -499,11 +513,7 @@ fn put(back: &Back) {
     // SAFETY: mapped above; CPU read-only range.
     unsafe { back.buffer.Unmap(0, Some(&empty_write)) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
-    if back.ticket.valid.load(Ordering::Acquire) {
-        KEPT.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((key, tiled));
-    }
+    back.ticket.keep_snapshot(tiled);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(
@@ -528,6 +538,41 @@ mod tests {
     #[test]
     fn the_phone_photo_readback_buffer_is_pooled() {
         assert!(pooled(960 * 536 * 4));
+    }
+
+    #[test]
+    fn a_landing_cannot_restore_an_invalidated_texture_snapshot() {
+        const OWNER: usize = 96;
+        const AT: usize = 0x1200_0040;
+        let ticket = track(OWNER, AT, AT + 4);
+        let key = ticket.key();
+        let snapshot = || {
+            KEPT.lock()
+                .unwrap()
+                .iter()
+                .find(|(held, _)| *held == key)
+                .map(|(_, bytes)| bytes.clone())
+        };
+        ticket.keep_snapshot(vec![1; 4]);
+        assert_eq!(snapshot(), Some(vec![1; 4]));
+
+        std::thread::scope(|scope| {
+            let _landing = ticket.busy.lock().unwrap();
+            scope.spawn(|| replaced(AT));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while snapshot().is_some() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert!(!ticket.valid.load(Ordering::Acquire));
+            ticket.keep_snapshot(vec![2; 4]);
+            assert_eq!(snapshot(), None);
+        });
+
+        let replacement = track(OWNER, AT, AT + 4);
+        replacement.keep_snapshot(vec![3; 4]);
+        assert_eq!(snapshot(), Some(vec![3; 4]));
+        released(OWNER);
     }
 
     #[test]
