@@ -1903,6 +1903,57 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// every later copy went to the PC's memory whatever room the card had.
 static CARD_RESERVED: AtomicU64 = AtomicU64::new(0);
 
+const CARD_LIMIT: u64 = 4 << 30;
+
+/// Diagnostic resident allocations borrow the existing shadow reservation
+/// budget. The generation owns this lease through its last recorded use.
+#[cfg(test)]
+pub(crate) struct ResidentCardLease {
+    used: &'static AtomicU64,
+    bytes: u64,
+}
+
+#[cfg(test)]
+impl ResidentCardLease {
+    fn from_counter(used: &'static AtomicU64, bytes: u64, limit: u64) -> Option<Self> {
+        if bytes == 0 {
+            return None;
+        }
+        used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            current.checked_add(bytes).filter(|&next| next <= limit)
+        }).ok()?;
+        Some(Self { used, bytes })
+    }
+
+    pub(crate) fn reserve(bytes: u64) -> Option<Self> {
+        Self::from_counter(&CARD_RESERVED, bytes, CARD_LIMIT)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ResidentCardLease {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn resident_card_budget_lives_until_last_lease() {
+    static USED: AtomicU64 = AtomicU64::new(0);
+    let a = Arc::new(ResidentCardLease::from_counter(&USED, 60, 100).unwrap());
+    assert!(ResidentCardLease::from_counter(&USED, 41, 100).is_none());
+    assert!(ResidentCardLease::from_counter(&USED, u64::MAX, 100).is_none());
+    let b = ResidentCardLease::from_counter(&USED, 40, 100).unwrap();
+    let retained = Arc::clone(&a);
+    drop(a);
+    assert_eq!(USED.load(Ordering::Acquire), 100);
+    drop(b);
+    assert_eq!(USED.load(Ordering::Acquire), 60);
+    drop(retained);
+    assert_eq!(USED.load(Ordering::Acquire), 0);
+}
+
 /// Reserves `len` bytes of `used` within `most` and makes the card's buffer
 /// with `make`; the reservation is undone when the limit would be passed or
 /// `make` gives nothing.
@@ -1987,7 +2038,7 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     // At most so much on the card's own memory, and while it has room; past
     // that the side shaders see is in the PC's memory.
-    let most = 4294967296;
+    let most = CARD_LIMIT;
     let size = len.next_multiple_of(1 << 16);
     let room = host
         .video_memory()

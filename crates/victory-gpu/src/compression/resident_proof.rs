@@ -59,13 +59,24 @@ struct Generation {
     layout: Layout,
     buffer: ID3D12Resource,
     allocation: u64,
+    // Drop the buffer before releasing its reservation.
+    _reservation: crate::shadow::ResidentCardLease,
 }
 
-fn allocation_size(host: &Host, buffer: &ID3D12Resource) -> u64 {
-    let desc = unsafe { buffer.GetDesc() };
+fn allocation_size(host: &Host, width: u64) -> Option<u64> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: width,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
     let info = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
-    assert!(info.SizeInBytes != u64::MAX && info.SizeInBytes >= desc.Width);
-    info.SizeInBytes
+    (info.SizeInBytes != u64::MAX && info.SizeInBytes >= width).then_some(info.SizeInBytes)
 }
 
 fn upload(host: &Host, id: u64, bytes: &[u8], compress: bool) -> Option<Arc<Generation>> {
@@ -75,19 +86,19 @@ fn upload(host: &Host, id: u64, bytes: &[u8], compress: bool) -> Option<Arc<Gene
     let mut layout = Layout::new(bytes.len(), prepared.as_ref())?;
     // A small logical reduction is not enough: compare the device's actual
     // allocation requirements before choosing the resident representation.
-    let mut buffer = host.uav_buffer(u64::from(layout.physical))?;
-    let mut allocation = allocation_size(host, &buffer);
+    let mut allocation = allocation_size(host, u64::from(layout.physical))?;
     if layout.codec != Codec::Raw {
-        let mut raw_desc = unsafe { buffer.GetDesc() };
-        raw_desc.Width = u64::from(layout.logical);
-        let raw_alloc = unsafe { host.device.GetResourceAllocationInfo(0, &[raw_desc]) }.SizeInBytes;
-        if raw_alloc == u64::MAX || allocation >= raw_alloc {
-            drop(buffer);
+        let raw_alloc = allocation_size(host, u64::from(layout.logical))?;
+        if allocation >= raw_alloc {
             layout = Layout::new(bytes.len(), None)?;
-            buffer = host.uav_buffer(u64::from(layout.physical))?;
-            allocation = allocation_size(host, &buffer);
+            allocation = raw_alloc;
         }
     }
+    // Reserve from the existing card-shadow limit before allocating.
+    // Failed creation/upload automatically returns the reservation.
+    let reservation = crate::shadow::ResidentCardLease::reserve(allocation)?;
+    let buffer = host.uav_buffer(u64::from(layout.physical))?;
+    assert_eq!(unsafe { buffer.GetDesc() }.Width, u64::from(layout.physical));
     let (staging, ptr) = host.upload_buffer(u64::from(layout.physical))?;
     unsafe {
         // Initialize padding as well; the encoded layout has one base table
@@ -105,7 +116,7 @@ fn upload(host: &Host, id: u64, bytes: &[u8], compress: bool) -> Option<Arc<Gene
         list.reset();
         host.device.GetDeviceRemovedReason().ok()?;
     }
-    Some(Arc::new(Generation { id, layout, buffer, allocation }))
+    Some(Arc::new(Generation { id, layout, buffer, allocation, _reservation: reservation }))
 }
 
 const READER: &str = r#"
@@ -135,9 +146,15 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
-fn reader(host: &Host, codec: Codec) -> Option<Pipeline> {
+struct Reader {
+    codec: Codec,
+    pipe: Pipeline,
+}
+
+fn reader(host: &Host, codec: Codec) -> Option<Reader> {
     let bits = match codec { Codec::Raw => 0, Codec::For8 => 8, Codec::For16 => 16 };
-    compile_pipe(host, &format!("#define FOR_BITS {bits}\n{READER}"), "sgm6 resident reader proof")
+    let pipe = compile_pipe(host, &format!("#define FOR_BITS {bits}\n{READER}"), "sgm6 resident reader proof")?;
+    Some(Reader { codec, pipe })
 }
 
 fn readback(host: &Host) -> ID3D12Resource {
@@ -164,25 +181,41 @@ fn readback(host: &Host) -> ID3D12Resource {
     result.unwrap()
 }
 
-fn check_window(
-    host: &Host, source: &Arc<Generation>, pipe: &Pipeline,
-    scratch: &ID3D12Resource, rb: &ID3D12Resource,
-    expected: &[u8], first: u32, count: u32, stride: u32,
-) {
-    assert_eq!(source.layout.logical as usize, expected.len());
-    assert!(count > 0 && count as usize <= WINDOW_BYTES / 4);
+fn record_window(
+    list: &crate::host::HostList, source: &Arc<Generation>, reader: &Reader,
+    scratch: &ID3D12Resource, first: u32, count: u32, stride: u32,
+) -> Option<()> {
+    if source.layout.codec != reader.codec || count == 0 || count as usize > WINDOW_BYTES / 4
+        || u64::from(count) * 4 > unsafe { scratch.GetDesc() }.Width
+    {
+        return None;
+    }
     let args = [first, count, stride, source.layout.logical / 4, source.layout.payload_off];
-    // No original uncompressed resident buffer is required by this reader.
-    // The small common output window is identical for all codec arms.
-    let list = host.new_list().unwrap();
+    // Retain the actual generation (including budget lease), not just its GPU VA.
+    // The existing HostList reset path releases this after the last execution.
+    list.hold(Box::new(Arc::clone(source)));
+    list.keep(&reader.pipe.root);
+    list.keep(&reader.pipe.pso);
+    list.keep(scratch);
     unsafe {
-        list.list.SetComputeRootSignature(&pipe.root);
-        list.list.SetPipelineState(&pipe.pso);
+        list.list.SetComputeRootSignature(&reader.pipe.root);
+        list.list.SetPipelineState(&reader.pipe.pso);
         list.list.SetComputeRoot32BitConstants(0, 5, args.as_ptr().cast(), 0);
         list.list.SetComputeRootShaderResourceView(1, source.buffer.GetGPUVirtualAddress());
         list.list.SetComputeRootUnorderedAccessView(2, scratch.GetGPUVirtualAddress());
         list.list.Dispatch(count.div_ceil(256), 1, 1);
     }
+    Some(())
+}
+
+fn check_window(
+    host: &Host, source: &Arc<Generation>, reader: &Reader,
+    scratch: &ID3D12Resource, rb: &ID3D12Resource,
+    expected: &[u8], first: u32, count: u32, stride: u32,
+) {
+    assert_eq!(source.layout.logical as usize, expected.len());
+    let list = host.new_list().unwrap();
+    record_window(&list, source, reader, scratch, first, count, stride).unwrap();
     list.close();
     host.execute(&[&list]);
     list.reset();
@@ -198,7 +231,7 @@ fn check_window(
         assert!(!ptr.is_null());
         let actual = std::slice::from_raw_parts(ptr.cast::<u8>(), count as usize * 4);
         for (i, word) in actual.chunks_exact(4).enumerate() {
-            let at = first.wrapping_add((i as u32).wrapping_mul(stride)) % args[3];
+            let at = first.wrapping_add((i as u32).wrapping_mul(stride)) % (source.layout.logical / 4);
             let at = at as usize * 4;
             assert_eq!(word, &expected[at..at + 4], "generation {} word {}", source.id, at / 4);
         }
@@ -245,12 +278,19 @@ fn resident_local_allocation_and_generation_reads_exact() {
     let reader16 = reader(host, Codec::For16).expect("FOR16 PSO");
 
     let bytes = pattern(MAX_LOGICAL, 255, 0xFFFFFF00);
+    let before = host.video_memory_groups();
     let raw = upload(host, 1, &bytes, false).unwrap();
+    let raw_usage = host.video_memory_groups();
     let raw_allocation = raw.allocation;
     check_window(host, &raw, &raw_reader, &scratch, &rb, &bytes, 255, 8193, 257);
     drop(raw);
 
+    let after_raw = host.video_memory_groups();
     let old = upload(host, 1, &bytes, true).unwrap();
+    let compressed_usage = host.video_memory_groups();
+    // Driver-reported usage is diagnostic: query timing and allocator caches
+    // may obscure deltas, so do not equate these with allocation requirements.
+    println!("SGM6_LOCAL_USAGE before={before:?} raw={raw_usage:?} after_raw={after_raw:?} compressed={compressed_usage:?}");
     assert_eq!(old.layout.codec, Codec::For8);
     assert!(old.allocation * 2 < raw_allocation);
     for first in (0..old.layout.logical / 4).step_by(WINDOW_BYTES / 4) {
@@ -269,7 +309,32 @@ fn resident_local_allocation_and_generation_reads_exact() {
     check_window(host, &old_lease, &reader8, &scratch, &rb, &bytes, u32::MAX - 127, 8193, 257);
     check_window(host, &next, &reader16, &scratch, &rb, &next_bytes, u32::MAX - 127, 8193, 257);
     let old_allocation = old_lease.allocation;
+
+    // Drop the last external owner before the recorded list is submitted.
+    // The old allocation and its budget lease must survive until list reset.
+    let weak = Arc::downgrade(&old_lease);
+    let list = host.new_list().unwrap();
+    assert!(record_window(&list, &old_lease, &reader16, &scratch, 0, 8193, 1).is_none());
+    record_window(&list, &old_lease, &reader8, &scratch, 0, 8193, 1).unwrap();
+    list.close();
     drop(old_lease);
+    assert!(weak.upgrade().is_some(), "recorded list lost generation");
+    host.execute(&[&list]);
+    assert!(weak.upgrade().is_some(), "executed list lost generation before reset");
+    list.reset();
+    assert!(weak.upgrade().is_none(), "retired generation still retained");
+    unsafe { list.list.CopyBufferRegion(&rb, 0, &scratch, 0, 8193 * 4) };
+    list.close();
+    host.execute(&[&list]);
+    list.reset();
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        rb.Map(0, None, Some(&mut ptr)).unwrap();
+        assert!(!ptr.is_null());
+        assert_eq!(std::slice::from_raw_parts(ptr.cast::<u8>(), 8193 * 4), &bytes[..8193 * 4]);
+        rb.Unmap(0, None);
+    }
+    println!("SGM6_RECORDING_LEASE exact=1 owner_dropped=1 reset_released=1 wrong_codec_rejected=1");
 
     let mut random = vec![0u8; WINDOW_BYTES];
     let mut x = 0x12345678u32;
