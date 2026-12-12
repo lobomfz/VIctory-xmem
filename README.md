@@ -489,6 +489,18 @@ stops the clock at 12:00, holds clear, sunny weather, turns off the wanted level
 - `drive` is experimental and not comparable between runs. The game's AI drives a Blista through traffic between fixed
   road points and may pick different roads each time.
 
+For a fresh save where the opening cutscene already has a player entity (#787), opt into
+`VICTORY_BENCH_ROUTE_START=manual` on a timed benchmark. For example:
+
+```sh
+./run.sh play VICTORY_BENCH=nort VICTORY_BENCH_ROUTE=downtown VICTORY_BENCH_ROUTE_START=manual BENCH_NO_RESTART=1
+```
+
+The launcher prints a unique `touch` command. Run it in another terminal only once the player is
+controllable in free roam. No route setup or startup timeout occurs before confirmation; the existing
+settle, streaming and measurement phases follow it. Automatic start remains the default. This is a
+manual alternative to the unreliable cutscene-readiness heuristic.
+
 With `VICTORY_BENCH=nort|rt`, a benchmark run forces `VICTORY_FRAME_INTERVAL_MS=0` (uncapped), taps Enter while the
 start screen is showing (up to 5 minutes, stopping as soon as real content renders), saves `screenshot.png`,
 `bench_stats.txt`, `bench_results.txt`, `buildwatch_report.txt` and `buildwatch_benchmark.json` under
