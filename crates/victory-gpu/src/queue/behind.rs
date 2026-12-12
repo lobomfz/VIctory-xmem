@@ -435,10 +435,8 @@ impl<W: Work> Lane<W> {
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
             None => {
-                // Nothing is free to run. With a present in the line the
-                // oldest goes on regardless: a wait is not kept across
-                // frames (`super::present`). (Not while there is work whose
-                // parts are not known: it may be what is waited for.)
+                // Wait for folded work to be identified. It may supply a
+                // signal that makes a blocked head ready.
                 if folded {
                     for (_, _, ask, _) in &heads {
                         if let Some(ask) = ask {
@@ -448,14 +446,19 @@ impl<W: Work> Lane<W> {
                     return false;
                 }
                 let state = self.lock();
-                if !state
-                    .items
-                    .iter()
-                    .any(|e| e.number < limit && e.what.shows())
-                {
+                let Some(present) = state.items.iter()
+                    .take_while(|entry| entry.number < limit)
+                    .find(|entry| entry.what.shows())
+                else {
                     return false;
-                }
-                (first, true)
+                };
+                // A present can advance its own queue past an unmet wait.
+                // Other queues still need their own producers.
+                let Some((number, _, ask, _)) = heads.iter().find(|head| head.1 == present.queue)
+                else {
+                    return false;
+                };
+                (*number, ask.is_some())
             }
         };
         let mut entry = {
@@ -1749,35 +1752,52 @@ mod tests {
         assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
     }
 
-    /// A wait that nothing meets holds its queue until a present, which
-    /// comes behind everything given before it and before what comes after.
     #[test]
-    fn a_present_goes_behind_everything_before_it_met_or_not() {
+    fn other_queue_stays_blocked_across_presents() {
         let lane = Lane::new();
         let log: Log = Default::default();
         let f = fence();
-        let run = |name| T::Run(name, log.clone());
-        lane.push(2, [T::Wait(f, 9), run("held")]);
-        lane.push(1, [run("draw")]);
+        FORCED_HERE.set(0);
+        lane.push(2, [T::Wait(f, 9), T::Run("held", log.clone())]);
+        for _ in 0..256 {
+            lane.push(1, [T::Present("present", log.clone())]);
+            look(&lane);
+        }
+        let presented = log.lock().unwrap();
+        assert_eq!(presented.len(), 256);
+        assert!(presented.iter().all(|op| op == "present"));
+        drop(presented);
+        assert_eq!(FORCED_HERE.get(), 0);
+
+        crate::fence::set(f as This, 9);
         look(&lane);
-        assert_eq!(
-            *log.lock().unwrap(),
-            ["draw"],
-            "the wait holds its queue and no other"
-        );
-        lane.push(1, [T::Present("present", log.clone())]);
-        lane.push(1, [run("next frame")]);
-        lane.push(2, [T::Wait(f, 10), run("held again")]);
+        assert_eq!(log.lock().unwrap().last().unwrap(), "held");
+        let state = lane.lock();
+        assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_present_may_advance_only_its_own_queue() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let other = fence();
+        let presenting = fence();
+        FORCED_HERE.set(0);
+        lane.push(2, [T::Wait(other, 9), T::Run("other", log.clone())]);
+        lane.push(1, [
+            T::Wait(presenting, 4),
+            T::Run("draw", log.clone()),
+            T::Present("present", log.clone()),
+            T::Run("next frame", log.clone()),
+        ]);
         look(&lane);
-        assert_eq!(
-            *log.lock().unwrap(),
-            ["draw", "held", "present", "next frame"]
-        );
+        assert_eq!(*log.lock().unwrap(), ["draw", "present", "next frame"]);
         assert_eq!(FORCED_HERE.get(), 1);
-        // The second wait is met by a signal of the CPU.
-        crate::fence::set(f as This, 10);
+        assert_eq!(value(presenting), 0);
+
+        crate::fence::set(other as This, 9);
         look(&lane);
-        assert_eq!(log.lock().unwrap().last().unwrap(), "held again");
+        assert_eq!(*log.lock().unwrap(), ["draw", "present", "next frame", "other"]);
         assert_eq!(FORCED_HERE.get(), 1);
         let state = lane.lock();
         assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
