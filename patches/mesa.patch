@@ -1310,9 +1310,9 @@ index 6abb751..105ff5b 100644
 +         }
 +      }
 +
-+      const bool can_defer_l2_wb = pdev->info.gfx_level >= GFX10 && !pdev->info.cp_sdma_ge_use_system_memory_scope;
-+      const bool can_defer_rb_wb = can_defer_l2_wb && device->ws->cs_mark_l2_wb_flags &&
++      const bool can_defer_l2_wb = pdev->info.gfx_level >= GFX10 && !pdev->info.cp_sdma_ge_use_system_memory_scope &&
 +                                   cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cmd_buffer->gang.cs;
++      const bool can_defer_rb_wb = can_defer_l2_wb && device->ws->cs_mark_l2_wb_flags;
 +      if (cmd_buffer->state.l2_wb_pending && !can_defer_rb_wb &&
 +          !(cmd_buffer->state.flush_bits & (AC_BARRIER_INV_L2 | AC_BARRIER_WB_L2))) {
 +         cmd_buffer->state.flush_bits |= AC_BARRIER_WB_L2;
@@ -6866,7 +6866,7 @@ index 7c01a41..156c1b8 100644
     uint32_t *last_cp_dma_header;
 +   /* Whether this CS deferred a buffer/non-renderable GL2 writeback to submit tail. */
 +   bool needs_l2_wb_tail;
-+   /* Cross-CB deferred RB GL2 writeback propagation within a vkQueueSubmit2. */
++   /* Cross-CB deferred GL2 writeback propagation within a vkQueueSubmit2. */
 +   bool leaves_rb_l2_wb;
 +   bool needs_pre_rb_l2_wb;
 +   bool clears_rb_l2_wb;
@@ -7045,7 +7045,7 @@ index 7c01a41..156c1b8 100644
 +{
 +   struct radv_amdgpu_cs *cs = radv_amdgpu_cs(_cs);
 +
-+   cs->needs_l2_wb_tail = true;
++   cs->needs_l2_wb_tail = cs->chain_rb_wb_dirty = true;
 +}
 +
 +static void
@@ -7056,7 +7056,7 @@ index 7c01a41..156c1b8 100644
 +   cs->leaves_rb_l2_wb = leaves_rb_wb;
 +   cs->needs_pre_rb_l2_wb = needs_pre_rb_wb;
 +   cs->clears_rb_l2_wb = clears_rb_wb;
-+   cs->chain_rb_wb_dirty = leaves_rb_wb;
++   cs->chain_rb_wb_dirty = leaves_rb_wb || cs->needs_l2_wb_tail;
 +   if (leaves_rb_wb)
 +      cs->needs_l2_wb_tail = true;
 +}
@@ -7104,7 +7104,7 @@ index 7c01a41..156c1b8 100644
  {
     struct radv_amdgpu_cs *acs = radv_amdgpu_cs(cs);
  
-+   acs->chain_rb_wb_dirty = acs->leaves_rb_l2_wb;
++   acs->chain_rb_wb_dirty = acs->leaves_rb_l2_wb || acs->needs_l2_wb_tail;
 +   acs->chain_rb_dirty = acs->leaves_rb_dirty;
 +
     if (!acs->chained_to)
@@ -7114,9 +7114,9 @@ index 7c01a41..156c1b8 100644
     if (!acs->chain_ib)
        return false;
  
-+   /* Do not directly chain across a deferred RB GL2 writeback into a CS that
-+    * consumes a STORAGE attachment before flushing L2; returning false leaves
-+    * next_cs in cs_array so cs_submit inserts a single l2_wb_tail IB right before it. */
++   /* Do not chain across deferred GL2 writes (including buffer-only writes) into a
++    * CS that needs a pre-RB/alias writeback; returning false leaves next_cs in
++    * cs_array so cs_submit inserts a single l2_wb_tail IB before the consumer. */
 +   const bool incoming_rb_wb = acs->chain_rb_wb_dirty;
 +   if (incoming_rb_wb && next_acs->needs_pre_rb_l2_wb)
 +      return false;
@@ -7128,8 +7128,8 @@ index 7c01a41..156c1b8 100644
     assert(cs->cdw <= cs->max_dw + 4);
  
     acs->chained_to = next_acs;
-+   next_acs->chain_rb_wb_dirty =
-+      next_acs->leaves_rb_l2_wb || (incoming_rb_wb && !next_acs->clears_rb_l2_wb);
++   next_acs->chain_rb_wb_dirty = next_acs->needs_l2_wb_tail || next_acs->leaves_rb_l2_wb ||
++      (incoming_rb_wb && !next_acs->clears_rb_l2_wb);
 +   next_acs->chain_rb_dirty =
 +      (incoming_rb & ~next_acs->clears_rb_dirty) | next_acs->leaves_rb_dirty;
  
@@ -7612,7 +7612,7 @@ index 7c01a41..156c1b8 100644
 +            for (struct radv_amdgpu_cs *c = head; c; c = c->chained_to) {
 +               if (c->needs_l2_wb_tail)
 +                  need_l2_wb = true;
-+               if (c->leaves_rb_l2_wb) {
++               if (c->leaves_rb_l2_wb || c->needs_l2_wb_tail) {
 +                  pending_rb_wb = true;
 +                  need_l2_wb = true;
 +               } else if (c->clears_rb_l2_wb) {
@@ -7674,7 +7674,7 @@ index 7c01a41..156c1b8 100644
 +                  }
 +                  dst[out_n++] = submit->cs_array[i];
 +                  for (struct radv_amdgpu_cs *c = head; c; c = c->chained_to) {
-+                     if (c->leaves_rb_l2_wb)
++                     if (c->leaves_rb_l2_wb || c->needs_l2_wb_tail)
 +                        p_rb_wb = true;
 +                     else if (c->clears_rb_l2_wb)
 +                        p_rb_wb = false;
