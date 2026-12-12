@@ -5885,18 +5885,25 @@ impl Host {
             self.queue.ExecuteCommandLists(&lists);
             EXECUTES[0].fetch_add(1, Ordering::Relaxed);
             self.card_sent();
-            let signalled = self.queue.Signal(&self.fence, *submitted);
-            if signalled.is_ok() {
-                FENCE_SENT.fetch_max(*submitted, Ordering::Release);
-                for list in runs {
-                    let (ua, uu, aa, au) = list.take_vsharp_rings_submitted();
-                    if (ua | uu | aa | au) != 0 {
-                        crate::records::on_list_vsharp_submitted(ua, uu, aa, au, *submitted);
-                    }
+            if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
+                fail(format_args!("host synchronous submission signal failed ({e})"));
+            }
+            FENCE_SENT.fetch_max(*submitted, Ordering::Release);
+            for list in runs {
+                let (ua, uu, aa, au) = list.take_vsharp_rings_submitted();
+                if (ua | uu | aa | au) != 0 {
+                    crate::records::on_list_vsharp_submitted(ua, uu, aa, au, *submitted);
                 }
             }
-            let waited =
-                signalled.and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+            #[cfg(test)]
+            let injected = sync_fence_tests::inject();
+            #[cfg(not(test))]
+            let injected = false;
+            let waited = if injected {
+                Err(windows::core::Error::empty())
+            } else {
+                self.fence.SetEventOnCompletion(*submitted, self.event)
+            };
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             match waited {
@@ -5904,17 +5911,26 @@ impl Host {
                     working(false);
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(*submitted));
-                    WaitForSingleObject(self.event, INFINITE);
+                    let result = WaitForSingleObject(self.event, INFINITE);
+                    if result.0 != 0 {
+                        tracing::warn!(status = result.0, "host submission event wait failed");
+                    }
                     stood(sent_at);
                     working(true);
                 }
-                Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                Err(e) => tracing::warn!(error = %e, "host submission event registration failed"),
             }
         }
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        let completed = if valid_sync_completion(completed, *submitted) {
+            completed
+        } else {
+            self.recover_sync_completion(completed, *submitted, runs)
+        };
+        #[cfg(test)]
+        sync_fence_tests::before_retirement(self, *submitted);
         let _ = &firsts;
-        preludes_sent(pooled, *submitted, unsafe {
-            self.fence.GetCompletedValue()
-        });
+        preludes_sent(pooled, *submitted, completed);
         placed_landed(this_submission);
         FINISHED.store(this_submission, Ordering::Release);
         if crate::framegen::direct() {
@@ -12302,5 +12318,118 @@ fn long_frame() {
                 "long frame"
             );
         }
+    }
+}
+
+fn valid_sync_completion(completed: u64, target: u64) -> bool {
+    completed != u64::MAX && completed >= target
+}
+
+impl Host {
+    #[cold]
+    fn recover_sync_completion(&self, mut completed: u64, target: u64, runs: &[&HostList]) -> u64 {
+        let began = crate::clock::Instant::now();
+        let working_before = working(false);
+        #[cfg(test)]
+        sync_fence_tests::release_test_gate();
+        while completed != u64::MAX && completed < target {
+            if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                completed = u64::MAX;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            completed = unsafe { self.fence.GetCompletedValue() };
+        }
+        stood(began);
+        working(working_before);
+        if completed == u64::MAX {
+            fail(format_args!(
+                "host GPU device removed after a submission of {} lists{}{}",
+                runs.len(),
+                self.removal_data(runs),
+                last_notes(runs)
+            ));
+        }
+        completed
+    }
+}
+
+#[cfg(test)]
+mod sync_fence_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    thread_local! {
+        static BLOCK: RefCell<Option<ID3D12Fence>> = const {RefCell::new(None)};
+        static PREMATURE: Cell<bool> = const {Cell::new(false)};
+    }
+    pub(super) fn inject() -> bool {
+        BLOCK.with(|b| b.borrow().is_some())
+    }
+    pub(super) fn release_test_gate() {
+        BLOCK.with(|b| {
+            if let Some(gate) = b.borrow().as_ref() {
+                unsafe {
+                    gate.Signal(1).unwrap();
+                }
+                println!("DR20_FENCE_FALLBACK actual pending fence");
+            }
+        });
+    }
+    pub(super) fn before_retirement(host: &Host, target: u64) {
+        let Some(block) = BLOCK.with(|b| b.borrow_mut().take()) else {
+            return;
+        };
+        let completed = unsafe { host.fence.GetCompletedValue() };
+        PREMATURE.set(completed < target || completed == u64::MAX);
+        println!("DR20_FENCE_BEFORE_RETIRE completed={completed} target={target}");
+        // In the corrected path the fallback has already completed.
+        // Preserve safe cleanup even if a future regression reaches here early.
+        if PREMATURE.get() {
+            unsafe {
+                block.Signal(1).unwrap();
+                host.fence.SetEventOnCompletion(target, host.event).unwrap();
+                assert_eq!(WaitForSingleObject(host.event, INFINITE).0, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_event_registration_must_not_reach_retirement() {
+        let host = host().expect("D3D12 host");
+        let list = host.new_list().expect("actual host list");
+        list.close();
+        let gate: ID3D12Fence =
+            unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+        // Queue cannot reach the submission's fence until we open gate.
+        unsafe {
+            host.queue.Wait(&gate, 1).unwrap();
+        }
+        BLOCK.with(|b| *b.borrow_mut() = Some(gate));
+        PREMATURE.set(false);
+        host.execute(&[&list]);
+        assert!(!inject(), "oracle reached retirement observation");
+        assert!(
+            !PREMATURE.get(),
+            "failed event registration fell through to retirement before GPU completion"
+        );
+        let normal = host.new_list().unwrap();
+        normal.close();
+        host.execute(&[&normal]);
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        println!("DR20_FENCE_NORMAL exact");
+    }
+
+    #[test]
+    fn completion_interval_excludes_removed_sentinel() {
+        let cases = [0, 1, 2, 127, 128, u64::MAX - 2, u64::MAX - 1, u64::MAX];
+        for target in cases {
+            for completed in cases {
+                assert_eq!(
+                    valid_sync_completion(completed, target),
+                    completed >= target && completed != u64::MAX
+                );
+            }
+        }
+        println!("DR20_FENCE_INTERVAL exact");
     }
 }
