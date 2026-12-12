@@ -14,7 +14,8 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use victory_formats::texture::{
-    Dimension, Error, LAYOUT_SWIZZLE, Layout, MAX_REPORTED_MIPS, MipReport, Resource, Texture,
+    Dimension, Error, LAYOUT_SWIZZLE, Layout, MAX_REPORTED_MIPS, MipReport, Resource, Swizzle,
+    Texture,
 };
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -107,7 +108,39 @@ pub(crate) extern "system" fn XGCreateTextureComputer(
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
     };
-    let Some(texture) = texture(&desc) else {
+    // The title immediately asks for the 64 KiB tiling of this 1D probe.
+    // Use a single 1x1 R8_UNORM mip. This display swizzle is supported by
+    // the 2D layout, so use it for storage while reporting the 1D dimension.
+    let (desc, storage) = match desc {
+        ResourceDesc {
+            dimension: TEXTURE_1D,
+            alignment: 0,
+            width: 1,
+            height: 1,
+            depth_or_array: 1,
+            mips: 0,
+            format: 0,
+            samples: 1,
+            quality: 0,
+            layout,
+            flags: 0x300000,
+        } if layout == LAYOUT_SWIZZLE | Swizzle::SW_64KB_D.0 => {
+            let desc = ResourceDesc {
+                format: 61, // DXGI_FORMAT_R8_UNORM
+                mips: 1,
+                ..desc
+            };
+            (
+                desc,
+                ResourceDesc {
+                    dimension: TEXTURE_2D,
+                    ..desc
+                },
+            )
+        }
+        _ => (desc, desc),
+    };
+    let Some(texture) = texture(&storage) else {
         tracing::warn!(?desc, "no texture layout");
         return E_INVALIDARG;
     };
@@ -706,6 +739,52 @@ mod tests {
             E_FAIL
         );
         assert_eq!(release(c), 0);
+    }
+
+    #[test]
+    fn zero_format_1d_probe_reports_one_tile() {
+        let probe = ResourceDesc {
+            dimension: TEXTURE_1D,
+            flags: 0x300000,
+            ..desc(1, 1, 0, 0, 0x10a)
+        };
+        let c = create(&probe);
+        // SAFETY: LayoutOut is plain data initialized by the layout query.
+        let mut l: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
+        let get: extern "system" fn(This, *mut LayoutOut) -> HRESULT = slot(c, 2);
+        assert_eq!(get(c, &mut *l), S_OK);
+        assert_eq!((l.dimension, l.mips, l.alignment), (TEXTURE_1D, 1, 65536));
+        assert_eq!(l.plane[0].element_bytes, 1);
+
+        let mut tiles = 0;
+        assert_eq!(
+            tiling(
+                c,
+                &mut tiles,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        assert_eq!(tiles, 1);
+        assert_eq!(release(c), 0);
+
+        let mut c = std::ptr::null_mut();
+        for bad in [
+            ResourceDesc { width: 2, ..probe },
+            ResourceDesc {
+                format: u32::MAX,
+                ..probe
+            },
+            ResourceDesc { mips: 1, ..probe },
+            ResourceDesc { flags: 0, ..probe },
+        ] {
+            assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
+            assert!(c.is_null());
+        }
     }
 
     #[test]
