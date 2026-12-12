@@ -744,6 +744,7 @@ Swap `VICTORY_BENCH=nort` for ray tracing off.
 | `VICTORY_TABLED_FIRST_DUE=0` | On by default: preserves a queued tabled texture slot's earliest due frame when rewritten every frame so it does not starve |
 | `VICTORY_PARTLY_CLAMP=0` | On by default: clamps SRV `MostDetailedMip` on partly mapped placed textures to the first fully mapped level until all mip pages arrive |
 | `VICTORY_KEEP_GPU_WRITTEN=0` | On by default: preserves individual GPU-written mip levels across deferred uploads from title memory |
+| `VICTORY_TEXBACK_RAM_STREAM_WRITES=1` | Use AVX streaming stores for texture readbacks of 64 KiB or more when both ends are in system RAM. Off by default |
 | `VICTORY_UNIFORM_GUEST_LOADS=1` | Off by default, experimental: uniform descriptor selection for guest loads proven uniform across a dispatch |
 | `VICTORY_CLUSTER_GUEST_LOADS=1` | Off by default, experimental: group up to eight consecutive guest loads proven on a common page |
 | `VICTORY_BAKE_SOURCES_ONLY=0` | On by default: prepare only named source textures for decoration bakes when the layout is recognized (`=0` forces the full broad texture pass before every bake) |
