@@ -3528,4 +3528,64 @@ mod tests {
             assert_eq!(release(o), 0);
         }
     }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires D3D12 resource destruction notifications"]
+    fn legacy_barrier_keeps_backing_through_delayed_submission() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
+        use windows::core::Interface;
+
+        static DROPPED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+        unsafe extern "system" fn destroyed(context: *mut std::ffi::c_void) {
+            // SAFETY: every registered context points to one of the static flags.
+            unsafe { &*context.cast::<AtomicBool>() }.store(true, Ordering::Release);
+        }
+
+        let host = crate::host::host().expect("D3D12 host");
+        let ([first, second], _heap) = crate::resource::test_barrier_alias_pair();
+        let depth = crate::resource::test_texture_2d(4, 4, 40, 6);
+        {
+            let twin = crate::resource::twin(depth).expect("depth colour twin");
+            let resources = [
+                crate::resource::host_resource(first).expect("alias before"),
+                crate::resource::host_resource(second).expect("alias after"),
+                &twin.colour.texture,
+            ];
+            for (texture, dropped) in resources.into_iter().zip(&DROPPED) {
+                let notifier = texture.cast::<ID3DDestructionNotifier>().expect("notifier");
+                // SAFETY: the flag is static and the resource is alive.
+                unsafe { notifier.RegisterDestructionCallback(Some(destroyed), (&raw const *dropped).cast()) }
+                    .expect("register destruction callback");
+            }
+        }
+
+        let mut recorded = boxed(0, std::ptr::null(), false);
+        let this: This = std::ptr::from_mut(&mut *recorded).cast();
+        let barriers = [
+            Barrier { kind: 1, flags: 0, first, second: second as u64, last: 0 },
+            Barrier { first: depth, ..UAV_BARRIER },
+        ];
+        barrier(this, barriers.len() as u32, barriers.as_ptr());
+        close(this);
+        for resource in [first, second, depth] {
+            assert_eq!(object::slot::<extern "system" fn(This) -> u32>(resource, 0x10)(resource), 0);
+        }
+
+        let unrelated = host.new_list().expect("unrelated list");
+        unrelated.close();
+        for _ in 0..132 {
+            host.execute(&[&unrelated]);
+        }
+        // Never submit the delayed recording if one of its objects was lost.
+        assert!(DROPPED.iter().all(|flag| !flag.load(Ordering::Acquire)));
+        let retained = host_list(this).expect("recorded host list");
+        host.execute(&[retained]);
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        retained.reset();
+        assert!(DROPPED.iter().all(|flag| flag.load(Ordering::Acquire)));
+        println!("BARRIER_LIFETIME_EXACT resources=3 unrelated_submissions=132");
+    }
+
 }

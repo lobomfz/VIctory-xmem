@@ -6104,6 +6104,70 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     Table(f)
 };
 
+/// Two actual D3D12 resources that alias the same heap range.
+#[cfg(all(test, windows))]
+pub(crate) fn test_barrier_alias_pair() -> (
+    [This; 2],
+    windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    let host = crate::host::host().expect("D3D12 host");
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 4,
+        Height: 4,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    // SAFETY: the descriptors and output slots match the D3D12 interfaces.
+    unsafe {
+        let size = host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes;
+        let mut heap = None;
+        host.device
+            .CreateHeap(
+                &D3D12_HEAP_DESC {
+                    SizeInBytes: size,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                    ..Default::default()
+                },
+                &mut heap,
+            )
+            .unwrap();
+        let heap: ID3D12Heap = heap.unwrap();
+        let pair = std::array::from_fn(|_| {
+            let title = test_texture_2d(4, 4, 28, 4);
+            let mut placed = None;
+            host.device
+                .CreatePlacedResource(
+                    &heap,
+                    0,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut placed,
+                )
+                .unwrap();
+            *resource(title).host.made.lock().unwrap() =
+                Some((std::sync::Arc::new(HostTexture::new(placed.unwrap(), 0)), None));
+            title
+        });
+        (pair, heap)
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_buffer(width: u64) -> This {
     let heap = HeapProperties {
