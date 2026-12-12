@@ -5286,6 +5286,7 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
+            crate::texture::pass::submission_finished();
             if let Some(at) = landed_at {
                 crate::framegen::landed(last, at);
             }
@@ -5917,6 +5918,7 @@ impl Host {
         });
         placed_landed(this_submission);
         FINISHED.store(this_submission, Ordering::Release);
+        crate::texture::pass::submission_finished();
         if crate::framegen::direct() {
             crate::framegen::landed(this_submission, std::time::Instant::now());
         }
