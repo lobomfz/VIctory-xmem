@@ -1868,13 +1868,52 @@ fn remap_input_geoms(
     changed.then_some(out)
 }
 
+// Only encode initialized R32 triangle index bytes. Kept leases round
+// the request up to 16 bytes, but the sanitizer writes complete triangles,
+// not alignment padding. Vertex/transform consumers exclude the lease.
+fn resident_index_bytes(
+    geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC], va: u64, asked: u64, width: u64,
+) -> Option<u64> {
+    let end = va.checked_add(width)?;
+    let overlaps = |at: u64, len: u64| -> Option<bool> {
+        if at == 0 || len == 0 { return Some(false); }
+        Some(at < end && at.checked_add(len)? > va)
+    };
+    let mut logical = None;
+    for g in geoms {
+        if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES { return None; }
+        let tri = unsafe { &g.Anonymous.Triangles };
+        if overlaps(tri.VertexBuffer.StartAddress,
+            u64::from(tri.VertexCount).checked_mul(tri.VertexBuffer.StrideInBytes)?)?
+            || overlaps(tri.Transform3x4, 48)?
+        { return None; }
+        if tri.IndexCount == 0 { continue; }
+        let stride = match tri.IndexFormat {
+            DXGI_FORMAT_R16_UINT => 2,
+            DXGI_FORMAT_R32_UINT => 4,
+            _ => return None,
+        };
+        let bytes = u64::from(tri.IndexCount) * stride;
+        if !overlaps(tri.IndexBuffer, bytes)? { continue; }
+        if tri.IndexFormat != DXGI_FORMAT_R32_UINT || tri.IndexBuffer != va
+            || !tri.IndexCount.is_multiple_of(3) || bytes > asked
+            || asked - bytes >= 16 || bytes > width
+            || logical.is_some_and(|old| old != bytes)
+        { return None; }
+        logical = Some(bytes);
+    }
+    let bytes = logical?;
+    remap_input_geoms(geoms, va, bytes, width, va)?;
+    Some(bytes)
+}
+
 static RESIDENT_SCANNED: AtomicU64 = AtomicU64::new(0);
 static RESIDENT_CURSOR: AtomicU64 = AtomicU64::new(0);
 // attempted, published, rejected, original bytes, packed bytes.
 static RESIDENT_INPUTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn resident_due(now: u64) -> bool {
-    resident::enabled()
+    resident::enabled() && demote_on()
         && now.saturating_sub(RESIDENT_SCANNED.load(Ordering::Relaxed)) >= 500
         && ALIVE.read()[Origin::Updatable as usize].0 > 0
 }
@@ -8769,24 +8808,16 @@ impl HwRtManager {
             }
             let choice = state.leases.iter().enumerate().filter_map(|(index, lease)| {
                 let buffer = lease.buffer.as_ref()?;
-                if !lease.kept || !(resident::MIN_BYTES..=resident::MAX_BYTES).contains(&lease.asked)
-                    || !lease.asked.is_multiple_of(4)
-                { return None; }
+                if !lease.kept { return None; }
                 let va = unsafe { buffer.GetGPUVirtualAddress() };
-                remap_input_geoms(&inputs.geoms, va, lease.asked, lease.bucket, va)?;
-                // R32 index blocks are more likely to have narrow integer
-                // spans than arbitrary floating-point vertex data.
-                let end = va.checked_add(lease.asked)?;
-                let score = inputs.geoms.iter().filter(|g| {
-                    if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES { return false; }
-                    let tri = unsafe { &g.Anonymous.Triangles };
-                    tri.IndexFormat == DXGI_FORMAT_R32_UINT && tri.IndexCount > 0
-                        && tri.IndexBuffer >= va && tri.IndexBuffer < end
-                }).count();
-                Some((score, index, va, lease.asked, lease.bucket))
-            }).max_by_key(|&(score, _, _, logical, _)| (score, logical));
+                let bytes = resident_index_bytes(&inputs.geoms, va, lease.asked, lease.bucket)?;
+                if !(resident::MIN_BYTES..=resident::MAX_BYTES).contains(&bytes) {
+                    return None;
+                }
+                Some((index, va, bytes, lease.bucket))
+            }).max_by_key(|&(_, _, logical, _)| logical);
             state.tried = true;
-            let Some((_, index, old_va, logical, width)) = choice else { continue };
+            let Some((index, old_va, logical, width)) = choice else { continue };
             let Some(buffer) = state.leases[index].buffer.as_ref() else { continue };
             let Some(job) = resident::encode(host, list, buffer, logical) else { continue };
             RESIDENT_INPUTS[0].fetch_add(1, Ordering::Relaxed);
