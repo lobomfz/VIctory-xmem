@@ -8767,17 +8767,26 @@ impl HwRtManager {
             if idle < 1_000 || idle >= demote_after(p.host.demotions.load(Ordering::Relaxed)).saturating_sub(1_000) {
                 continue;
             }
-            let choice = state.leases.iter().enumerate().find_map(|(index, lease)| {
+            let choice = state.leases.iter().enumerate().filter_map(|(index, lease)| {
                 let buffer = lease.buffer.as_ref()?;
                 if !lease.kept || !(resident::MIN_BYTES..=resident::MAX_BYTES).contains(&lease.asked)
-                    || !lease.asked.is_multiple_of(crate::compression::BLOCK_BYTES as u64)
+                    || !lease.asked.is_multiple_of(4)
                 { return None; }
                 let va = unsafe { buffer.GetGPUVirtualAddress() };
                 remap_input_geoms(&inputs.geoms, va, lease.asked, lease.bucket, va)?;
-                Some((index, va, lease.asked, lease.bucket))
-            });
+                // R32 index blocks are more likely to have narrow integer
+                // spans than arbitrary floating-point vertex data.
+                let end = va.checked_add(lease.asked)?;
+                let score = inputs.geoms.iter().filter(|g| {
+                    if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES { return false; }
+                    let tri = unsafe { &g.Anonymous.Triangles };
+                    tri.IndexFormat == DXGI_FORMAT_R32_UINT && tri.IndexCount > 0
+                        && tri.IndexBuffer >= va && tri.IndexBuffer < end
+                }).count();
+                Some((score, index, va, lease.asked, lease.bucket))
+            }).max_by_key(|&(score, _, _, logical, _)| (score, logical));
             state.tried = true;
-            let Some((index, old_va, logical, width)) = choice else { continue };
+            let Some((_, index, old_va, logical, width)) = choice else { continue };
             let Some(buffer) = state.leases[index].buffer.as_ref() else { continue };
             let Some(job) = resident::encode(host, list, buffer, logical) else { continue };
             RESIDENT_INPUTS[0].fetch_add(1, Ordering::Relaxed);

@@ -18,8 +18,8 @@ pub(crate) fn enabled() -> bool {
 // One workgroup owns a FOR16 block. Each lane loads its four words once;
 // the reduction selects the exact base and rejects any overflowing block.
 const ENCODE: &str = r#"
-#define RS "RootConstants(num32BitConstants=2,b0), SRV(t0), UAV(u0), UAV(u1)"
-cbuffer Args : register(b0) { uint blocks; uint payload_off; };
+#define RS "RootConstants(num32BitConstants=3,b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Args : register(b0) { uint blocks; uint payload_off; uint valid_words; };
 ByteAddressBuffer src : register(t0);
 RWByteAddressBuffer dst : register(u0);
 RWByteAddressBuffer status : register(u1);
@@ -29,7 +29,19 @@ groupshared uint highs[64];
 [numthreads(64,1,1)]
 void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     if (group.x >= blocks) return;
-    uint4 v = src.Load4(group.x * 1024u + lane * 16u);
+    uint word = group.x * 256u + lane * 4u;
+    uint4 v;
+    if (word + 4u <= valid_words) {
+        v = src.Load4(word * 4u);
+    } else {
+        // Pad the last block with its first real word, without reading
+        // uninitialized bytes outside the supplied logical range.
+        uint fill = src.Load(group.x * 1024u);
+        v = uint4(fill,fill,fill,fill);
+        if (word < valid_words) v.x = src.Load(word * 4u);
+        if (word + 1u < valid_words) v.y = src.Load((word + 1u) * 4u);
+        if (word + 2u < valid_words) v.z = src.Load((word + 2u) * 4u);
+    }
     lows[lane] = min(min(v.x,v.y),min(v.z,v.w));
     highs[lane] = max(max(v.x,v.y),max(v.z,v.w));
     GroupMemoryBarrierWithGroupSync();
@@ -146,7 +158,7 @@ pub(crate) fn encode(
     raw: &ID3D12Resource, logical: u64,
 ) -> Option<Arc<Pending>> {
     if !(MIN_BYTES..=MAX_BYTES).contains(&logical)
-        || !logical.is_multiple_of(BLOCK_BYTES as u64)
+        || !logical.is_multiple_of(4)
     {
         return None;
     }
@@ -156,7 +168,9 @@ pub(crate) fn encode(
     {
         return None;
     }
-    let blocks = u32::try_from(logical / BLOCK_BYTES as u64).ok()?;
+    let blocks = u32::try_from(logical.div_ceil(BLOCK_BYTES as u64)).ok()?;
+    let padded = u64::from(blocks) * BLOCK_BYTES as u64;
+    let valid_words = u32::try_from(logical / 4).ok()?;
     let payload_off = (blocks * 4).next_multiple_of(16);
     let physical = u64::from(payload_off) + u64::from(blocks) * 512;
     let packed_desc = D3D12_RESOURCE_DESC { Width: physical, ..raw_desc };
@@ -191,8 +205,8 @@ pub(crate) fn encode(
         list.ResourceBarrier(&[transition(&status, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         list.SetComputeRootSignature(&pipe.root);
         list.SetPipelineState(&pipe.pso);
-        let args = [blocks, payload_off];
-        list.SetComputeRoot32BitConstants(0, 2, args.as_ptr().cast(), 0);
+        let args = [blocks, payload_off, valid_words];
+        list.SetComputeRoot32BitConstants(0, 3, args.as_ptr().cast(), 0);
         list.SetComputeRootShaderResourceView(1, raw.GetGPUVirtualAddress());
         list.SetComputeRootUnorderedAccessView(2, buffer.GetGPUVirtualAddress());
         list.SetComputeRootUnorderedAccessView(3, status.GetGPUVirtualAddress());
@@ -205,7 +219,7 @@ pub(crate) fn encode(
         list.CopyBufferRegion(&readback, 0, &status, 0, 4);
     }
     Some(Arc::new(Pending {
-        packed: Arc::new(Packed { buffer, logical, payload_off, allocation, published: AtomicBool::new(false), _reservation: reservation }),
+        packed: Arc::new(Packed { buffer, logical: padded, payload_off, allocation, published: AtomicBool::new(false), _reservation: reservation }),
         readback, _status: status, _zero: zero, complete: AtomicBool::new(false),
     }))
 }
@@ -257,10 +271,11 @@ mod tests {
     #[ignore = "requires a D3D12 device"]
     fn production_resident_encode_materialize_exact_and_reject() {
         let host = crate::host::host().expect("host GPU");
-        const N: usize = 2 << 20;
+        // Non-block-aligned data verifies the guarded last-block path.
+        const N: usize = (2 << 20) - 12;
         for reject in [false, true] {
             let mut expected = vec![0u8; N];
-            for (b, block) in expected.chunks_exact_mut(BLOCK_BYTES).enumerate() {
+            for (b, block) in expected.chunks_mut(BLOCK_BYTES).enumerate() {
                 let base = ((b as u32).wrapping_mul(65537)) & 0x7fff_0000;
                 for (i, word) in block.chunks_exact_mut(4).enumerate() {
                     let v = base + (((i as u32 * 313) ^ b as u32) & 65535);
