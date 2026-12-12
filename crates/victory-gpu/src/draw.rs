@@ -8578,3 +8578,126 @@ pub(crate) fn b9_coverage_word_for_test(mask: u64, dword: u32) -> u32 {
     state.set_quad_mask(mask);
     state.host_word(false, victory_shader::emit::USER_PIXEL_SAMPLES, 0, dword, None)
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12"]
+fn rebound_stride_tables_gpu_readback_exact() {
+    use windows::core::s;
+
+    const WORDS: usize = 32;
+    const BYTES: u64 = (WORDS * 4) as u64;
+    let host = crate::host::host().expect("D3D12 host");
+    let list = host.new_list().expect("open list");
+    let heaps = [
+        crate::descriptor::test_stride_heap(),
+        crate::descriptor::test_stride_heap(),
+    ];
+    let patterns: [[u32; WORDS]; 2] = std::array::from_fn(|heap| {
+        std::array::from_fn(|word| {
+            0x1357_0000u32.wrapping_add((heap as u32) << 24) ^ (word as u32 * 0x101)
+        })
+    });
+    let addresses = heaps.each_ref().map(|heap| {
+        let table = heap.host().expect("host heap");
+        let buffer = table.strides_buffer().expect("stride table");
+        assert!(unsafe { buffer.GetGPUVirtualAddress() } != 0);
+        table.strides_gpu().expect("stride address")
+    });
+    assert_ne!(addresses[0], addresses[1]);
+    for (heap, pattern) in heaps.iter().zip(&patterns) {
+        let buffer = heap.host().unwrap().strides_buffer().unwrap();
+        let mut data = std::ptr::null_mut();
+        unsafe {
+            buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data))
+                .expect("map stride data");
+            assert!(!data.is_null());
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), data.cast::<u32>(), WORDS);
+            buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: BYTES as usize }));
+        }
+    }
+
+    let shader = crate::host::compile(
+        r#"
+#define RS "SRV(t0), UAV(u0)"
+ByteAddressBuffer strides : register(t0);
+RWByteAddressBuffer result : register(u0);
+[RootSignature(RS)]
+[numthreads(32, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    result.Store(id.x * 4, strides.Load(id.x * 4));
+}
+"#,
+        s!("main"),
+        s!("cs_5_1"),
+    ).expect("compile stride reader");
+    let root: ID3D12RootSignature = unsafe {
+        host.device.CreateRootSignature(0, &shader).expect("stride reader root")
+    };
+    let pso: ID3D12PipelineState = unsafe {
+        host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: shader.as_ptr().cast(),
+                BytecodeLength: shader.len(),
+            },
+            ..Default::default()
+        }).expect("stride reader PSO")
+    };
+    let outputs: [ID3D12Resource; 3] =
+        std::array::from_fn(|_| host.uav_buffer(BYTES).expect("output"));
+    let readback = host.read_back_buffer(BYTES * 3).expect("readback");
+    let mut state = Box::<State>::default();
+    let order = [0usize, 1, 0];
+    for (i, &index) in order.iter().enumerate() {
+        state.set_heaps(&[std::ptr::from_ref(heaps[index].as_ref()).cast()]);
+        let gpu = state.heap_buffers(&list).expect("bound stride address");
+        assert_eq!(gpu, addresses[index]);
+        assert_eq!(list.kept_len(), if i == 0 { 1 } else { 2 }, "stride retention at rebind {i}");
+        unsafe {
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.SetComputeRootShaderResourceView(0, gpu);
+            list.list.SetComputeRootUnorderedAccessView(1, outputs[i].GetGPUVirtualAddress());
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &outputs[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &outputs[i], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(&readback, i as u64 * BYTES, &outputs[i], 0, BYTES);
+        }
+    }
+    let retained = list.kept_len();
+    for _ in 0..128 {
+        assert_eq!(state.heap_buffers(&list), Some(addresses[0]));
+        assert_eq!(list.kept_len(), 2);
+    }
+    assert_eq!(list.kept_len(), retained);
+    drop(state);
+    drop(heaps);
+    assert_eq!(list.kept_len(), 2);
+    list.close();
+    let unrelated = host.new_list().expect("unrelated list");
+    unrelated.close();
+    for _ in 0..132 {
+        host.execute(&[&unrelated]);
+    }
+    host.execute(&[&list]);
+    unsafe {
+        host.device.GetDeviceRemovedReason().expect("stride reader device");
+        let mut data = std::ptr::null_mut();
+        readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: (BYTES * 3) as usize }), Some(&mut data))
+            .expect("map readback");
+        assert!(!data.is_null());
+        let words = std::slice::from_raw_parts(data.cast::<u32>(), WORDS * 3);
+        for (i, &index) in order.iter().enumerate() {
+            assert_eq!(&words[i * WORDS..(i + 1) * WORDS], &patterns[index]);
+        }
+        readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+    }
+    list.reset();
+    assert_eq!(list.kept_len(), 0);
+    println!("STRIDE_GPU_EXACT heaps=2 dispatches=3 words=96 owners_released=true reset=true");
+}
