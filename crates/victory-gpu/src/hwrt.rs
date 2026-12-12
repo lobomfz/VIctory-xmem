@@ -14230,6 +14230,51 @@ mod tests {
         assert_eq!(kept.gone, [0; 4]);
     }
 
+    #[test]
+    fn resident_private_index_range_and_remap_exact() {
+        let old = 0x1000_0000u64;
+        let new = 0x2000_0000u64;
+        let mut g = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 0,
+                    IndexFormat: DXGI_FORMAT_R32_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 65535,
+                    VertexCount: 65536,
+                    IndexBuffer: old,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: 0x3000_0000, StrideInBytes: 12,
+                    },
+                },
+            },
+        };
+        let logical = 65535 * 4;
+        let asked = (logical as u64).next_multiple_of(16);
+        let width = asked.next_power_of_two();
+        assert_eq!(resident_index_bytes(&[g], old, asked, width), Some(logical as u64));
+        let mapped = remap_input_geoms(&[g], old, logical as u64, width, new).unwrap();
+        let tri = unsafe { &mapped[0].Anonymous.Triangles };
+        assert_eq!(tri.IndexBuffer, new);
+        assert_eq!(tri.VertexBuffer.StartAddress, 0x3000_0000);
+        assert_eq!(tri.IndexCount, 65535);
+        unsafe { g.Anonymous.Triangles.IndexCount = 65536; }
+        assert!(resident_index_bytes(&[g], old, asked, width).is_none());
+        unsafe {
+            g.Anonymous.Triangles.IndexCount = 65535;
+            g.Anonymous.Triangles.VertexBuffer.StartAddress = old + 4;
+        }
+        assert!(resident_index_bytes(&[g], old, asked, width).is_none());
+        unsafe {
+            g.Anonymous.Triangles.VertexBuffer.StartAddress = 0x3000_0000;
+            g.Anonymous.Triangles.IndexBuffer = old + 4;
+        }
+        assert!(resident_index_bytes(&[g], old, asked, width).is_none());
+        assert!(remap_input_geoms(&[g], old, logical as u64, width, new).is_none());
+    }
+
     // --- Updatable structures the title stopped updating ---
 
     const UPDATABLE: i32 = FLAG_ALLOW_UPDATE | REHYDRATE_FLAGS;
