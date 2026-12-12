@@ -5470,7 +5470,11 @@ impl<'a> Lower<'a> {
         }) {
             return 0;
         }
-        let (bits, residue) = self.s.m.low_bits_of(lo, 8);
+        let (bits, residue) = if super::vector_guest_proof() {
+            self.s.m.vector_guest_low_bits(lo, 8)
+        } else {
+            self.s.m.low_bits_of(lo, 8)
+        };
         let mut loads = [(0, 0, 0); MOST];
         let mut count = 0;
         let mut end = offset;

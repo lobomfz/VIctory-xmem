@@ -314,6 +314,9 @@ fn build() -> [u8; 32] {
         }
         if victory_shader::emit::cluster_guest_loads() {
             bytes.extend_from_slice(b"bounded guest global load clusters v2");
+            if victory_shader::emit::vector_guest_proof() {
+                bytes.extend_from_slice(b"vector guest known bits v1\0");
+            }
         }
         bytes
     });
