@@ -238,6 +238,11 @@ impl Materialization {
         unsafe { self.raw.GetGPUVirtualAddress() }
     }
 
+    #[cfg(test)]
+    pub(super) fn raw_resource(&self) -> &ID3D12Resource {
+        &self.raw
+    }
+
     /// The caller retires this object after the consuming submission.
     /// Leaves the reconstructed buffer readable by the BLAS builder.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
@@ -262,6 +267,76 @@ impl Materialization {
 
 
 #[cfg(test)]
+pub(super) fn run_production_encode_materialize_exact_and_reject() {
+    let host = crate::host::host().expect("host GPU");
+    // Non-block-aligned data verifies the guarded last-block path.
+    const N: usize = (2 << 20) - 12;
+    for reject in [false, true] {
+        let mut expected = vec![0u8; N];
+        for (b, block) in expected.chunks_mut(BLOCK_BYTES).enumerate() {
+            let base = ((b as u32).wrapping_mul(65537)) & 0x7fff_0000;
+            for (i, word) in block.chunks_exact_mut(4).enumerate() {
+                let v = base + (((i as u32 * 313) ^ b as u32) & 65535);
+                word.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        if reject { expected[..4].copy_from_slice(&u32::MAX.to_le_bytes()); }
+        let raw = host.uav_buffer(N as u64).unwrap();
+        let (upload, ptr) = host.upload_buffer(N as u64).unwrap();
+        assert!(!ptr.is_null());
+        let list = host.new_list().unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(expected.as_ptr(), ptr, N);
+            list.list.ResourceBarrier(&[transition(&raw, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.list.CopyBufferRegion(&raw, 0, &upload, 0, N as u64);
+            list.list.ResourceBarrier(&[transition(&raw, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        }
+        let pending = encode(host, &list.list, &raw, N as u64).expect("production encode");
+        assert!(pending.finish(host).is_none());
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        pending.mark_complete();
+        let decoded = pending.finish(host);
+        assert_eq!(decoded.is_none(), reject);
+        drop(upload);
+        let back = host.read_back_buffer(N as u64).unwrap();
+        let materialized = if let Some(packed) = decoded {
+            assert!(packed.bytes() < N as u64);
+            drop(raw);
+            let temp = packed.prepare(host).unwrap();
+            temp.record(&list.list);
+            unsafe {
+                list.list.ResourceBarrier(&[transition(&temp.raw, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&back, 0, &temp.raw, 0, N as u64);
+            }
+            Some(temp)
+        } else {
+            // Incompressible data was rejected; the original is intact.
+            unsafe {
+                list.list.ResourceBarrier(&[transition(&raw, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&back, 0, &raw, 0, N as u64);
+            }
+            list.keep(&raw);
+            None
+        };
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        unsafe {
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut ptr = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut ptr)).unwrap();
+            assert!(!ptr.is_null());
+            assert_eq!(std::slice::from_raw_parts(ptr.cast::<u8>(), N), expected.as_slice());
+            back.Unmap(0, None);
+        }
+        drop(materialized);
+    }
+    println!("SGM6_PRODUCTION_ENCODE exact=1 rejected_raw_exact=1 materialized=1");
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -270,71 +345,6 @@ mod tests {
     #[test]
     #[ignore = "requires a D3D12 device"]
     fn production_resident_encode_materialize_exact_and_reject() {
-        let host = crate::host::host().expect("host GPU");
-        // Non-block-aligned data verifies the guarded last-block path.
-        const N: usize = (2 << 20) - 12;
-        for reject in [false, true] {
-            let mut expected = vec![0u8; N];
-            for (b, block) in expected.chunks_mut(BLOCK_BYTES).enumerate() {
-                let base = ((b as u32).wrapping_mul(65537)) & 0x7fff_0000;
-                for (i, word) in block.chunks_exact_mut(4).enumerate() {
-                    let v = base + (((i as u32 * 313) ^ b as u32) & 65535);
-                    word.copy_from_slice(&v.to_le_bytes());
-                }
-            }
-            if reject { expected[..4].copy_from_slice(&u32::MAX.to_le_bytes()); }
-            let raw = host.uav_buffer(N as u64).unwrap();
-            let (upload, ptr) = host.upload_buffer(N as u64).unwrap();
-            assert!(!ptr.is_null());
-            let list = host.new_list().unwrap();
-            unsafe {
-                std::ptr::copy_nonoverlapping(expected.as_ptr(), ptr, N);
-                list.list.ResourceBarrier(&[transition(&raw, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.list.CopyBufferRegion(&raw, 0, &upload, 0, N as u64);
-                list.list.ResourceBarrier(&[transition(&raw, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-            }
-            let pending = encode(host, &list.list, &raw, N as u64).expect("production encode");
-            assert!(pending.finish(host).is_none());
-            list.close();
-            host.execute(&[&list]);
-            list.reset();
-            pending.mark_complete();
-            let decoded = pending.finish(host);
-            assert_eq!(decoded.is_none(), reject);
-            drop(upload);
-            let back = host.read_back_buffer(N as u64).unwrap();
-            let materialized = if let Some(packed) = decoded {
-                assert!(packed.bytes() < N as u64);
-                drop(raw);
-                let temp = packed.prepare(host).unwrap();
-                temp.record(&list.list);
-                unsafe {
-                    list.list.ResourceBarrier(&[transition(&temp.raw, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.list.CopyBufferRegion(&back, 0, &temp.raw, 0, N as u64);
-                }
-                Some(temp)
-            } else {
-                // Incompressible data was rejected; the original is intact.
-                unsafe {
-                    list.list.ResourceBarrier(&[transition(&raw, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.list.CopyBufferRegion(&back, 0, &raw, 0, N as u64);
-                }
-                list.keep(&raw);
-                None
-            };
-            list.close();
-            host.execute(&[&list]);
-            list.reset();
-            unsafe {
-                host.device.GetDeviceRemovedReason().unwrap();
-                let mut ptr = std::ptr::null_mut();
-                back.Map(0, None, Some(&mut ptr)).unwrap();
-                assert!(!ptr.is_null());
-                assert_eq!(std::slice::from_raw_parts(ptr.cast::<u8>(), N), expected.as_slice());
-                back.Unmap(0, None);
-            }
-            drop(materialized);
-        }
-        println!("SGM6_PRODUCTION_ENCODE exact=1 rejected_raw_exact=1 materialized=1");
+        run_production_encode_materialize_exact_and_reject();
     }
 }

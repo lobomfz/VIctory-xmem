@@ -1935,6 +1935,11 @@ impl Drop for ResidentCardLease {
 }
 
 #[cfg(test)]
+pub(crate) fn card_reserved_bytes() -> u64 {
+    CARD_RESERVED.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
 #[test]
 fn resident_card_budget_lives_until_last_lease() {
     static USED: AtomicU64 = AtomicU64::new(0);

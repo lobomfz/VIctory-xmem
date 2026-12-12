@@ -8769,19 +8769,22 @@ impl HwRtManager {
         use std::ops::Bound::{Excluded, Unbounded};
         let cursor = RESIDENT_CURSOR.load(Ordering::Relaxed);
         let mut recorded = 0;
-        for (&va, p) in ledger.map.range((Excluded(cursor), Unbounded))
-            .chain(ledger.map.range(..=cursor)).take(256)
+        for (&va, entry) in registry.range((Excluded(cursor), Unbounded))
+            .chain(registry.range(..=cursor)).take(256)
         {
             RESIDENT_CURSOR.store(va, Ordering::Relaxed);
+            let Some(p) = ledger.map.get(&va) else { continue };
             let Some(inputs) = p.inputs.as_ref() else { continue };
             if Arc::strong_count(inputs) != 1 { continue; }
             let mut state = inputs.storage.lock().unwrap_or_else(|e| e.into_inner());
-            let current = registry.get(&va).is_some_and(|e|
-                demote_verdict(e.host.serial, e.last_seq, Some(p)) == Demote::Go);
+            let current = demote_verdict(entry.host.serial, entry.last_seq, Some(p)) == Demote::Go;
             if let Some(pending) = state.pending.as_ref() {
                 if !pending.job.complete() { continue; }
                 let pending = state.pending.take().unwrap();
-                if current && let Some(data) = pending.job.finish(host) {
+                let matches_slot = state.leases.get(pending.index)
+                    .and_then(|l| l.buffer.as_ref())
+                    .is_some_and(|b| unsafe { b.GetGPUVirtualAddress() } == pending.old_va);
+                if current && matches_slot && let Some(data) = pending.job.finish(host) {
                     let raw = state.leases.swap_remove(pending.index);
                     let old_bytes = raw.bucket;
                     RESIDENT_INPUTS[1].fetch_add(1, Ordering::Relaxed);
@@ -14260,17 +14263,13 @@ mod tests {
         assert_eq!(tri.IndexBuffer, new);
         assert_eq!(tri.VertexBuffer.StartAddress, 0x3000_0000);
         assert_eq!(tri.IndexCount, 65535);
-        unsafe { g.Anonymous.Triangles.IndexCount = 65536; }
+        g.Anonymous.Triangles.IndexCount = 65536;
         assert!(resident_index_bytes(&[g], old, asked, width).is_none());
-        unsafe {
-            g.Anonymous.Triangles.IndexCount = 65535;
-            g.Anonymous.Triangles.VertexBuffer.StartAddress = old + 4;
-        }
+        g.Anonymous.Triangles.IndexCount = 65535;
+        g.Anonymous.Triangles.VertexBuffer.StartAddress = old + 4;
         assert!(resident_index_bytes(&[g], old, asked, width).is_none());
-        unsafe {
-            g.Anonymous.Triangles.VertexBuffer.StartAddress = 0x3000_0000;
-            g.Anonymous.Triangles.IndexBuffer = old + 4;
-        }
+        g.Anonymous.Triangles.VertexBuffer.StartAddress = 0x3000_0000;
+        g.Anonymous.Triangles.IndexBuffer = old + 4;
         assert!(resident_index_bytes(&[g], old, asked, width).is_none());
         assert!(remap_input_geoms(&[g], old, logical as u64, width, new).is_none());
     }
