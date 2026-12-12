@@ -822,4 +822,4 @@ SDK of `setup.sh sdk`, which the build uses already, so there is no extra step.
 
 ### Low-memory Linux hosts
 
-`SWAP_MAX_MB` sets the systemd scope's swap limit in MiB (default 2048; 0 disables swap). It does not create swap or increase GPU memory. Increase it only if the host has sufficient configured swap. During play startup, a warning names each AMD DRM card with less than 10 GiB of GTT; check the selected GPU before changing kernel settings. The warning does not automatically change kernel parameters or cap memory.
+`SWAP_MAX_MB` sets the swap limit of the game's memory cap (a systemd scope on systemd hosts; without systemd, a cgroup v2 child when your user may write one, otherwise `tools/session.sh` watches the game's memory and stops it at the cap, without a swap limit) in MiB (default 2048; 0 disables swap). It does not create swap or increase GPU memory. Increase it only if the host has sufficient configured swap. During play startup, a warning names each AMD DRM card with less than 10 GiB of GTT; check the selected GPU before changing kernel settings. The warning does not automatically change kernel parameters or cap memory.

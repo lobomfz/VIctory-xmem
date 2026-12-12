@@ -6777,3 +6777,11 @@ Every merged run below recorded **`0` HWRT losses**, **`0` `>100 ms` stalls**, *
 - **Drafts & non-perf/non-fix PRs out of scope:** Drafts (`#995`, `#985`, `#980`, `#976`, `#971`, `#968`, `#819`, `#801`, `#800`, `#799`), feature/tooling PRs (`#1043`, `#1004`, `#990`, `#964`, `#963`, `#942`, `#882`, `#868`, `#736`, `#734`, `#702`, `#701`, `#685`), and minor launcher/docs/CI-only PRs (`#1082`, `#1026`, `#1024`, `#1021`, `#1020`, `#1015`, `#1010`, `#979`, `#975`, `#972`, `#970`, `#966`, `#885`, `#871`, `#869`, `#867`, `#865`, `#811`, `#808`, `#804`, `#789`, `#783`, `#782`, `#770`).
 
 
+
+## Init-independent game sessions (`tools/session.sh`)
+
+What changed: `run.sh`, `build.sh` and the launcher no longer require systemd. On a systemd host the same `systemd-run` / `systemctl` calls run as before. On any other init, `tools/session.sh` keeps pid files in `local/run/sessions/`, stops a session by its session id (so double-forked children are included), and caps memory with a writable cgroup v2 child, or else a PSS watchdog (2 s poll, no swap limit, no soft limit). `systemd-run` is no longer a required tool in `setup.sh` or the launcher installer.
+
+How it was checked: syntax checks, launcher tests (134), `tools/test-*.sh`, and a manual run of the non-systemd path (exit codes, list/stop, orphan stop, watchdog stop at a 40 MiB cap, idle background job). Not measured: the systemd path, the cgroup path and `./run.sh play` on a real session. [inference] The systemd path behaves as before because the original commands are unchanged.
+
+Expected run result: no change in fps or hitching; this is not a performance change.

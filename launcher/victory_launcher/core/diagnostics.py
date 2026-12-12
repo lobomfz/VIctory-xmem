@@ -251,7 +251,7 @@ def collect_report(
 
     kernel_log = _run(
         runner,
-        HostCommand(argv=("sh", "-c", "journalctl -k -b --no-pager -o short-iso 2>&1 | "
+        HostCommand(argv=("sh", "-c", "{ journalctl -k -b --no-pager -o short-iso 2>/dev/null || dmesg 2>&1; } | "
                           "grep -iE 'amdgpu|drm|gpu|ring|oom|segfault' | tail -n 150")),
     )
     highlight_src: list[str] = []
@@ -268,7 +268,7 @@ def collect_report(
             session_kernel_log = _run(
                 runner,
                 HostCommand(argv=("sh", "-c",
-                    'journalctl -k -b --no-pager -o short-iso --since "$1" 2>&1 | '
+                    '{ journalctl -k -b --no-pager -o short-iso --since "$1" 2>/dev/null || dmesg 2>&1; } | '
                     "grep -iE 'amdgpu|drm|gpu|ring|oom|segfault' | tail -n 150",
                     "sh", start.strftime("%Y-%m-%d %H:%M:%S"))),
             )
@@ -322,7 +322,7 @@ def collect_report(
     ))
     parts.append(_section(
         "Running game sessions (um-*.scope)",
-        _run(runner, HostCommand(argv=("systemctl", "--user", "list-units", "--no-legend", "--plain", "um-*.scope"))),
+        _run(runner, HostCommand(argv=("bash", str(repo / "tools" / "session.sh"), "list")) if repo is not None else HostCommand(argv=("true",))),
     ))
     parts.append(_section("Kernel messages about the GPU and memory (this boot)", kernel_log))
     parts.append(_section(

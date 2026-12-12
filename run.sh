@@ -7,6 +7,8 @@ for kv in "${given[@]}"; do
 done
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 source "$root/tools/built.sh"
+# systemd hosts: the same systemctl calls as ever; other inits: pid files (tools/session.sh).
+sess="$root/tools/session.sh"
 mode=$1; shift
 case "$mode" in
   shaders|warm|play) ;;
@@ -36,17 +38,17 @@ fi
 if [ ! -d "${GAME:-}" ]; then stop "no game" "write GAME=/path/to/your/dump in $root/run.conf"; fi
 # Stop any idle post-exit tail warming pass before starting a new session
 # so it never contends for the Wine prefix or caches.
-if [ "${VICTORY_WARM_REST_CHILD:-0}" != 1 ] && systemctl --user is-active -q um-warm-rest.service 2>/dev/null; then
+if [ "${VICTORY_WARM_REST_CHILD:-0}" != 1 ] && "$sess" active um-warm-rest.service 2>/dev/null; then
   echo "Stopping background pipeline warming (um-warm-rest.service)..."
-  systemctl --user stop um-warm-rest.service 2>/dev/null || true
+  "$sess" stop um-warm-rest.service 2>/dev/null || true
 fi
 # One run at a time: two share the prefix and the caches, the second fails
 # with "Access denied (os error 5)" and its exit stops the wineserver under
 # the first (both runs of 11:09 and of 11:22 on 2026-12-02 ended together).
-running=$(systemctl --user list-units --state=active --no-legend 'um-*.scope' 2>/dev/null | awk '{print $1; exit}')
+running=$("$sess" list 2>/dev/null | head -n 1)
 if [ -n "$running" ]; then
   echo "already running ($running): it shows no window while it prepares shaders and pipelines."
-  echo "Progress: tail -f $state/run/last.log    Stop it: systemctl --user stop $running"
+  echo "Progress: tail -f $state/run/last.log    Stop it: $sess stop $running"
   exit 1
 fi
 if [ -z "${EXE:-}" ]; then
@@ -359,9 +361,12 @@ esac
 rm -f "$root/local/restart"
 # While the game runs the PC neither sleeps nor counts as idle.
 inhibit=()
-if command -v systemd-inhibit >/dev/null && systemd-inhibit --what=sleep:idle true 2>/dev/null; then
-  inhibit=(systemd-inhibit --what=sleep:idle --who=VIctory "--why=game running ($mode)")
-fi
+for tool in systemd-inhibit elogind-inhibit; do
+  if command -v "$tool" >/dev/null && "$tool" --what=sleep:idle true 2>/dev/null; then
+    inhibit=("$tool" --what=sleep:idle --who=VIctory "--why=game running ($mode)")
+    break
+  fi
+done
 # Steam uses the caller's UID in its overlay socket name. Keep the existing
 # root mapping outside Steam and for system Wine (which can bind-mount a patched server).
 uid_map=-rnm
@@ -384,8 +389,11 @@ case "${STEAM_UID_MAP:-auto}" in
 esac
 if [ "${VICTORY_WARM_REST_CHILD:-0}" = 1 ]; then
   unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
-else
+elif "$sess" systemd; then
   "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_limit" -- \
+    unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+else
+  "${inhibit[@]}" "$sess" run "um-$mode-$$.scope" "${cap}M" "${swap_limit}M" - -- \
     unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 fi
 code=$?
@@ -416,7 +424,7 @@ if [ -n "$again" ]; then
   # one is taken from what is available now. Wait for its unit to end, then
   # until available memory has stopped growing (at most 60 s).
   for _ in $(seq 30); do
-    systemctl --user is-active -q "um-$mode-$$.scope" || break
+    "$sess" active "um-$mode-$$.scope" || break
     sleep 1
   done
   sync
@@ -434,19 +442,24 @@ fi
 # in a detached, idle-priority background systemd unit (`VICTORY_WARM_REST=0` disables).
 if [ "$mode" = play ] && [ "$code" -eq 0 ] && [ -z "$bench" ] &&
    [ "${VICTORY_WARM:-1}" != 0 ] && [ "${VICTORY_WARM_REST:-1}" != 0 ] &&
-   command -v systemd-run >/dev/null; then
+   { ! "$sess" systemd || command -v systemd-run >/dev/null; }; then
   for _ in $(seq 5); do
-    systemctl --user is-active -q "um-$mode-$$.scope" || break
+    "$sess" active "um-$mode-$$.scope" || break
     sleep 1
   done
   rest_log="$state/run/warm-rest.log"
-  if systemd-run --user --unit=um-warm-rest --collect -q \
-       --working-directory="$root" \
-       --setenv=VICTORY_WARM_REST_CHILD=1 \
-       -p Nice=19 -p CPUSchedulingPolicy=idle \
-       -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_limit" \
-       -p "StandardOutput=file:$rest_log" -p "StandardError=append:$rest_log" -- \
-       "$root/run.sh" warm VICTORY_WARM_ALL=1 2>/dev/null; then
+  if if "$sess" systemd; then
+       systemd-run --user --unit=um-warm-rest --collect -q \
+         --working-directory="$root" \
+         --setenv=VICTORY_WARM_REST_CHILD=1 \
+         -p Nice=19 -p CPUSchedulingPolicy=idle \
+         -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_limit" \
+         -p "StandardOutput=file:$rest_log" -p "StandardError=append:$rest_log" -- \
+         "$root/run.sh" warm VICTORY_WARM_ALL=1 2>/dev/null
+     else
+       (cd "$root" && "$sess" run um-warm-rest.service "${cap}M" "${swap_limit}M" - --idle --bg "$rest_log" \
+         --env VICTORY_WARM_REST_CHILD=1 -- "$root/run.sh" warm VICTORY_WARM_ALL=1)
+     fi; then
     echo "Background pipeline warming started (um-warm-rest.service; log: $rest_log)."
   fi
 fi

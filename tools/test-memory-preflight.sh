@@ -23,5 +23,5 @@ grep -q 'card0 AMD GPU GTT is 8192 MiB' <<<"$out"
 ! grep -q 'card1\|card2\|HDMI' <<<"$out"
 test -z "$(gtt_preflight "$drm/no-cards")"
 grep -Fq 'swap_limit=$(memory_swap_limit' "$root/run.sh"
-grep -Fq 'MemorySwapMax=$swap_limit' "$root/run.sh"
+grep -Fq 'MemorySwapMax=$swap_limit' "$root/run.sh" && grep -Fq '"${swap_limit}M"' "$root/run.sh"
 echo MEMORY_PREFLIGHT_PASS

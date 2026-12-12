@@ -58,7 +58,12 @@ fi
 cd "$root"
 source "$root/tools/built.sh"
 built=$(source_id) || built=
-systemd-run --user --scope --collect -q -p "MemoryHigh=${MEM_HIGH:-$((ram*2/5))M}" -p "MemoryMax=${MEM_MAX:-$((ram*9/20))M}" -p MemorySwapMax=4G -- \
+if "$root/tools/session.sh" systemd; then
+  wrap=(systemd-run --user --scope --collect -q -p "MemoryHigh=${MEM_HIGH:-$((ram*2/5))M}" -p "MemoryMax=${MEM_MAX:-$((ram*9/20))M}" -p MemorySwapMax=4G --)
+else
+  wrap=("$root/tools/session.sh" run "um-build-$$.scope" "${MEM_MAX:-$((ram*9/20))M}" 4G "${MEM_HIGH:-$((ram*2/5))M}" --)
+fi
+"${wrap[@]}" \
   nice -n 12 timeout -k 8s "${BUILD_TIMEOUT:-1800}s" cargo "${cargo_args[@]}" --locked "${profile_args[@]}" -j "${JOBS:-$(nproc)}" -p "${PKG:-victory}" ${extra_args[@]+"${extra_args[@]}"}
 # The game's binary carries what it was built from, for run.sh to compare.
 if [ "${cargo_args[0]}" = build ] && [ "${PKG:-victory}" = victory ] && [ -n "$built" ]; then

@@ -139,27 +139,17 @@ def build_script_command(
     )
 
 
-def list_active_scopes_command() -> HostCommand:
-    """Query active VIctory systemd user scopes (`um-*.scope`)."""
-    return HostCommand(
-        argv=(
-            "systemctl",
-            "--user",
-            "list-units",
-            "--state=active",
-            "--no-legend",
-            "--plain",
-            "um-*.scope",
-        )
-    )
+def list_active_scopes_command(repo: Path) -> HostCommand:
+    """Query live VIctory sessions (`um-*.scope`): systemd units, or pid files on other inits."""
+    return HostCommand(argv=("bash", str(repo / "tools" / "session.sh"), "list"), cwd=repo)
 
 
-def stop_scopes_command(units: Sequence[str]) -> HostCommand:
-    """Stop one or more active `um-*.scope` systemd user units."""
+def stop_scopes_command(repo: Path, units: Sequence[str]) -> HostCommand:
+    """Stop one or more live `um-*.scope` sessions (systemctl on systemd hosts)."""
     clean = [u for u in units if u.startswith("um-") and u.endswith(".scope")]
     if not clean:
         raise ValueError("No valid um-*.scope units to stop")
-    return HostCommand(argv=("systemctl", "--user", "stop", *clean))
+    return HostCommand(argv=("bash", str(repo / "tools" / "session.sh"), "stop", *clean), cwd=repo)
 
 
 def parse_active_scopes(output: str) -> list[str]:

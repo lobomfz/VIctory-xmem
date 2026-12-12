@@ -226,23 +226,27 @@ class StreamingTask:
                 pass
 
 
-def query_active_scopes() -> list[str]:
-    """Return active `um-*.scope` systemd user units on the host."""
-    res = run_sync(list_active_scopes_command(), timeout=5.0)
+def query_active_scopes(repo: Path | None) -> list[str]:
+    """Return live `um-*.scope` sessions on the host."""
+    if repo is None:
+        return []
+    res = run_sync(list_active_scopes_command(repo), timeout=5.0)
     if res.returncode != 0:
         return []
     return parse_active_scopes(res.stdout)
 
 
-def stop_active_scopes(units: list[str] | None = None) -> tuple[bool, str]:
-    """Cleanly stop active `um-*.scope` units on the host via `systemctl --user stop`."""
-    target = units if units is not None else query_active_scopes()
+def stop_active_scopes(repo: Path | None, units: list[str] | None = None) -> tuple[bool, str]:
+    """Cleanly stop live `um-*.scope` sessions on the host via `tools/session.sh stop`."""
+    if repo is None:
+        return True, "No repository selected."
+    target = units if units is not None else query_active_scopes(repo)
     if not target:
         return True, "No active VIctory scope running."
-    res = run_sync(stop_scopes_command(target), timeout=15.0)
+    res = run_sync(stop_scopes_command(repo, target), timeout=30.0)
     if res.returncode == 0:
         return True, f"Stopped {', '.join(target)}"
-    return False, res.stderr.strip() or f"systemctl stop exited with {res.returncode}"
+    return False, res.stderr.strip() or f"stop exited with {res.returncode}"
 
 
 def query_expected_source_id(repo: Path) -> str:
