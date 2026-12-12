@@ -27,6 +27,8 @@ pub mod builder_lean;
 mod capture;
 #[cfg(windows)]
 mod compose;
+#[cfg(windows)]
+mod compression;
 pub mod console;
 pub(crate) mod vrs;
 #[cfg(all(windows, feature = "diagnostics"))]
