@@ -703,6 +703,7 @@ Swap `VICTORY_BENCH=nort` for ray tracing off.
 | `VICTORY_WARM_JOBS=<n>`, `VICTORY_WARM_SYNC=1` | Processes that prepare pipelines (half the processors, at most 16; lower it if preparing stalls); sync each prepared file to the disk as before |
 | `VICTORY_LIST_JOBS=<n>` | Threads that translate command lists during play. Accepts 1–16 and uses at most the available logical CPUs. Automatic uses up to 10 |
 | `VICTORY_KEEP_HOST_BUFFERS=0` | On by default. Keeps host list and prelude command memory instead of recreating allocators every 60 s while VRAM stays within 92% of budget, avoiding AMDGPU GPUVM unmap/TLB flush bursts |
+| `VICTORY_ALLOCATOR_REMAKE_SPREAD_MS` | Default `0`. Spreads eligible age-based allocator replacements over this many milliseconds when VRAM has room. The two-remakes-per-100-ms limit still applies |
 | `VICTORY_BATCH_FINAL=0`, `VICTORY_RENEW_IN_PASS=0` | Both on by default: keep indirect clamp batches across title barriers that do not finalize indirect arguments, and fold the list's first budget renewal into its single-group clamp pass |
 | `VICTORY_INDIRECT_BATCH_WIDE=0`, `VICTORY_INDIRECT_BATCH_SOURCES=8` | Wide 1,024-job / 4-source chunked indirect clamp table is on by default (`VICTORY_INDIRECT_BATCH_WIDE=0` returns to 256-job tables; `VICTORY_INDIRECT_BATCH_SOURCES=8` widens to 8 sources per table) |
 | `VICTORY_INDIRECT_SPLIT_AFTER_WRITE=0` | On by default. Reclamps indirect draw and mesh arguments after compute writes to avoid reusing stale culling counts. |
