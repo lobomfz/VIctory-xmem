@@ -6696,3 +6696,14 @@ Audited all 12 open PRs from `@nightvertex` (`#1060`–`#1071`, originally based
   - Clean 25 s unmodified release smoke boot (`victory.exe` on `90e0fb90`): logged `skipped=1 ring1_base=0x0 ring1_state=0x0` once (`207 ms` before `host mesh shader support`), latched ready, reached `frame=16384` (`925 FPS` menu) with `0` crashes, `0` hook warnings, and `0` false-positive `hang watch:` dumps past 20 s.
   - Offline & Wine suites: `bash -n`, `8/8` `tools/test-*.sh`, `123/123` `launcher/tests`, portable Rust (`victory-core` 46, `victory-formats` 88, `victory-game` 4, `victory-pe` 32, `victory-pipeline` 7, `victory-shader` 335), and Wine (`victory-loader` 147/147, `victory` bin 36/36, `victory-hle` 306/306, `victory-gpu` 666/666).
 
+
+---
+
+## Issue `#1107` Part 1 — Spare RT Build Memory Goes Sooner on a Card Short of Memory (`fix/hwrt-lease-trim-under-pressure`)
+
+- **What changed (`crates/victory-gpu/src/hwrt.rs`):** while the card is at 92% of its budget (`host::card_over_budget_lately`) or an allocation was refused in the last 500 ms (`residency::upload_refused`), a spare piece of either `LeasePool` goes after `1 s` without a taker instead of `10 s`. The piece given back last of each size up to 4 MiB keeps its `10 s` (under 8 MiB a pool). With neither signal nothing changes. The two `LeasePool` report lines end with the pieces and MB let go this way.
+- **Why (logs of an RX 9070 XT 16 GB, 1440p FSR Quality, hardware RT, builds of 2026-12-09 and 2026-12-10, five sessions):** the spare of the builds' pool was `107` to `186 MB` (session medians, at most `256 MB`), of which `43` to `91 MB` (medians, at most `255 MB`) had no taker in the last 5 to 10 s.
+- **How it was checked:** `victory-gpu` under Wine `693/693` (52 ignored), with a new test for the two idle times, the warm piece of each size, pieces in use every frame, and a pool that does not age; `victory` builds.
+- **Not measured in the game.** In those five sessions and one benchmark the card never had less than `1,492 MB` free, and the signal needs about `1,300 MB` on 16 GB: there the change would have done nothing.
+- **What a run should show `[inference]`:** on a card with room, the new counters at `0` and the same frame times. On a 12 GB card or at heavier settings, the counters rising and tens of MB less spare while short of memory; `buffers made since the start` may rise, and if its milliseconds rise with it the second is too short.
+- **Not done:** part 2 of the issue (`Ledger<T>.map` as a `BTreeMap`).
