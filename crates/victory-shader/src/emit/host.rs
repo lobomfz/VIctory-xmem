@@ -1185,6 +1185,8 @@ pub enum View<'a> {
     Texture(u32, u32, &'a [[f32; 4]]),
     /// A mipmapped RGBA32F 2D texture SRV (width, height, mip count, texels in mip order).
     TextureMips(u32, u32, u16, &'a [[f32; 4]]),
+    /// An RGBA32F 3D SRV with mip levels, with x then y then z changing within each level.
+    Volume(u32, u32, u16, u16, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
     Cube(u32, u16, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
@@ -1379,15 +1381,21 @@ impl Host {
                         };
                         dev.CreateShaderResourceView(None, Some(&desc), at);
                     }
-                    View::Texture(..) | View::TextureMips(..) | View::Cube(..) => {
-                        let (w, h, mut texels, faces, mips) = match *v {
-                            View::Texture(w, h, t) => (w, h, t, 1, 1),
-                            View::TextureMips(w, h, mips, t) => (w, h, t, 1, mips),
-                            View::Cube(n, mips, t) => (n, n, t, 6, mips),
+                    View::Texture(..) | View::TextureMips(..) | View::Volume(..) | View::Cube(..) => {
+                        let (w, h, depth, mut texels, faces, mips) = match *v {
+                            View::Texture(w, h, t) => (w, h, 1, t, 1, 1),
+                            View::TextureMips(w, h, mips, t) => (w, h, 1, t, 1, mips),
+                            View::Volume(w, h, depth, mips, t) => (w, h, depth, t, 1, mips),
+                            View::Cube(n, mips, t) => (n, n, 1, t, 6, mips),
                             _ => unreachable!(),
                         };
                         let mut desc = texture(w, h, D3D12_RESOURCE_FLAG_NONE);
-                        desc.DepthOrArraySize = faces as u16;
+                        if matches!(v, View::Volume(..)) {
+                            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+                            desc.DepthOrArraySize = depth;
+                        } else {
+                            desc.DepthOrArraySize = faces as u16;
+                        }
                         desc.MipLevels = mips;
                         let tex = make(
                             D3D12_HEAP_TYPE_DEFAULT,
@@ -1397,17 +1405,19 @@ impl Host {
                         for sub in 0..u32::from(mips) * faces {
                             let mip = sub % u32::from(mips);
                             let (w, h) = ((w >> mip).max(1), (h >> mip).max(1));
+                            let depth = (u32::from(depth) >> mip).max(1);
+                            let rows = h as usize * depth as usize;
                             let pitch = (w as usize * 16).next_multiple_of(256);
                             let upload = make(
                                 D3D12_HEAP_TYPE_UPLOAD,
-                                &buffer((pitch * h as usize) as u64, D3D12_RESOURCE_FLAG_NONE),
+                                &buffer((pitch * rows) as u64, D3D12_RESOURCE_FLAG_NONE),
                                 D3D12_RESOURCE_STATE_GENERIC_READ,
                             )?;
                             let mut p = std::ptr::null_mut();
                             upload.Map(0, None, Some(&mut p)).map_err(err)?;
-                            let (level, rest) = texels.split_at((w * h) as usize);
+                            let (level, rest) = texels.split_at(w as usize * rows);
                             texels = rest;
-                            for y in 0..h as usize {
+                            for y in 0..rows {
                                 let row = &level[y * w as usize..(y + 1) * w as usize];
                                 std::ptr::copy_nonoverlapping(
                                     row.as_ptr().cast::<u8>(),
@@ -1418,12 +1428,14 @@ impl Host {
                             upload.Unmap(0, None);
                             let mut at_face = subresource(&tex);
                             at_face.Anonymous.SubresourceIndex = sub;
+                            let mut source = footprint(&upload, w, h);
+                            source.Anonymous.PlacedFootprint.Footprint.Depth = depth;
                             list.CopyTextureRegion(
                                 &at_face,
                                 0,
                                 0,
                                 0,
-                                &footprint(&upload, w, h),
+                                &source,
                                 None,
                             );
                             keep.push(upload);

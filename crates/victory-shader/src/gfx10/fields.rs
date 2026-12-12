@@ -843,7 +843,8 @@ fn data_dwords(name: &str) -> u8 {
 }
 
 /// Address dwords of an image opcode: offset, bias, compare, derivatives,
-/// coordinates, then LOD/clamp/mip, packed in pairs with `a16`.
+/// coordinates, then LOD/clamp/mip. A16 packs coordinates and LOD/clamp/mip.
+/// The G16 opcode independently packs each gradient direction.
 fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     // (coordinates, derivatives per direction) for 1D 2D 3D CUBE 1D_ARRAY
     // 2D_ARRAY 2D_MSAA 2D_MSAA_ARRAY.
@@ -880,9 +881,48 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     } else if name.contains("_mip") {
         packed += 1;
     }
-    if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
+    let derivs = if name.ends_with("_g16") {
+        2 * derivs.div_ceil(2)
     } else {
-        whole + 2 * derivs + packed
+        2 * derivs
+    };
+    let packed = if a16 { packed.div_ceil(2) } else { packed };
+    whole + derivs + packed
+}
+
+#[cfg(test)]
+mod gradient_address_tests {
+    use super::*;
+
+    #[test]
+    fn g16_and_a16_pack_independently() {
+        for (dim, full, a16, g16, both) in [(0, 3, 3, 3, 3), (1, 6, 5, 4, 3), (2, 9, 8, 7, 6)] {
+            assert_eq!(image_addr_dwords("image_sample_d", dim, false), full);
+            assert_eq!(image_addr_dwords("image_sample_d", dim, true), a16);
+            assert_eq!(image_addr_dwords("image_sample_d_g16", dim, false), g16);
+            assert_eq!(image_addr_dwords("image_sample_d_g16", dim, true), both);
+        }
+    }
+
+    #[test]
+    fn nsa_image_gradients_stop_at_the_encoded_address_registers() {
+        for (words, expected, opcode) in [
+            ([0xF088_010A, 0x4040_0A01, 0x0B09_0507, 0xBF81_0000],
+             vec![1, 7, 5, 9, 11], "image_sample_d"),
+            ([0xF088_010B, 0x0040_0A01, 0x0B09_0507, 0xBF81_0000],
+             vec![1, 7, 5, 9], "image_sample_d_g16"),
+        ] {
+            let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let decoded = crate::gfx10::decode(&code).unwrap();
+            assert_eq!(decoded.len(), 2);
+            assert_eq!(decoded[0].name(), Some(opcode));
+            assert_eq!(decoded[1].name(), Some("s_endpgm"));
+            for wave64 in [false, true] {
+                let Fields::Image { addr, .. } = decoded[0].fields(wave64) else {
+                    panic!("expected image operands");
+                };
+                assert_eq!(addr, expected.iter().map(|&r| vector(r, 1)).collect::<Vec<_>>());
+            }
+        }
     }
 }
