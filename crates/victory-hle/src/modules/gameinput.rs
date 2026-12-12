@@ -2350,9 +2350,14 @@ mod host {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+                    .filter(|vk| !(0x10..=0x12).contains(vk))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                    // The bindings name a key by its place on a US keyboard;
+                    // the key the system reports is the one at that place on
+                    // the player's layout (`VICTORY_KEYBOARD_LAYOUT`).
+                    .map(victory_core::keyboard::to_position)
+                    .filter(|vk| !down.contains(vk))
                     .collect();
                 down.extend(held);
             }
@@ -2362,14 +2367,22 @@ mod host {
             }
             down.into_iter()
                 .map(|vk| KeyState {
-                    // Ensure extended navigation keys (Arrow/Insert/Delete/Home/End/PgUp/PgDn)
-                    // carry the 0xE000 prefix RAGE's keyboard mapper expects.
                     scan_code: {
-                        // SAFETY: plain query.
-                        let sc = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
-                        match vk {
-                            0x21..=0x28 | 0x2D | 0x2E => sc | 0xE000,
-                            _ => sc,
+                        // The scan code of the key's place on a US keyboard, which
+                        // is the place the key sits at on the player's layout too.
+                        // Ensure extended navigation keys (Arrow/Insert/Delete/Home/End/PgUp/PgDn)
+                        // carry the 0xE000 prefix RAGE's keyboard mapper expects.
+                        let place = victory_core::keyboard::us_scan(vk);
+                        if place != 0 {
+                            place as u32
+                        } else {
+                            // SAFETY: plain query.
+                            let sc =
+                                unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+                            match vk {
+                                0x21..=0x28 | 0x2D | 0x2E => sc | 0xE000,
+                                _ => sc,
+                            }
                         }
                     },
                     virtual_key: vk,
@@ -2428,13 +2441,14 @@ mod host {
             if victory_core::menu::is_open() {
                 return PadState::default();
             }
-            let key_down = |vk: i32| {
-                // SAFETY: plain async key state query.
-                unsafe { GetAsyncKeyState(vk) < 0 }
-            };
+            // The keys are named by their place on a US keyboard; the key the
+            // system reports is the one at that place on the player's layout
+            // (`VICTORY_KEYBOARD_LAYOUT`).
+            let key_down = |vk: i32| victory_core::keyboard::held(vk as u8);
 
             // Toggle mouse-look lock with F2 (0x71, layout-independent) or
-            // VK_OEM_3 (0xC0, `` ` `` / `~` on US layouts).
+            // the key at the `` ` `` place (0xC0 on US layouts; whatever key
+            // the player's layout puts there).
             let toggle_down = key_down(0x71) || key_down(0xC0);
             if toggle_down && !self.toggle_was_down {
                 let next = !self.mouse_locked;

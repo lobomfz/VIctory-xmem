@@ -39,7 +39,7 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_ADD, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_F10, VK_LEFT,
+    VK_ADD, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_F10, VK_LEFT,
     VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -321,8 +321,10 @@ const CHORDS: [(u16, Chord); 11] = [
 ];
 
 fn key_down(vk: u16) -> bool {
-    // SAFETY: plain Windows key-state query.
-    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+    // The keys are named by their place on a US keyboard; the key the system
+    // reports is the one at that place on the player's layout
+    // (`VICTORY_KEYBOARD_LAYOUT`).
+    victory_core::keyboard::held(vk as u8)
 }
 
 fn foreground_is_ours() -> bool {

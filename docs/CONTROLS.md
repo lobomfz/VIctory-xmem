@@ -4,6 +4,18 @@
 
 A connected controller works, as does the keyboard and mouse while the window has focus.
 
+### Keyboard layout
+
+The bindings name each key by its *place* on a US keyboard, not by the letter printed on
+it, and the key at each place is the one your layout puts there. So they follow whatever
+keyboard you use: on an AZERTY keyboard `ZQSD` drives the left stick (the `W` place is the
+key labelled `Z`), on a QWERTZ one `Y` and `Z` exchange (`WASD` is unaffected), and the
+on-screen keycaps show the keys you actually press. The arrows, the function keys and the
+keypad sit at the same place on every layout and are unaffected.
+
+`VICTORY_KEYBOARD_LAYOUT=us` drives the bindings by the key's label instead (the old
+behaviour): you then press the keys labelled `W`/`A`/`S`/`D` whatever your layout is.
+
 ### Native PC layout (default, `VICTORY_NATIVE_INPUT=1`)
 
 By default, Victory maps keyboard keys, mouse buttons, and scroll wheel directly to the title's active in-game actions using [`config/native-keys.default.txt`](../config/native-keys.default.txt), while raw mouse input drives:

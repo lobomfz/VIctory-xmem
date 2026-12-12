@@ -4,9 +4,11 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`keyboard`]: which key a binding means on the player's keyboard.
 
 pub mod bench;
 pub mod config;
+pub mod keyboard;
 pub mod logging;
 pub mod menu;
 pub mod pad;
