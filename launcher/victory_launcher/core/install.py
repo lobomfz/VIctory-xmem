@@ -84,7 +84,7 @@ PROGRAM_PACKAGES: Mapping[str, Mapping[str, Sequence[str]]] = {
         "llvm-lib": ["llvm"], "x86_64-w64-mingw32-gcc": ["mingw64-gcc"],
         "x86_64-w64-mingw32-g++": ["mingw64-gcc-c++"], "x86_64-w64-mingw32-strip": ["mingw64-binutils"],
         "widl": ["wine-devel"], "make": ["make"], "flex": ["flex"], "bison": ["bison"],
-        "systemd-run": ["systemd"], "unshare": ["util-linux"], "wine": ["wine"],
+        "unshare": ["util-linux"], "wine": ["wine"],
     },
     "apt": {
         "rustup": ["rustup"], "cargo": ["rustup"], "git": ["git"], "curl": ["curl"], "unzip": ["unzip"],
@@ -93,7 +93,7 @@ PROGRAM_PACKAGES: Mapping[str, Mapping[str, Sequence[str]]] = {
         "llvm-lib": ["llvm"], "x86_64-w64-mingw32-gcc": ["gcc-mingw-w64-x86-64"],
         "x86_64-w64-mingw32-g++": ["g++-mingw-w64-x86-64"], "x86_64-w64-mingw32-strip": ["binutils-mingw-w64-x86-64"],
         "widl": ["wine64-tools"], "make": ["make"], "flex": ["flex"], "bison": ["bison"],
-        "systemd-run": ["systemd"], "unshare": ["util-linux"], "wine": ["wine"],
+        "unshare": ["util-linux"], "wine": ["wine"],
     },
     "pacman": {
         "rustup": ["rustup"], "cargo": ["rustup"], "git": ["git"], "curl": ["curl"], "unzip": ["unzip"],
@@ -102,7 +102,7 @@ PROGRAM_PACKAGES: Mapping[str, Mapping[str, Sequence[str]]] = {
         "llvm-lib": ["llvm"], "x86_64-w64-mingw32-gcc": ["mingw-w64-gcc"],
         "x86_64-w64-mingw32-g++": ["mingw-w64-gcc"], "x86_64-w64-mingw32-strip": ["mingw-w64-binutils"],
         "widl": ["wine"], "make": ["make"], "flex": ["flex"], "bison": ["bison"],
-        "systemd-run": ["systemd"], "unshare": ["util-linux"], "wine": ["wine"],
+        "unshare": ["util-linux"], "wine": ["wine"],
     },
 }
 

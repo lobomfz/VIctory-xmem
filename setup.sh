@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 if (( EUID == 0 )); then
-  echo "run setup.sh as your normal user, not with sudo: the build uses systemd-run --user and must not leave root-owned files in the checkout"
+  echo "run setup.sh as your normal user, not with sudo: the build must not leave root-owned files in the checkout"
   exit 1
 fi
 source "$(dirname "$(readlink -f "$0")")/env.sh"
@@ -171,7 +171,7 @@ step_tools() {
       missing+=(rustup)
     fi
   fi
-  for t in git curl unzip tar xz python3 pkg-config ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip cargo make flex bison systemd-run unshare; do
+  for t in git curl unzip tar xz python3 pkg-config ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip cargo make flex bison unshare; do
     if [ "$t" = cargo ] && (( rustup_init )); then continue; fi
     if [ "$t" = clang-cl ]; then
       find_clang_cl >/dev/null || missing+=("$t")

@@ -1108,7 +1108,7 @@ def detect_warm_rest_status(repo: Path) -> tuple[bool, str]:
     active = False
     try:
         res = subprocess.run(
-            ["systemctl", "--user", "is-active", "--quiet", "um-warm-rest.service"],
+            ["bash", str(repo / "tools" / "session.sh"), "active", "um-warm-rest.service"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=1.0,

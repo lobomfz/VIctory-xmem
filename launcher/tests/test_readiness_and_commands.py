@@ -119,8 +119,8 @@ class ReadinessAndCommandsTests(unittest.TestCase):
         )
         units = parse_active_scopes(scopes_out)
         self.assertEqual(units, ["um-play-12345.scope"])
-        stop_cmd = stop_scopes_command(units)
-        self.assertEqual(stop_cmd.argv, ("systemctl", "--user", "stop", "um-play-12345.scope"))
+        stop_cmd = stop_scopes_command(Path("/repo"), units)
+        self.assertEqual(stop_cmd.argv, ("bash", "/repo/tools/session.sh", "stop", "um-play-12345.scope"))
 
         db_out = (
             "ID           | NAME                 | STATUS             | IMAGE\n"

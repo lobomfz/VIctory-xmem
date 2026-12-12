@@ -532,7 +532,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 check_remote=False,
                 cached_remote_heads=cached_heads or None,
             )
-            scopes = host.query_active_scopes()
+            scopes = host.query_active_scopes(self._repo)
             GLib.idle_add(self._apply_refresh_results, repo, expected_id, cache, readiness, history, catalog, scopes)
 
         threading.Thread(target=_worker, name="refresh-status", daemon=True).start()
@@ -696,7 +696,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
     def _on_scope_poll_tick(self) -> bool:
         def _worker() -> None:
-            scopes = host.query_active_scopes()
+            scopes = host.query_active_scopes(self._repo)
             GLib.idle_add(self._apply_polled_scopes, scopes)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -1074,15 +1074,15 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self.refresh_all()
 
     def stop_active(self) -> None:
-        """Stop active game/warm via `systemctl --user stop um-*.scope` + child terminate fallback."""
+        """Stop active game/warm via `tools/session.sh stop um-*.scope` + child terminate fallback."""
         self._queued_steps.clear()
         task = self._active_task
 
         def _worker() -> None:
-            scopes = host.query_active_scopes()
+            scopes = host.query_active_scopes(self._repo)
             msg = "Stopping active task…"
             if scopes:
-                ok, stop_msg = host.stop_active_scopes(scopes)
+                ok, stop_msg = host.stop_active_scopes(self._repo, scopes)
                 msg = stop_msg if ok else f"Stop warning: {stop_msg}"
             if task is not None:
                 task.terminate()
