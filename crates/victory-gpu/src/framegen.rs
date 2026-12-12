@@ -38,6 +38,7 @@ use windows::core::Interface;
 use crate::host::HostList;
 use crate::resource::HostTexture;
 
+pub(crate) mod edge;
 mod slot;
 pub(crate) use slot::Trigger;
 
@@ -433,6 +434,7 @@ pub(crate) fn load(dir: &Path) -> Result<String, String> {
         }
     };
     let _ = API.set(api);
+    edge::loaded(dir);
     Ok(path.display().to_string())
 }
 
@@ -1365,7 +1367,12 @@ impl Presentation {
                 max_render: render,
                 format: ffx_surface_format(self.format).unwrap_or(RGBA8_UNORM),
             };
-            Context::create(self.api, &mut args.header)
+            let mut create = || Context::create(self.api, &mut args.header);
+            if id == self.api.generator {
+                edge::create(create)
+            } else {
+                create()
+            }
         };
         let (created, with_device) = match create_with(generator_id) {
             Ok(context) => (Ok(context), with_device),
