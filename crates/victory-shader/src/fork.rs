@@ -113,4 +113,5 @@
 //! by default in `bitcode/opt`, and static upper-bound SGPR loop proof in `counted`.
 //! 20: Unreachable CFG blocks pruned before SSA (old-main `31e7e781`, with
 //! `ccfd8463`; there the bump was `64ced94c`, TRANSLATOR_VERSION 20 to 21).
-pub const FORK_TRANSLATOR_REVISION: u32 = 20;
+//! 21: Route compact FSSM pixel exports to their enabled color targets.
+pub const FORK_TRANSLATOR_REVISION: u32 = 21;

@@ -6632,3 +6632,22 @@ Audited all 12 open PRs from `@nightvertex` (`#1060`–`#1071`, originally based
 
 
 
+
+## Compact FSSM pixel color exports
+
+FSSM stage data gives the enabled logical targets in `CB_SHADER_MASK`.
+A dense export run that covers all enabled targets now writes their
+signature rows in order. Incomplete export sets keep direct numbering.
+The translator revision is 21 so cached shader outputs and pipelines use
+the corrected mapping.
+
+Shader `280967ad158cee0b` enabled targets 0, 2 and 4 and carried exports in
+slots 0, 1 and 2. DXC disassembly showed 8 channel writes before the change
+and 12 after it. The used mask for `SV_Target4` changed from empty to `xyzw`.
+The two single-target blur shaders `99c77b686a2d332c` and `fd67a8f1ed9dbd52`
+were byte-identical across the two translators. All six shader outputs
+passed the Microsoft DXIL validator under Fedora Wine. The native shader
+suite passed 315 tests and reported 4 ignored tests. Live mirror comparison
+is pending.
+
+The routing adapts iPixzl's change. [Larp #3260](https://github.com/larpcity/larp/pull/3260)

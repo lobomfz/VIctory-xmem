@@ -798,6 +798,94 @@ fn export_format_fits(
     }
 }
 
+/// Maps FSSM color exports to the shader signature. When every enabled
+/// target is written through a dense run of export slots, that run follows
+/// the enabled target rows. An incomplete export set keeps direct numbering.
+fn color_outputs(stage: &StageIo, outputs: &[SigElement], exports: &[Export]) -> [Option<usize>; 8] {
+    let mut direct = [None; 8];
+    for (id, output) in outputs.iter().enumerate() {
+        if output.kind == 16 && let Some(row @ 0..=7) = output.row {
+            direct[row as usize].get_or_insert(id);
+        }
+    }
+    let StageIo::Ps {
+        cb_shader_mask: Some(mask),
+        ..
+    } = stage
+    else {
+        return direct;
+    };
+
+    let mut compact = [None; 8];
+    let mut count = 0;
+    for (row, &id) in direct.iter().enumerate() {
+        if (mask >> (4 * row)) & 0xF != 0 {
+            let Some(id) = id else { return direct };
+            compact[count] = Some(id);
+            count += 1;
+        }
+    }
+    let mut slots = 0u16;
+    for export in exports {
+        if let Target::Color(slot @ 0..=7) = export.target {
+            slots |= 1 << slot;
+        }
+    }
+    if slots == (1 << count) - 1 {
+        compact
+    } else {
+        direct
+    }
+}
+
+#[test]
+fn compact_color_exports_cover_every_enabled_target() {
+    let outputs = [(17, None), (16, Some(4)), (16, Some(2)), (16, Some(0))].map(|(kind, row)| {
+        SigElement {
+            name: String::new(),
+            index: row.unwrap_or(0),
+            kind,
+            comp: 9,
+            interp: 0,
+            row,
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        }
+    });
+    let route = |cb_shader_mask, slots: &[u8]| {
+        let stage = StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 0,
+            db_shader_control: 0,
+            per_sample: false,
+            cb_shader_mask,
+            patches: Vec::new(),
+            formats: None,
+        };
+        let exports: Vec<_> = slots
+            .iter()
+            .copied()
+            .map(|slot| Export {
+                site: (0, 0),
+                target: Target::Color(slot),
+                values: [None; 4],
+                compressed: false,
+                done: false,
+            })
+            .collect();
+        color_outputs(&stage, &outputs, &exports)
+    };
+    let direct = [Some(3), None, Some(2), None, Some(1), None, None, None];
+    let compact = [Some(3), Some(2), Some(1), None, None, None, None, None];
+    assert_eq!(route(Some(0xF0F0F), &[2, 0, 1, 2]), compact);
+    assert_eq!(route(Some(0xF0F0F), &[0, 2, 4]), direct);
+    assert_eq!(route(Some(0xF0F0F), &[0, 2]), direct);
+    assert_eq!(route(Some(0xF00F0F), &[0, 1, 2]), direct);
+    assert_eq!(route(None, &[0, 1, 2]), direct);
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -842,6 +930,7 @@ struct Lower<'a> {
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
+    color_outputs: [Option<usize>; 8],
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     based: HashMap<V, (V, Option<V>)>,
@@ -3063,6 +3152,7 @@ impl<'a> Lower<'a> {
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+            color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             interps: {
                 let mut m: HashMap<Site, &Interp> =
                     x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -20217,9 +20307,11 @@ impl<'a> Lower<'a> {
                 break;
             }
             let found = match e.target {
-                Target::Color(n) => outputs
-                    .iter()
-                    .position(|o| o.kind == 16 && o.row == Some(u32::from(n)))
+                Target::Color(n) => self
+                    .color_outputs
+                    .get(usize::from(n))
+                    .copied()
+                    .flatten()
                     .map(|id| (id, ch)),
                 Target::Position(0) => by_kind(3).map(|id| (id, ch)),
                 Target::Depth => match ch {
@@ -21414,6 +21506,7 @@ mod tests {
             input_addr: 0,
             db_shader_control: 0,
             per_sample: false,
+            cb_shader_mask: None,
             patches: vec![],
             formats: None,
         };
@@ -21674,6 +21767,7 @@ mod tests {
                 input_addr: 0,
                 db_shader_control: 0,
                 per_sample: false,
+                cb_shader_mask: None,
                 patches: vec![],
                 formats,
             },
@@ -21734,6 +21828,7 @@ mod tests {
                 input_addr,
                 db_shader_control: 0,
                 per_sample: false,
+                cb_shader_mask: None,
                 patches: vec![],
                 formats,
             },
@@ -24069,6 +24164,7 @@ mod tests {
                 input_addr: 0,
                 db_shader_control: 1 << 12,
                 per_sample: false,
+                cb_shader_mask: None,
                 patches: Vec::new(),
                 formats: None,
             },
