@@ -98,7 +98,7 @@ fn upload(host: &Host, id: u64, bytes: &[u8], compress: bool) -> Option<Arc<Gene
             (_, Some(p)) => pack_into_upload(bytes, p, ptr, ptr.add(layout.payload_off as usize)),
             _ => return None,
         }
-        let list = host.new_list()?;
+        let list = host.new_list().ok()?;
         list.list.CopyBufferRegion(&buffer, 0, &staging, 0, u64::from(layout.physical));
         list.close();
         host.execute(&[&list]);
