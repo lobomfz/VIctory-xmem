@@ -748,6 +748,7 @@ Swap `VICTORY_BENCH=nort` for ray tracing off.
 | `VICTORY_CLUSTER_GUEST_LOADS=1` | Off by default, experimental: group up to eight consecutive guest loads proven on a common page |
 | `VICTORY_BAKE_SOURCES_ONLY=0` | On by default: prepare only named source textures for decoration bakes when the layout is recognized (`=0` forces the full broad texture pass before every bake) |
 | `VICTORY_PLACE_COMPUTE_COPY=0` | On by default: run aligned non-overlapping placed buffer copies (up to 4 MiB) on a compute copy shader instead of `CopyBufferRegion` to avoid `TRANSFER_WRITE` CB/DB EOP flushes and intermediate copy buffers (`=0` uses `CopyBufferRegion`) |
+| `VICTORY_NO_FWPOOL_GUARD=1` | Disable the load-time re-entrant `CRITICAL_SECTION` guard on `title+0x5247960` (8-worker `fwPool` archetype race fix; active by default on build 1.0.2.1). Set to `1` only for A/B comparison or troubleshooting |
 | `RADV_UM_AHEAD_WAIT=0` | On by default (RADV winsys): waits in userspace before taking winsys/UM locks or kernel `vm->root.bo->resv` when a queue approaches `amdgpu.sched_jobs` ahead of the GPU, with a zero-syscall user-fence (`fence_map`) fast path |
 | `RADV_UM_AHEAD_LIMIT=<n>` | Overrides the userspace pre-lock ahead-wait threshold (default `amdgpu.sched_jobs - 2`, clamped to `sched_jobs`) |
 | `RADV_UM_AHEAD_STATS=1` | Prints 5 s RADV `ahead_wait` telemetry (`submits`, `prewaits`, `in_lock`, `uf_skips`, `slept_over_20us`, `wait_ms`, `capped`, `held`). Off by default (zero hot-path overhead) |
