@@ -67,6 +67,22 @@ fn mask(first: u32, n: u32) -> u64 {
     (if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }) << first
 }
 
+#[inline]
+fn first_free_run(used: u64, n: u32) -> Option<u32> {
+    let free = !used;
+    let starts = match n {
+        1 => free,
+        2 => free & (free >> 1),
+        3 => free & (free >> 1) & (free >> 2),
+        4 => {
+            let pairs = free & (free >> 1);
+            pairs & (pairs >> 2)
+        }
+        _ => return (0..=SLOTS - n).find(|&first| used & mask(first, n) == 0),
+    };
+    (starts != 0).then(|| starts.trailing_zeros())
+}
+
 impl Pool {
     /// The slots of buffers only the pool holds any more are free again.
     fn reclaim(&mut self) {
@@ -84,12 +100,21 @@ impl Pool {
 
     /// A block and its first slot of `n` free ones in a row, preferring the
     /// fullest block that fits so sparse blocks empty out and can be freed.
+    #[cfg(test)]
     fn room(&self, n: u32) -> Option<(usize, u32)> {
+        self.room_impl::<true>(n)
+    }
+
+    fn room_impl<const BIT_RUN: bool>(&self, n: u32) -> Option<(usize, u32)> {
         self.blocks
             .iter()
             .enumerate()
             .filter_map(|(b, block)| {
-                let first = (0..=SLOTS - n).find(|&first| block.used & mask(first, n) == 0)?;
+                let first = if BIT_RUN {
+                    first_free_run(block.used, n)
+                } else {
+                    (0..=SLOTS - n).find(|&first| block.used & mask(first, n) == 0)
+                }?;
                 Some((block.used.count_ones(), b, first))
             })
             .max_by_key(|&(used, _, _)| used)
@@ -128,15 +153,15 @@ impl Pool {
 
     /// Room for `n` slots: in a block there, else after a reclaim, else in a
     /// new block.
-    fn place(&mut self, device: &ID3D12Device, n: u32) -> Option<(usize, u32)> {
+    fn place<const BIT_RUN: bool>(&mut self, device: &ID3D12Device, n: u32) -> Option<(usize, u32)> {
         if self.reclaimed.is_none_or(|t| t.elapsed() >= RECLAIM_EVERY) {
             self.reclaim();
         }
-        if let Some(at) = self.room(n) {
+        if let Some(at) = self.room_impl::<BIT_RUN>(n) {
             return Some(at);
         }
         self.reclaim();
-        if let Some(at) = self.room(n) {
+        if let Some(at) = self.room_impl::<BIT_RUN>(n) {
             return Some(at);
         }
         let desc = D3D12_HEAP_DESC {
@@ -207,13 +232,17 @@ pub(crate) fn trim(keep_empty: usize) {
 /// too big for the pool, the pool is off, or the heap or the buffer could
 /// not be made (the caller then makes a committed one).
 pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
+    buffer_impl::<true>(device, size)
+}
+
+fn buffer_impl<const BIT_RUN: bool>(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
     if !on() || size == 0 || size > MOST {
         return None;
     }
     let n = size.div_ceil(SLOT) as u32;
     let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let pool = guard.get_or_insert_with(Pool::default);
-    let (block, first) = pool.place(device, n)?;
+    let (block, first) = pool.place::<BIT_RUN>(device, n)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size,
@@ -405,5 +434,111 @@ mod tests {
         assert_eq!(pool.blocks.len(), 2);
         assert_eq!(pool.live[&key].1, 1);
         drop(buf);
+    }
+}
+
+#[cfg(test)]
+mod bit_run_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn first_free_run_exact() {
+        let mut x = 0x4c32_ba91_8d72_52e1u64;
+        for i in 0..100_000u32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let used = match i % 5 {
+                0 => x,
+                1 => x | (x >> 1),
+                2 => x & (x >> 1),
+                3 => u64::MAX ^ (1u64 << (i % 64)),
+                _ => u64::MAX ^ (0xfu64 << (i % 61)),
+            };
+            for n in 1..=4 {
+                assert_eq!(first_free_run(used, n), (0..=SLOTS - n).find(|&first| used & mask(first, n) == 0));
+            }
+        }
+        println!("DEV8_BIT_RUN_EXACT masks=400000");
+    }
+
+    fn layout(held: &[ID3D12Resource]) -> Vec<(usize, u32, u32)> {
+        let guard = POOL.lock().unwrap();
+        let pool = guard.as_ref().unwrap();
+        let mut occupied = vec![0u64; pool.blocks.len()];
+        for (_, block, first, n) in pool.live.values() {
+            assert!(*block < occupied.len() && *n >= 1 && *first + *n <= SLOTS);
+            let bits = mask(*first, *n);
+            assert_eq!(occupied[*block] & bits, 0);
+            occupied[*block] |= bits;
+        }
+        for (block, used) in pool.blocks.iter().zip(occupied) {
+            assert_eq!(block.used, used);
+        }
+        held.iter().map(|b| {
+            let (_, block, first, n) = pool.live[&(b.as_raw() as usize)];
+            (block, first, n)
+        }).collect()
+    }
+
+    fn reclaim() {
+        POOL.lock().unwrap().as_mut().unwrap().reclaim();
+    }
+
+    fn allocate<const BIT_RUN: bool>(device: &ID3D12Device, sizes: &[u64]) -> (u64, Vec<ID3D12Resource>) {
+        let mut out = Vec::with_capacity(sizes.len());
+        let start = Instant::now();
+        for &size in sizes {
+            out.push(buffer_impl::<BIT_RUN>(device, size).expect("placed burst buffer"));
+        }
+        (start.elapsed().as_nanos() as u64, out)
+    }
+
+    #[test]
+    #[ignore = "physical D3D12 allocation A/B"]
+    fn dev8_bit_run_paired() {
+        let host = crate::host::host().expect("D3D12 host");
+        let device = &host.device;
+        let screen = std::env::var("VICTORY_DEV8_SCREEN").as_deref() == Ok("1");
+        let shapes: &[(usize, usize)] = if screen { &[(128, 16)] } else { &[(128, 16), (512, 64), (2048, 256)] };
+        for &(resident, burst) in shapes {
+            let mut held: Vec<_> = (0..resident).map(|_| buffer_impl::<false>(device, SLOT).expect("resident")).collect();
+            let mut index = 0usize;
+            held.retain(|_| { index += 1; index % 4 != 0 });
+            reclaim();
+            let sizes: Vec<_> = (0..burst).map(|i| SLOT * if i % 4 == 0 { 1 + (i / 4 % 4) as u64 } else { 1 }).collect();
+            // warm pool to fixed capacity before comparing arms
+            let (_, warm) = allocate::<false>(device, &sizes);
+            drop(warm);
+            reclaim();
+            let initial = layout(&held);
+            let blocks = census().0;
+            let mut expected = None;
+            let blocks_to_run = if screen { 1 } else { 12 };
+            for block in 0..blocks_to_run {
+                let arms = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                for (leg, arm) in arms.into_iter().enumerate() {
+                    let actual = if block >= 8 { 0 } else { arm };
+                    // match the production lock, reclaim and resource creation path
+                    let (ns, new) = if actual == 0 { allocate::<false>(device, &sizes) } else { allocate::<true>(device, &sizes) };
+                    assert_eq!(census().0, blocks);
+                    let placed = layout(&new);
+                    if let Some(ref expected) = expected {
+                        assert_eq!(&placed, expected, "allocation placement changed");
+                    } else {
+                        expected = Some(placed);
+                    }
+                    drop(new);
+                    reclaim();
+                    assert_eq!(layout(&held), initial);
+                    println!("DEV8_BIT_RUN_PAIR resident={resident} burst={burst} block={block} leg={leg} arm={arm} ns={ns} exact=1");
+                }
+            }
+            drop(held);
+            reclaim();
+            assert_eq!(census().1, 0);
+        }
+        println!("DEV8_BIT_RUN_PAIRED_PASS");
     }
 }
