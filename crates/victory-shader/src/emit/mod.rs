@@ -121,6 +121,8 @@ mod size_tests;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
+#[cfg(test)]
+mod normalized_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
 #[cfg(all(test, windows))]

@@ -7,6 +7,7 @@
 //! float atomics `ds_min_f32`/`ds_max_f32`.
 
 use super::host::{Dispatch, Host, Root, View};
+use super::normalized_tests::norm_reference;
 use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -105,6 +106,10 @@ pub(super) fn build_valu_cs(body: &[u32]) -> HostShader {
 /// [`build_valu_cs`] with `threads` threads in x (thread index in `v0`
 /// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512).
 fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
+    build_cs_to(body, threads, lds_bytes, buffer_store_dword(0, 8, 0))
+}
+
+fn build_cs_to(body: &[u32], threads: u32, lds_bytes: u32, output: [u32; 2]) -> HostShader {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
@@ -115,7 +120,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         words.push(vop1(0x001, i + 1, sgpr(i))); // v_mov_b32
     }
     words.extend_from_slice(body);
-    words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    words.extend_from_slice(&output);
     words.push(S_ENDPGM);
 
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -3819,4 +3824,87 @@ fn radv_tex_gather_bridge_matches_standard_dxil_on_radv() {
     for (i, (a, b)) in got_std.chunks_exact(4).zip(got_radv.chunks_exact(4)).enumerate() {
         assert_eq!(a, b, "image_gather4_l/_o case {i} mismatch: std={a:?}, radv={b:?}");
     }
+}
+
+const NORM_CASES: [(u8, u32, bool); 10] = [
+    (1, 8, false),
+    (2, 8, true),
+    (7, 16, false),
+    (8, 16, true),
+    (30, 11, false),
+    (31, 11, true),
+    (44, 2, false),
+    (45, 2, true),
+    (50, 10, false),
+    (51, 10, true),
+];
+
+// Each lane writes its own raw code, reads it using the actual guest typed
+// buffer opcode and writes the result at the same independent dword.
+fn norm_batch_shader(format: u8, lanes: u32) -> HostShader {
+    let mut body = vec![0x4a02_0000, 0x3404_0082]; // v1=s0+v0, v2=v0*4
+    let mut store = buffer_store_dword(1, 8, 0);
+    store[0] |= 1 << 12;
+    store[1] |= 2;
+    body.extend(store);
+    body.push(0xbf8c_0070);
+    let mut load = mtbuf(0, 0, 8, format);
+    load[0] |= 1 << 12;
+    load[1] |= 2;
+    body.extend(load);
+    body.push(0xbf8c_0070);
+    let mut output = buffer_store_dword(0, 8, 0);
+    output[0] |= 1 << 12;
+    output[1] |= 2;
+    build_cs_to(&body, lanes, 0, output)
+}
+
+#[test]
+#[ignore = "exhaustive typed buffer readback on WARP"]
+fn normalized_buffer_readback_warp() {
+    normalized_buffer_readback(true);
+}
+
+#[test]
+#[ignore = "exhaustive typed buffer readback on a physical GPU"]
+fn normalized_buffer_readback_physical() {
+    normalized_buffer_readback(false);
+}
+
+fn normalized_buffer_readback(warp: bool) {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(warp).expect("D3D12 device required");
+    let mut exact = 0;
+    for (format, width, signed) in NORM_CASES {
+        let lanes = 256.min(1u32 << width);
+        let shader = norm_batch_shader(format, lanes);
+        let (root, pso) = host.compute_pipeline(&shader).expect("normalized buffer pipeline");
+        for base in (0..1u32 << width).step_by(lanes as usize) {
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) if u.dword == 0 => base,
+                    (RootType::Constants, 0) | (RootType::Table, 1) => 0,
+                    other => panic!("unexpected user data {other:?}"),
+                };
+            }
+            let buffers = host.dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(lanes)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            ).expect("read normalized values");
+            for (i, &got) in buffers[0].iter().take(lanes as usize).enumerate() {
+                let code = base + i as u32;
+                assert_eq!(got, norm_reference(code, width, signed), "format={format} code={code}");
+                exact += 1;
+            }
+        }
+    }
+    assert_eq!(exact, 137_736);
+    println!("NORM_GPU_EXACT warp={warp} codes={exact}");
 }
