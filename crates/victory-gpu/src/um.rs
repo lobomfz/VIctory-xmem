@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::ffi::c_void;
+use std::ffi::{OsStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 
@@ -275,9 +275,9 @@ static SPANS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
 const STATIC_CARD_HEADROOM: u64 = 2 << 30;
 
 /// Whether dynamic 64 KiB page residency migration is enabled (`VICTORY_PAGES=1`).
-/// Off by default outside tests: static write-combined pools (`1w`/`5w`) stay on
-/// contiguous 2 MiB VRAM via `VICTORY_STATIC_VRAM`, while keeping physical pools
-/// contiguous eliminates `anchor_va` GPU stalls, CPU `touch_wait` stalls, and
+/// Off by default outside tests. With paging off, VRAM-backed write-combined
+/// pools can use contiguous 2 MiB VRAM via `VICTORY_STATIC_VRAM`. Contiguous
+/// physical pools avoid `anchor_va` GPU stalls, CPU `touch_wait` stalls, and
 /// 64 KiB page-table fragmentation.
 pub(super) fn pages_requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -290,6 +290,31 @@ pub(super) fn pages_requested() -> bool {
 fn static_vram_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_STATIC_VRAM").is_none_or(|v| v != "0"))
+}
+
+const WC_POOLS_RAM_MIN_BYTES: u64 = 18 << 30;
+
+fn wc_pools_ram_enabled(setting: Option<&OsStr>, total_ram: Option<u64>) -> bool {
+    match setting {
+        Some(value) => value != "0",
+        None => total_ram.is_some_and(|bytes| bytes >= WC_POOLS_RAM_MIN_BYTES),
+    }
+}
+
+fn wc_pools_in_ram() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let setting = std::env::var_os("VICTORY_WC_POOLS_RAM");
+        let total_ram = crate::host::total_physical_ram();
+        let in_ram = wc_pools_ram_enabled(setting.as_deref(), total_ram);
+        tracing::info!(
+            in_ram,
+            automatic = setting.is_none(),
+            total_ram_mib = ?total_ram.map(|bytes| bytes >> 20),
+            "unified memory: write-combined title pool placement"
+        );
+        in_ram
+    })
 }
 
 fn static_window_add(window: usize, bytes: usize) {
@@ -1389,7 +1414,8 @@ pub fn is_demand_pool(id: u32) -> bool {
 
 pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
     let um = get()?;
-    let use_demand = combined
+    let prefer_card = combined && !wc_pools_in_ram();
+    let use_demand = prefer_card
         && paged
         && demand::on()
         && bytes >= demand::MIN_POOL_BYTES
@@ -1397,7 +1423,7 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
         && um.paging()
         && um.vram.is_some();
     let static_card =
-        !use_demand && combined && paged && static_vram_on() && um.static_card_room(bytes);
+        !use_demand && prefer_card && paged && static_vram_on() && um.static_card_room(bytes);
     let (memory, window, vram, paged, is_demand) = if use_demand
         && let Some(window) = um.paged_grain(bytes, demand::CHUNK_2M as u64, false)
     {
@@ -1413,10 +1439,10 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
         );
         (memory, window, true, false, false)
     } else if paged && um.paging() {
-        let (window, card) = um.paged_memory(bytes, combined)?;
+        let (window, card) = um.paged_memory(bytes, prefer_card)?;
         (0, window, card, true, false)
     } else {
-        let (memory, window, vram) = um.memory(bytes, combined)?;
+        let (memory, window, vram) = um.memory(bytes, prefer_card)?;
         (memory, window, vram, false, false)
     };
     if vram && !paged {
@@ -1470,6 +1496,9 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
 }
 
 pub fn pool_to_card(id: u32) -> Option<usize> {
+    if wc_pools_in_ram() {
+        return None;
+    }
     let um = get()?;
     let mut state = um.state();
     let pool = state.pools.get_mut(id as usize)?.as_mut()?;
@@ -2714,12 +2743,13 @@ mod tests {
     /// headroom, report `window_on_card == true`, and round-trip bytes through
     /// both the CPU alias and the GPU mirror.
     #[test]
-    #[ignore = "on the card: run it by name with --ignored --nocapture"]
+    #[ignore = "requires patched RADV and VICTORY_WC_POOLS_RAM=0"]
     fn static_write_combined_pools_use_contiguous_vram() {
         let Some(um) = get() else {
             eprintln!("no unified memory: RADV of setup.sh (VK_DRIVER_FILES) and an AMD card");
             return;
         };
+        assert!(!wc_pools_in_ram(), "run with VICTORY_WC_POOLS_RAM=0");
         if !static_vram_on() || !um.static_card_room(2199 << 20) {
             eprintln!("skipping: insufficient static VRAM headroom");
             return;
@@ -2813,13 +2843,51 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "exercises 2 MiB demand-promoted UM pools live on the card"]
+    fn write_combined_pool_defaults_follow_host_ram() {
+        let below = Some(WC_POOLS_RAM_MIN_BYTES - 1);
+        let at = Some(WC_POOLS_RAM_MIN_BYTES);
+        let above = Some(WC_POOLS_RAM_MIN_BYTES + 1);
+        assert!(!wc_pools_ram_enabled(None, None));
+        assert!(!wc_pools_ram_enabled(None, below));
+        assert!(wc_pools_ram_enabled(None, at));
+        assert!(wc_pools_ram_enabled(None, above));
+        assert!(wc_pools_ram_enabled(Some(OsStr::new("1")), below));
+        assert!(!wc_pools_ram_enabled(Some(OsStr::new("0")), above));
+        assert!(wc_pools_ram_enabled(Some(OsStr::new("yes")), None));
+    }
+
+    #[test]
+    #[ignore = "requires patched RADV and system-RAM placement"]
+    fn write_combined_pools_can_start_in_system_ram() {
+        assert!(get().is_some(), "requires unified memory");
+        assert!(wc_pools_in_ram(), "requires system-RAM placement");
+
+        const BYTES: usize = 4 << 20;
+        for (combined, paged) in [(true, false), (true, true), (false, true)] {
+            let at = title_range(BYTES);
+            let (id, window) = pool(BYTES as u64, combined, paged).expect("pool in RAM");
+            assert!(!window_on_card(window, BYTES));
+            assert!(pool_to_card(id).is_none());
+            assert!(!is_demand_pool(id));
+            assert!(alias(id, 0, BYTES, at));
+            span(at, BYTES);
+            fill(at, 0..2, 13);
+            assert!(wrong(&card(at, 2 * K64), 0, 13).is_empty());
+            assert!(unalias(at, BYTES));
+            span_gone(at);
+            pool_gone(id);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires patched RADV and VICTORY_WC_POOLS_RAM=0"]
     fn demand_2mib_pools_promote_and_preserve_bytes() {
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         let Some(_um) = get() else {
             eprintln!("no unified memory; skipped");
             return;
         };
+        assert!(!wc_pools_in_ram(), "run with VICTORY_WC_POOLS_RAM=0");
         assert!(demand::on(), "VICTORY_DEMAND_VRAM must be enabled");
 
         // 1. Committed 1w-style 6 MiB pool (3 x 2 MiB chunks, MEM_WRITE_WATCH like xmem.rs).

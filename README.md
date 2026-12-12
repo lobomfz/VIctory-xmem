@@ -351,6 +351,13 @@ lists the same settings with an explanation of each.
 | `VICTORY_SKIP_INTRO=1` | Skip the intro movie |
 | `MUTE=1` | No sound |
 
+On an RX 7800 XT under Fedora, `VICTORY_WC_POOLS_RAM=1` raised the same
+120-second Series X benchmark from **17.11 to 27.76 FPS** at 1080p with
+FSR 3.1.6 Quality and four list workers. Peak shared system RAM used by
+the GPU (GTT) increased by about **2.5 GiB**. Dedicated VRAM used by the
+title pools fell from 3,113 MiB to zero.
+[Benchmark details](docs/PERF-WC-POOLS-RAM.md)
+
 Every other setting is listed under [All settings](#all-settings).
 
 `F1` in the game opens a menu with these settings: it shows what is in `run.conf`, writes a change there and leaves
@@ -620,8 +627,9 @@ Swap `VICTORY_BENCH=nort` for ray tracing off.
 | `VICTORY_BVH_LOOKAHEAD=1` | Experimental, off by default. After serving shader faults, try to show up to four adjacent 4 MiB cells in existing in-place mirrors. Compare page faults, frame times and rendering against the same run with `0` |
 | `VICTORY_WEATHER=game\|fix\|varied` | Optional weather fixes for build 1.0.2.1. `game` (default) leaves stock weather untouched; `fix` repairs the title's 3 schedule bugs in place while preserving story and seasons (PengVIn `#1209`); `varied` cycles all weather types on the game clock (Darner / VI-Patch). Restart required; ignored for benchmark runs/routes. |
 | `VICTORY_AMBIENT_ALPHA=1` | Dust and particles indoors: their light volume is held to this multiple of the light around, so the walls' sky light does not turn them into white specks and haze (0: the title's own) |
-| `VICTORY_PAGES=1` | Enable dynamic 64 KiB page residency migration between RAM and VRAM (off by default: static 2 MiB VRAM pools `1w`/`5w` stay on VRAM via `VICTORY_STATIC_VRAM`, while disabling dynamic 64 KiB moves removes `anchor_va` GPU stalls and CPU touch waits) |
+| `VICTORY_PAGES=1` | Enable dynamic 64 KiB page residency migration between RAM and VRAM. Off by default. With paging off, VRAM-backed write-combined pools can use contiguous 2 MiB VRAM via `VICTORY_STATIC_VRAM` to avoid page-move waits |
 | `VICTORY_STATIC_VRAM=0` | Keep static write-combined pools (`1w`/`5w`) as 64 KiB paged pools instead of contiguous 2 MiB-aligned VRAM allocations when card room has at least 2 GiB headroom |
+| `VICTORY_WC_POOLS_RAM=1` | Start write-combined title pools in system RAM. Enabled automatically when the host reports at least 18 GiB of physical RAM. Set `0` to use the usual placement policy. Enable `VICTORY_PAGES` separately to allow eligible pages to migrate during play |
 | `VICTORY_CROSS_QUEUE_JOIN=0` | On by default (`1`): joins ready submissions across console queues (Direct and Compute) into one `ExecuteCommandLists` batch. Can hurt frame rate badly on 6-core CPUs, Ryzen 5800X3D, and RDNA 4 (RX 9000) setups; set it to `0` there to restrict joining to one queue at a time |
 | `VICTORY_CORES=fast` | CPU thread placement (`fast`, `title`, `free`). Default `fast` binds title threads to the highest-L3 / fastest core class and pins background workers to secondary cores on hybrid or dual-CCD CPUs, while passing valid title affinity through untouched on uniform single-CCD CPUs (dropping masks that exceed the process's logical CPUs); `free` drops all title affinity masks and disables worker pinning; `title` maps Xbox cores 0 to 13 onto distinct physical cores on CPUs with 14 cores or more |
 | `VICTORY_RECORDING_THREADS=auto` | Parallel title command-recording worker threads (`auto`, `5`, `6`, `7`, `8`). Default `auto` scales to high-core-count CPUs (`8` on 24+ logical CPUs, `6` on 20–23, built-in `5` below 20 to avoid SMT contention on 6C/12T and 8C/16T hosts) on retail build 1.0.2.1 with async compute enabled; `5` leaves the title's built-in five threads untouched |
