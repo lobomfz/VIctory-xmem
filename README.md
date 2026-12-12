@@ -481,7 +481,7 @@ results, system stack and the copy-pasteable PR proof template ([`benchmarks/PR-
 
 `VICTORY_BENCH_ROUTE` moves the player along a fixed route built into VIctory (no mods needed, game build 1.0.2.1;
 credit in [THIRD-PARTY.md](THIRD-PARTY.md)). After a 15 s settle, once the ground and the car have streamed in, it
-stops the clock at 12:00, holds clear, sunny weather, turns off the wanted level and makes the player invincible:
+sets the clock to 12:00 by default, holds sunny weather, turns off the wanted level and makes the player invincible:
 
 - `downtown` is a noclip flight around a 2400 m square over the city (`-2600, -1000`) in a Dinka Blista with a
   sweeping camera, at 30 m/s and 40 m above the smoothed ground. One lap takes about 5 min 20 s. The first 30 s are
@@ -714,6 +714,10 @@ Swap `VICTORY_BENCH=nort` for ray tracing off.
 | `VICTORY_BENCH=rt`, `VICTORY_BENCH=nort` | A benchmark run with fixed settings (4K, FSR quality, `VICTORY_FRAME_INTERVAL_MS=0`, ray tracing on or off) that closes itself after `VICTORY_BENCH_MINUTES` (5); writes `bench_stats.txt`, `bench_results.txt` ([PortWatch](https://portwatch-vi.xyz/lab/#report)), `buildwatch_report.txt` and `buildwatch_benchmark.json` ([BuildWatch](https://buildwatch.online/)) under `local/benchmark/`. The `F1` menu's benchmark rows start the same run. Add `BENCH_NO_RESTART=1` to exit instead of restarting into normal play, `BENCH_PROFILE=buildwatch` for BuildWatch's 1440p FSR quality profile (`*-buildwatch/`), or `BENCH_USE_CONF=1` to keep your `run.conf` resolution/FSR/console settings (`*-conf/`, marked non-PortWatch) |
 | `VICTORY_METER_OCCLUDED=1` | The frame meter also counts frames the swap chain did not show because the window is covered, for timing runs behind other windows. Off by default |
 | `VICTORY_BENCH_ROUTE=downtown` | Fixed benchmark route (`downtown` for reproducible comparisons, or experimental `drive`); see [Benchmark routes](#benchmark-routes) |
+| `VICTORY_BENCH_HOUR=<0..23>` | Route starting hour (default `12`). The clock keeps running. |
+| `VICTORY_BENCH_WEATHER=<name>` | Weather held during a route (ASCII letters, digits and underscores; default `sunny`) |
+| `VICTORY_BENCH_SETTLE_S=<0..120>` | Whole seconds between player appearance and route setup (default `15`) |
+| `VICTORY_BENCH_SKIP_S=<0..120>` | Seconds excluded from route results (default `30`). Keep this shorter than the run. |
 | `VICTORY_BENCH_GROUND_WAIT=<60..300>` | Ground-streaming wait timeout in seconds before route timing starts (default `60`; use the same value in both A/B arms on cold-cache runs) |
 | `VICTORY_AUTO_ENTER=1` | Taps Enter past the title start screen on plain play runs too (stops permanently once menus or the world draw `>= 100` calls/frame for 8 consecutive frames; up to 5 minutes) |
 | `VICTORY_KEYS=1` | Log game-side keyboard events as the title reads them |

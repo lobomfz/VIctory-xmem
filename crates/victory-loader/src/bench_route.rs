@@ -118,7 +118,9 @@ const HOLD_Z: f32 = 300.0;
 /// The time constant of the flight's ground-follow smoothing, in seconds.
 const GROUND_SMOOTH: f32 = 0.33;
 /// From the player's first appearance to the route's start.
-const SETTLE: Duration = Duration::from_secs(15);
+fn settle_duration() -> Duration {
+    Duration::from_secs(bench::route_settle_seconds())
+}
 /// The drive: a waypoint is reached within this many metres; a leg not
 /// done in [`LEG_LIMIT`] stops the route, so its figures are not reported
 /// as a completed route. The limit is well above the 31-155 s legs seen in
@@ -476,15 +478,17 @@ fn seat(ped: Entity, vehicle: Entity) -> Step<()> {
     .map(drop)
 }
 
-/// Noon and clear (`sunny`) weather held, for consistent lighting across runs.
+/// Set the starting hour and hold the selected weather.
 /// `PAUSE_CLOCK` is deliberately avoided: it can hang the title.
 fn fix_time_and_weather() -> Step<()> {
-    call(SET_CLOCK_TIME, &[int(12), int(0), int(0), flag(false)])?;
+    let hour = bench::route_hour();
+    let weather = bench::route_weather();
+    call(SET_CLOCK_TIME, &[int(hour), int(0), int(0), flag(false)])?;
     // instant, and held until CLEAR_WEATHER_TYPE_PERSIST
     call(
         SET_WEATHER_TYPE,
         &[
-            u64::from(joaat(b"sunny")),
+            u64::from(joaat(weather.as_bytes())),
             flag(true),
             flag(true),
             flag(false),
@@ -496,7 +500,7 @@ fn fix_time_and_weather() -> Step<()> {
     // No police: a chase (the flight and the spawned car can draw one) would
     // make every run different.
     call(SET_MAX_WANTED_LEVEL, &[int(0)])?;
-    tracing::info!("bench route: time 12:00, weather sunny (held), no wanted level");
+    tracing::info!("bench route: time {hour:02}:00, weather {weather} (held), no wanted level");
     Ok(())
 }
 
@@ -909,14 +913,14 @@ impl Driver {
                     tracing::info!(
                         route = self.route.name(),
                         "bench route: the player is in the world; setup starts in {} s",
-                        SETTLE.as_secs()
+                        settle_duration().as_secs()
                     );
                     Phase::Settle(Instant::now())
                 } else {
                     Phase::WaitPlayer
                 }
             }
-            Phase::Settle(since) if since.elapsed() < SETTLE => Phase::Settle(since),
+            Phase::Settle(since) if since.elapsed() < settle_duration() => Phase::Settle(since),
             Phase::Settle(_) => Phase::Setup,
             Phase::Setup => self.setup()?,
             Phase::FlyGround(since, mut stepped, mut hold_z) => {
