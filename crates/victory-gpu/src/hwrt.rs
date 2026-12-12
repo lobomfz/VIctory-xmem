@@ -1660,7 +1660,7 @@ struct Lease {
 unsafe impl Send for Lease {}
 
 impl Lease {
-    /// A list holds it from now on, not a structure's inputs.
+    /// Discard the original allocation instead of caching it in the pool.
     fn discard_packed_source(mut self) {
         // Only a private kept input, never a list's scratch, is compressed.
         debug_assert!(self.kept);
@@ -1673,6 +1673,7 @@ impl Lease {
         }
     }
 
+    /// A list holds it from now on, not a structure's inputs.
     fn give_to_list(&mut self) {
         if std::mem::take(&mut self.kept) && self.buffer.is_some() {
             KEPT_INPUTS[0].fetch_sub(1, Ordering::Relaxed);
@@ -6817,6 +6818,15 @@ pub(crate) fn report_line(frames: f64) {
         return;
     }
     crate::builder_lean::report(frames);
+    if resident::enabled() {
+        let [attempted, published, rejected, original, packed] =
+            RESIDENT_INPUTS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let (live, live_bytes) = resident::live();
+        tracing::info!(
+            attempted, published, rejected, original, packed, live, live_bytes,
+            "SGM resident inputs: allocation bytes replaced since start and live packed allocations"
+        );
+    }
     let [whole, partly, none] = PROGRAMS.each_ref().map(|c| c.load(Ordering::Relaxed));
     let [dw, dp, dn] = DISPATCHES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
     tracing::info!(
@@ -8738,6 +8748,7 @@ impl HwRtManager {
                     RESIDENT_INPUTS[1].fetch_add(1, Ordering::Relaxed);
                     RESIDENT_INPUTS[3].fetch_add(old_bytes, Ordering::Relaxed);
                     RESIDENT_INPUTS[4].fetch_add(data.bytes(), Ordering::Relaxed);
+                    data.publish();
                     state.packed = Some(PackedInput {
                         old_va: pending.old_va, logical: pending.logical, width: pending.width, data,
                     });
@@ -8808,6 +8819,9 @@ impl HwRtManager {
             let geoms = remap_input_geoms(&inputs.geoms, packed.old_va, packed.logical, packed.width, temp.gpu_va())?;
             Some((temp, geoms))
         } else { None };
+        let compute_list: Option<ID3D12GraphicsCommandList> = if materialized.is_some() {
+            Some(l.cast().ok()?)
+        } else { None };
         let geoms = materialized.as_ref().map_or(inputs.geoms.as_slice(), |(_, g)| g.as_slice());
         let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
@@ -8845,11 +8859,10 @@ impl HwRtManager {
         // the scratch and the updatable structure; the new structure is
         // named by the ledger from here, and its size's slot is its
         // ticket's.
-        if let Some((temp, _)) = materialized.as_ref() {
+        if let (Some((temp, _)), Some(compute_list)) = (materialized.as_ref(), compute_list.as_ref()) {
             // All build allocations succeeded. Restore the exact input only
             // now, on this card-point list before fixed-function use.
-            let compute_list: ID3D12GraphicsCommandList = l.cast().ok()?;
-            temp.record(&compute_list);
+            temp.record(compute_list);
         }
         unsafe {
             if !to_read.is_empty() {

@@ -15,37 +15,43 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SGM_RESIDENT").is_some_and(|v| v == "1"))
 }
 
-// Cold-path encoder. One invocation owns one entire FOR16 block. No shared
-// writes except the failure word; a failed block is never decoded/published.
+// One workgroup owns a FOR16 block. Each lane loads its four words once;
+// the reduction selects the exact base and rejects any overflowing block.
 const ENCODE: &str = r#"
 #define RS "RootConstants(num32BitConstants=2,b0), SRV(t0), UAV(u0), UAV(u1)"
 cbuffer Args : register(b0) { uint blocks; uint payload_off; };
 ByteAddressBuffer src : register(t0);
 RWByteAddressBuffer dst : register(u0);
 RWByteAddressBuffer status : register(u1);
+groupshared uint lows[64];
+groupshared uint highs[64];
 [RootSignature(RS)]
 [numthreads(64,1,1)]
-void main(uint id : SV_DispatchThreadID) {
-    if (id >= blocks) return;
-    uint at = id * 1024u;
-    uint lo = 0xffffffffu;
-    uint hi = 0u;
-    [loop] for (uint i = 0; i < 256u; i += 4u) {
-        uint4 v = src.Load4(at + i * 4u);
-        lo = min(lo, min(min(v.x,v.y),min(v.z,v.w)));
-        hi = max(hi, max(max(v.x,v.y),max(v.z,v.w)));
+void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    if (group.x >= blocks) return;
+    uint4 v = src.Load4(group.x * 1024u + lane * 16u);
+    lows[lane] = min(min(v.x,v.y),min(v.z,v.w));
+    highs[lane] = max(max(v.x,v.y),max(v.z,v.w));
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint step = 32u; step != 0u; step >>= 1u) {
+        if (lane < step) {
+            lows[lane] = min(lows[lane], lows[lane + step]);
+            highs[lane] = max(highs[lane], highs[lane + step]);
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
-    if (hi - lo > 65535u) {
-        uint ignored;
-        status.InterlockedOr(0, 1u, ignored);
+    uint base = lows[0];
+    if (highs[0] - base > 65535u) {
+        if (lane == 0u) {
+            uint ignored;
+            status.InterlockedOr(0, 1u, ignored);
+        }
         return;
     }
-    dst.Store(id * 4u, lo);
-    [loop] for (uint i = 0; i < 256u; i += 4u) {
-        uint4 d = src.Load4(at + i * 4u) - lo;
-        dst.Store2(payload_off + id * 512u + i * 2u,
-            uint2(d.x | (d.y << 16u), d.z | (d.w << 16u)));
-    }
+    if (lane == 0u) dst.Store(group.x * 4u, base);
+    uint4 d = v - base;
+    dst.Store2(payload_off + group.x * 512u + lane * 8u,
+        uint2(d.x | (d.y << 16u), d.z | (d.w << 16u)));
 }
 "#;
 
@@ -54,11 +60,19 @@ fn encoder(host: &Host) -> Option<&'static Pipeline> {
     PIPE.get_or_init(|| compile_pipe(host, ENCODE, "sgm: resident FOR16 encode")).as_ref()
 }
 
+static LIVE_PACKED: AtomicU64 = AtomicU64::new(0);
+static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn live() -> (u64, u64) {
+    (LIVE_PACKED.load(Ordering::Relaxed), LIVE_BYTES.load(Ordering::Relaxed))
+}
+
 pub(crate) struct Packed {
     buffer: ID3D12Resource,
     logical: u64,
     payload_off: u32,
     allocation: u64,
+    published: AtomicBool,
     // The resource is dropped before its card reservation.
     _reservation: crate::shadow::ResidentCardLease,
 }
@@ -66,10 +80,26 @@ pub(crate) struct Packed {
 impl Packed {
     pub(crate) fn bytes(&self) -> u64 { self.allocation }
 
+    pub(crate) fn publish(&self) {
+        if !self.published.swap(true, Ordering::AcqRel) {
+            LIVE_PACKED.fetch_add(1, Ordering::Relaxed);
+            LIVE_BYTES.fetch_add(self.allocation, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn prepare(self: &Arc<Self>, host: &Host) -> Option<Materialization> {
         let pipes = decompress_pipelines(host)?;
         let raw = host.uav_buffer(self.logical)?;
         Some(Materialization { packed: Arc::clone(self), raw, pipes })
+    }
+}
+
+impl Drop for Packed {
+    fn drop(&mut self) {
+        if self.published.load(Ordering::Acquire) {
+            LIVE_PACKED.fetch_sub(1, Ordering::Relaxed);
+            LIVE_BYTES.fetch_sub(self.allocation, Ordering::Relaxed);
+        }
     }
 }
 
@@ -122,7 +152,7 @@ pub(crate) fn encode(
     }
     let raw_desc = unsafe { raw.GetDesc() };
     if raw_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || raw_desc.Width < logical
-        || !raw_desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        || (raw_desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0
     {
         return None;
     }
@@ -166,7 +196,7 @@ pub(crate) fn encode(
         list.SetComputeRootShaderResourceView(1, raw.GetGPUVirtualAddress());
         list.SetComputeRootUnorderedAccessView(2, buffer.GetGPUVirtualAddress());
         list.SetComputeRootUnorderedAccessView(3, status.GetGPUVirtualAddress());
-        list.Dispatch(blocks.div_ceil(64), 1, 1);
+        list.Dispatch(blocks, 1, 1);
         list.ResourceBarrier(&[
             transition(raw, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             transition(&buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
@@ -175,7 +205,7 @@ pub(crate) fn encode(
         list.CopyBufferRegion(&readback, 0, &status, 0, 4);
     }
     Some(Arc::new(Pending {
-        packed: Arc::new(Packed { buffer, logical, payload_off, allocation, _reservation: reservation }),
+        packed: Arc::new(Packed { buffer, logical, payload_off, allocation, published: AtomicBool::new(false), _reservation: reservation }),
         readback, _status: status, _zero: zero, complete: AtomicBool::new(false),
     }))
 }
@@ -213,5 +243,83 @@ impl Materialization {
                 transition(&self.raw, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             ]);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exercises the production GPU encoder, publication decision and
+    /// materialization, not the earlier CPU-packed synthetic reader.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn production_resident_encode_materialize_exact_and_reject() {
+        let host = crate::host::host().expect("host GPU");
+        const N: usize = 2 << 20;
+        for reject in [false, true] {
+            let mut expected = vec![0u8; N];
+            for (b, block) in expected.chunks_exact_mut(BLOCK_BYTES).enumerate() {
+                let base = ((b as u32).wrapping_mul(65537)) & 0x7fff_0000;
+                for (i, word) in block.chunks_exact_mut(4).enumerate() {
+                    let v = base + (((i as u32 * 313) ^ b as u32) & 65535);
+                    word.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            if reject { expected[..4].copy_from_slice(&u32::MAX.to_le_bytes()); }
+            let raw = host.uav_buffer(N as u64).unwrap();
+            let (upload, ptr) = host.upload_buffer(N as u64).unwrap();
+            assert!(!ptr.is_null());
+            let list = host.new_list().unwrap();
+            unsafe {
+                std::ptr::copy_nonoverlapping(expected.as_ptr(), ptr, N);
+                list.list.ResourceBarrier(&[transition(&raw, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.list.CopyBufferRegion(&raw, 0, &upload, 0, N as u64);
+                list.list.ResourceBarrier(&[transition(&raw, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            }
+            let pending = encode(host, &list.list, &raw, N as u64).expect("production encode");
+            assert!(pending.finish(host).is_none());
+            list.close();
+            host.execute(&[&list]);
+            list.reset();
+            pending.mark_complete();
+            let decoded = pending.finish(host);
+            assert_eq!(decoded.is_none(), reject);
+            drop(upload);
+            let back = host.read_back_buffer(N as u64).unwrap();
+            let materialized = if let Some(packed) = decoded {
+                assert!(packed.bytes() < N as u64);
+                drop(raw);
+                let temp = packed.prepare(host).unwrap();
+                temp.record(&list.list);
+                unsafe {
+                    list.list.ResourceBarrier(&[transition(&temp.raw, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.list.CopyBufferRegion(&back, 0, &temp.raw, 0, N as u64);
+                }
+                Some(temp)
+            } else {
+                // Incompressible data was rejected; the original is intact.
+                unsafe {
+                    list.list.ResourceBarrier(&[transition(&raw, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.list.CopyBufferRegion(&back, 0, &raw, 0, N as u64);
+                }
+                list.keep(&raw);
+                None
+            };
+            list.close();
+            host.execute(&[&list]);
+            list.reset();
+            unsafe {
+                host.device.GetDeviceRemovedReason().unwrap();
+                let mut ptr = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut ptr)).unwrap();
+                assert!(!ptr.is_null());
+                assert_eq!(std::slice::from_raw_parts(ptr.cast::<u8>(), N), expected.as_slice());
+                back.Unmap(0, None);
+            }
+            drop(materialized);
+        }
+        println!("SGM6_PRODUCTION_ENCODE exact=1 rejected_raw_exact=1 materialized=1");
     }
 }
