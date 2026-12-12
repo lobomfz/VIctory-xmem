@@ -2192,3 +2192,48 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+#[test]
+#[ignore = "requires a Wave32 hardware adapter"]
+fn a_partial_wave_owns_the_group_tail() {
+    // Use the physical fixture from Xyzstk's partial-wave repair. The
+    // raw output can hold 64 lanes so an incorrect range is still safe.
+    let mut native = native_of(
+        &[
+            0xD765_0002, 0x0001_00C1, 0xD766_0002, 0x0002_04C1,
+            0xD569_0003, 0x0002_0200, 0x4A06_0700, 0x3408_0682,
+            0x4A04_0481, 0xE070_1000, 0x8002_0204,
+        ],
+        true,
+        36,
+    );
+    native.io = StageIo::Cs(ComputeIo {
+        rsrc2: (5 << 1) | (1 << 11),
+        threads: [6, 6, 1],
+    });
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let container = crate::Container {
+        digest: [0; 16],
+        version: (0, 0),
+        parts: Vec::new(),
+        bytes: &[],
+    };
+    let previous = lower::TEST_HOST_WAVE.replace(Some(32));
+    let shader = super::emit(&container, &native, &p, &st, &io, &res);
+    lower::TEST_HOST_WAVE.set(previous);
+    let shader = shader.unwrap();
+
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for iteration in 0..8 {
+        let words = run_lanes(&shader, [6, 0, 0, 0], 64)
+            .expect("the hardware adapter must accept the Wave32 fixture");
+        assert_eq!(&words[..36], (1..=36).collect::<Vec<_>>(), "iteration {iteration}");
+        assert_eq!(&words[36..], &[0; 28], "iteration {iteration}");
+    }
+    eprintln!("Verified 36 values and 28 padding words across eight Wave32 dispatches");
+}
