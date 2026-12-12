@@ -253,4 +253,13 @@ assert data["meta"]["valid"] is True
 PY
 pass "Case 7: BENCH_USE_CONF=1 with Intel XeSS Quality"
 
+world="$tmp/world"
+mkdir -p "$world"
+printf 'world_seconds=45\nworld_skip=10\nseconds=35\nframes=1050\n' > "$world/bench_stats.txt"
+env -i PATH="$PATH" "$script" "$world" nort 0 "$fake_root" >/dev/null
+assert_contains "$world/bench_results.txt" "45 s" "world duration"
+assert_contains "$world/bench_results.txt" "first 10 s after world start" "world warm-up"
+assert_contains "$world/buildwatch_benchmark.json" "45-Second Benchmark" "world title"
+pass "World-anchored duration and warm-up"
+
 echo "All tools/bench-results.sh tests passed."

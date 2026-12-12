@@ -24,6 +24,7 @@ fi
 if [ -f "$dir/bench_stats.txt" ]; then
   crashes="none in this run"
   played="${VICTORY_BENCH_MINUTES:-5} min"
+  if [ -n "${s[world_seconds]:-}" ]; then played="${s[world_seconds]} s"; fi
   run_finished=1
 else
   played="the run did not finish: fill in how long you played"
@@ -221,6 +222,7 @@ elif [ "${s[route_failed]:-0}" = 1 ]; then
   shared_banner=""
 else
   measured_note="the first minute is left out of runs of 2 min or more"
+  if [ -n "${s[world_skip]:-}" ]; then measured_note="the first ${s[world_skip]} s after world start are left out"; fi
   route_display="none (free roam)"
   shared_banner=""
 fi
@@ -486,6 +488,7 @@ valid = (
 )
 
 minutes = os.environ.get("BW_MINUTES", "5")
+duration = f"{stats['world_seconds']}-Second" if stats.get("world_seconds") else f"{minutes}-Minute"
 if seconds is not None:
     mins_whole, secs_rem = divmod(seconds, 60)
     if secs_rem == 0 and mins_whole > 0:
@@ -584,7 +587,7 @@ if vram_gb is not None and ram_gb is not None:
     note_parts.append(f"Peak {vram_gb:.1f} GB VRAM, {ram_gb:.1f} GB process RAM.")
 
 payload = {
-    "title": f"VIctory-xmem – GTA VI {minutes}-Minute Benchmark ({os.environ['BW_RT_SHORT']})",
+    "title": f"VIctory-xmem – GTA VI {duration} Benchmark ({os.environ['BW_RT_SHORT']})",
     "verdict": verdict,
     "specs": {
         "consoleProfile": os.environ["BW_CONSOLE"],

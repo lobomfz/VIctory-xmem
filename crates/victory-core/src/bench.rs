@@ -30,6 +30,27 @@ pub fn minutes() -> u64 {
         .unwrap_or(5)
 }
 
+fn parse_world_seconds(raw: &str) -> Option<u64> {
+    raw.trim()
+        .parse()
+        .ok()
+        .filter(|seconds| (15..=14_400).contains(seconds))
+}
+
+pub fn world_seconds() -> Option<u64> {
+    static SECONDS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SECONDS.get_or_init(|| {
+        std::env::var("VICTORY_BENCH_WORLD_SECONDS")
+            .ok()
+            .as_deref()
+            .and_then(parse_world_seconds)
+    })
+}
+
+pub fn world_skip_seconds(seconds: u64) -> f64 {
+    if seconds <= 45 { 10.0 } else { 15.0 }
+}
+
 /// Maximum wait for route ground streaming, before timing starts.
 pub fn route_ground_wait_seconds() -> u64 {
     static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -85,6 +106,10 @@ pub fn note_drawn_total(total: u64) {
     }
 }
 
+pub fn frame_draws() -> u32 {
+    DRAWN_DELTA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether the title still shows its trivial start screen: that draws about
 /// a dozen calls per frame, while menus and the world draw hundreds. Once real
 /// rendering has stayed above the threshold for [`WORLD_FRAMES`] consecutive
@@ -92,7 +117,7 @@ pub fn note_drawn_total(total: u64) {
 /// or transition drops draw counts back down.
 fn start_screen() -> bool {
     !LEFT_START_SCREEN.load(std::sync::atomic::Ordering::Relaxed)
-        && DRAWN_DELTA.load(std::sync::atomic::Ordering::Relaxed) < START_SCREEN_DRAWS
+        && frame_draws() < START_SCREEN_DRAWS
 }
 
 #[cfg(test)]
@@ -457,6 +482,17 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_duration_and_warmup_are_bounded() {
+        assert_eq!(parse_world_seconds("14"), None);
+        assert_eq!(parse_world_seconds(" 15 "), Some(15));
+        assert_eq!(parse_world_seconds("14400"), Some(14_400));
+        assert_eq!(parse_world_seconds("14401"), None);
+        assert_eq!(parse_world_seconds("abc"), None);
+        assert_eq!(world_skip_seconds(45), 10.0);
+        assert_eq!(world_skip_seconds(46), 15.0);
+    }
 
     #[test]
     fn route_ground_wait_is_bounded_and_defaults_to_sixty() {

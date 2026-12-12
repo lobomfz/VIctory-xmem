@@ -23,6 +23,7 @@ const ROUTE_WAIT: Duration = Duration::from_secs(600);
 struct Run {
     /// The first frame presented, while waiting for the route.
     first: Option<Instant>,
+    world: Option<Instant>,
     started: Option<Instant>,
     last: Option<Instant>,
     sampled: Option<Instant>,
@@ -114,7 +115,7 @@ pub(crate) fn due() -> bool {
     if !bench::running() {
         return false;
     }
-    let time = Duration::from_secs(60 * bench::minutes());
+    let time = Duration::from_secs(bench::world_seconds().unwrap_or_else(|| 60 * bench::minutes()));
     with(|r| r.started.is_some_and(|s| s.elapsed() >= time))
 }
 
@@ -127,6 +128,19 @@ pub(crate) fn presented(memory: impl FnOnce() -> (u64, u64)) {
     let now = Instant::now();
     let route = bench::route();
     with(|r| {
+        if r.world.is_none() {
+            let draws = bench::frame_draws();
+            if draws >= 500 {
+                r.world = Some(now);
+                tracing::info!("benchmark: world_start draws={draws}");
+            } else if route.is_none() && bench::world_seconds().is_some() {
+                if now.duration_since(*r.first.get_or_insert(now)) >= ROUTE_WAIT {
+                    tracing::error!("benchmark: timed out waiting for the first world frame");
+                    std::process::exit(1);
+                }
+                return;
+            }
+        }
         if r.started.is_none() {
             if route.is_some() {
                 match bench::route_state() {
@@ -282,8 +296,19 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
                 text.push_str("route_invalid=1\n");
             }
         }
+        if let Some(seconds) = bench::world_seconds() {
+            text.push_str(&format!("world_seconds={seconds}\n"));
+            if let Some((world, first)) = r.world.zip(r.first.or(r.started)) {
+                let offset = world.saturating_duration_since(first).as_secs_f64();
+                text.push_str(&format!("world_start_s={offset:.1}\n"));
+            }
+        }
         let (skip, end) = if accounting.ran {
             (accounting.skip, accounting.end)
+        } else if let Some(seconds) = bench::world_seconds().filter(|_| route.is_none()) {
+            let skip = bench::world_skip_seconds(seconds);
+            text.push_str(&format!("world_skip={skip}\n"));
+            (skip, None)
         } else {
             (r.frames.default_skip(), None)
         };

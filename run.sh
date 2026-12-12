@@ -3,7 +3,7 @@
 mapfile -d '' given < <(env -0)
 restart_env=()
 for kv in "${given[@]}"; do
-  case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|VICTORY_BENCH_GROUND_WAIT=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*|BENCH_PROFILE=*) ;; *) restart_env+=("$kv");; esac
+  case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|VICTORY_BENCH_GROUND_WAIT=*|VICTORY_BENCH_WORLD_SECONDS=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*|BENCH_PROFILE=*) ;; *) restart_env+=("$kv");; esac
 done
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 source "$root/tools/built.sh"
@@ -281,7 +281,11 @@ if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
   benchdir=$root/local/benchmark/$(date +%Y%m%d-%H%M%S)-$bench_tag
   mkdir -p "$benchdir"
   export VICTORY_BENCH_DIR=$(win "$benchdir")
-  echo "Benchmark (ray tracing $([ "$bench" = rt ] && echo on || echo off)${VICTORY_BENCH_ROUTE:+, route $VICTORY_BENCH_ROUTE}${bench_desc}): the game closes itself after $VICTORY_BENCH_MINUTES min of frames. Results: $benchdir"
+  bench_duration="$VICTORY_BENCH_MINUTES min of frames"
+  if [[ ${VICTORY_BENCH_WORLD_SECONDS:-} =~ ^[0-9]{1,5}$ ]] && (( 10#$VICTORY_BENCH_WORLD_SECONDS >= 15 && 10#$VICTORY_BENCH_WORLD_SECONDS <= 14400 )); then
+    bench_duration="$VICTORY_BENCH_WORLD_SECONDS s from world or route start"
+  fi
+  echo "Benchmark (ray tracing $([ "$bench" = rt ] && echo on || echo off)${VICTORY_BENCH_ROUTE:+, route $VICTORY_BENCH_ROUTE}${bench_desc}): the game closes itself after $bench_duration. Results: $benchdir"
 fi
 source "$root/tools/ui-plane-default.sh"
 ui_plane_default "$mode" "$bench"
@@ -401,7 +405,7 @@ if [ -n "$bench" ] && [ -z "$again" ]; then
 fi
 if [ -n "$again" ]; then
   restart_args=()
-  for kv in "$@"; do case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|VICTORY_BENCH_GROUND_WAIT=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*|BENCH_PROFILE=*) ;; *) restart_args+=("$kv");; esac; done
+  for kv in "$@"; do case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|VICTORY_BENCH_GROUND_WAIT=*|VICTORY_BENCH_WORLD_SECONDS=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*|BENCH_PROFILE=*) ;; *) restart_args+=("$kv");; esac; done
   [[ $next =~ ^(rt|nort):([0-9]+)$ ]] && restart_args+=("VICTORY_BENCH=${BASH_REMATCH[1]}" "VICTORY_BENCH_MINUTES=${BASH_REMATCH[2]}")
   echo "Restarting the game..."
   # Let the old session give its memory back first: the RAM cap of the next
