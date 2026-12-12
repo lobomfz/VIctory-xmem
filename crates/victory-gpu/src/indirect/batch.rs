@@ -923,7 +923,7 @@ pub(super) fn record_sized(
                 precise,
                 dst,
                 if renew.is_some() {
-                    &crate::waits::CLAMPED_RENEWED
+                    crate::waits::clamped_renewed()
                 } else {
                     &crate::waits::CLAMPED
                 },
