@@ -106,6 +106,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, s};
 
 use crate::host::{HostList, host, retire, retire_resource};
+use crate::compression::resident;
 use crate::object::This;
 
 /// Address-partitioned live console-builder tracking for `builder_lean` (Tommie Hansen, PR #833).
@@ -1660,6 +1661,18 @@ unsafe impl Send for Lease {}
 
 impl Lease {
     /// A list holds it from now on, not a structure's inputs.
+    fn discard_packed_source(mut self) {
+        // Only a private kept input, never a list's scratch, is compressed.
+        debug_assert!(self.kept);
+        if let Some(buffer) = self.buffer.take() {
+            KEPT_INPUTS[0].fetch_sub(1, Ordering::Relaxed);
+            KEPT_INPUTS[1].fetch_sub(self.bucket, Ordering::Relaxed);
+            // Do not return this to the spare pool: that would retain the
+            // original allocation and defeat the resident memory saving.
+            retire_resource(buffer);
+        }
+    }
+
     fn give_to_list(&mut self) {
         if std::mem::take(&mut self.kept) && self.buffer.is_some() {
             KEPT_INPUTS[0].fetch_sub(1, Ordering::Relaxed);
@@ -1761,37 +1774,109 @@ struct Owned {
 /// What a structure's last build or refit with `ALLOW_UPDATE` was given, in
 /// memory the title does not write: enough to build it again in full.
 struct Inputs {
-    /// The pieces its copied vertices and indices lie in.
-    leases: Vec<Lease>,
-    /// Decoded meshlet index buffers its geometries name. Never read: held
-    /// so that the addresses in `geoms` name live buffers for as long as
-    /// the descriptions are kept (hence the `allow`).
+    // All raw/packed transitions happen at a card point. A list that may
+    // still name the original addresses holds the same Arc<Inputs>.
+    storage: Mutex<InputStorage>,
     #[allow(dead_code)]
     kept: Vec<ID3D12Resource>,
     geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
 }
 
-// SAFETY: an `Inputs` does cross threads, and is shared between them. It is
-// made whole on the thread recording the build's list
-// (`HwRtManager::execute_blas_batch`), put in an `Arc` and never changed
-// after; the `Arc` goes with the list's step into the ledger
-// (`PreparedBlas`, `ReadyBlas`, `Placed`), where the submitting thread reads
-// it at a card point (`HwRtManager::demote_one`) while a list or an older
-// entry may hold another reference. What is done with it there, and why
-// each is sound from any thread:
-// - `geoms` is read only, and holds plain numbers (GPU addresses, counts,
-//   formats): no pointer of ours;
-// - of `leases` only each buffer's reference is cloned, and `kept` is not
-//   touched: `ID3D12Resource` is free-threaded (the D3D12 objects take calls
-//   from any thread, and their reference counts are interlocked);
-// - the last `Arc` dropped drops the references, and each `Lease` gives its
-//   buffer back to its pool under the pool's mutex (`Lease::drop`), on
-//   whichever thread that is.
-// Nothing in it is changed through a shared reference, so being `Sync` asks
-// no more than being `Send`.
+#[derive(Default)]
+struct InputStorage {
+    leases: Vec<Lease>,
+    pending: Option<PendingInput>,
+    packed: Option<PackedInput>,
+    tried: bool,
+}
+
+struct PendingInput {
+    index: usize,
+    old_va: u64,
+    logical: u64,
+    width: u64,
+    job: Arc<resident::Pending>,
+}
+
+struct PackedInput {
+    old_va: u64,
+    logical: u64,
+    width: u64,
+    data: Arc<resident::Packed>,
+}
+
+// Kept through the actual encode submission by the existing retirement path.
+// Even if the ledger replaces the owner, its original lease and the output
+// remain alive until the GPU has stopped naming them.
+struct PackInputHold {
+    _inputs: Arc<Inputs>,
+    job: Arc<resident::Pending>,
+}
+
+impl Drop for PackInputHold {
+    fn drop(&mut self) { self.job.mark_complete(); }
+}
+
+impl Inputs {
+    fn new(leases: Vec<Lease>, kept: Vec<ID3D12Resource>, geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>) -> Self {
+        Self { storage: Mutex::new(InputStorage { leases, ..Default::default() }), kept, geoms }
+    }
+}
+
+// SAFETY: immutable geometry descriptions contain only GPU addresses.
+// Storage mutation is serialized under its mutex on the submission thread,
+// and publication requires sole ownership after all prior readers retired.
 unsafe impl Send for Inputs {}
-// SAFETY: as above.
 unsafe impl Sync for Inputs {}
+
+// Rewrite only addresses wholly within the selected private lease. A partial
+// overlap, unsupported geometry, format or overflow rejects compression.
+// External immutable buffers held by Inputs::kept retain their original VAs.
+fn remap_input_geoms(
+    source: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    old: u64, logical: u64, width: u64, new: u64,
+) -> Option<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>> {
+    let end = old.checked_add(width)?;
+    let valid_end = old.checked_add(logical)?;
+    let mut changed = false;
+    let mut remap = |at: u64, len: u64| -> Option<u64> {
+        if at == 0 || len == 0 { return Some(at); }
+        let last = at.checked_add(len)?;
+        if at >= end || last <= old { return Some(at); }
+        if at < old || last > valid_end { return None; }
+        changed = true;
+        new.checked_add(at - old)
+    };
+    let mut out = source.to_vec();
+    for g in &mut out {
+        if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES { return None; }
+        // SAFETY: the geometry type is checked above.
+        let tri = unsafe { &mut g.Anonymous.Triangles };
+        let vb_bytes = u64::from(tri.VertexCount).checked_mul(tri.VertexBuffer.StrideInBytes)?;
+        tri.VertexBuffer.StartAddress = remap(tri.VertexBuffer.StartAddress, vb_bytes)?;
+        if tri.IndexCount != 0 {
+            let stride = match tri.IndexFormat {
+                DXGI_FORMAT_R16_UINT => 2,
+                DXGI_FORMAT_R32_UINT => 4,
+                _ => return None,
+            };
+            tri.IndexBuffer = remap(tri.IndexBuffer, u64::from(tri.IndexCount) * stride)?;
+        }
+        tri.Transform3x4 = remap(tri.Transform3x4, 48)?;
+    }
+    changed.then_some(out)
+}
+
+static RESIDENT_SCANNED: AtomicU64 = AtomicU64::new(0);
+static RESIDENT_CURSOR: AtomicU64 = AtomicU64::new(0);
+// attempted, published, rejected, original bytes, packed bytes.
+static RESIDENT_INPUTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn resident_due(now: u64) -> bool {
+    resident::enabled()
+        && now.saturating_sub(RESIDENT_SCANNED.load(Ordering::Relaxed)) >= 500
+        && ALIVE.read()[Origin::Updatable as usize].0 > 0
+}
 
 /// `VICTORY_HW_RT_DEMOTE` (auto: follows `compact_needed()` so 16-24 GB cards
 /// with ample VRAM skip 55k+ input-capture allocations and zero-saving rebuilds,
@@ -8622,6 +8707,76 @@ impl HwRtManager {
         done as usize
     }
 
+    /// Pack at most one immutable input lease per card point. Publication
+    /// occurs on a later pass, after the encode's retirement and only when
+    /// no old list or other ledger entry can name the original resource.
+    fn resident_inputs(
+        &self, list: &ID3D12GraphicsCommandList,
+        registry: &BTreeMap<u64, TapEntry>,
+        ledger: &Ledger<Arc<HostAs>>, now: u64,
+    ) -> usize {
+        RESIDENT_SCANNED.store(now, Ordering::Relaxed);
+        let Some(host) = host() else { return 0 };
+        use std::ops::Bound::{Excluded, Unbounded};
+        let cursor = RESIDENT_CURSOR.load(Ordering::Relaxed);
+        let mut recorded = 0;
+        for (&va, p) in ledger.map.range((Excluded(cursor), Unbounded))
+            .chain(ledger.map.range(..=cursor)).take(256)
+        {
+            RESIDENT_CURSOR.store(va, Ordering::Relaxed);
+            let Some(inputs) = p.inputs.as_ref() else { continue };
+            if Arc::strong_count(inputs) != 1 { continue; }
+            let mut state = inputs.storage.lock().unwrap_or_else(|e| e.into_inner());
+            let current = registry.get(&va).is_some_and(|e|
+                demote_verdict(e.host.serial, e.last_seq, Some(p)) == Demote::Go);
+            if let Some(pending) = state.pending.as_ref() {
+                if !pending.job.complete() { continue; }
+                let pending = state.pending.take().unwrap();
+                if current && let Some(data) = pending.job.finish(host) {
+                    let raw = state.leases.swap_remove(pending.index);
+                    let old_bytes = raw.bucket;
+                    RESIDENT_INPUTS[1].fetch_add(1, Ordering::Relaxed);
+                    RESIDENT_INPUTS[3].fetch_add(old_bytes, Ordering::Relaxed);
+                    RESIDENT_INPUTS[4].fetch_add(data.bytes(), Ordering::Relaxed);
+                    state.packed = Some(PackedInput {
+                        old_va: pending.old_va, logical: pending.logical, width: pending.width, data,
+                    });
+                    raw.discard_packed_source();
+                } else {
+                    RESIDENT_INPUTS[2].fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
+            }
+            if recorded != 0 || !current || state.tried || state.packed.is_some() {
+                continue;
+            }
+            let idle = now.saturating_sub(p.host.used());
+            // Do not interfere with a currently updated build, or allocate a
+            // new representation immediately before ordinary demotion.
+            if idle < 1_000 || idle >= demote_after(p.host.demotions.load(Ordering::Relaxed)).saturating_sub(1_000) {
+                continue;
+            }
+            let choice = state.leases.iter().enumerate().find_map(|(index, lease)| {
+                let buffer = lease.buffer.as_ref()?;
+                if !lease.kept || !(resident::MIN_BYTES..=resident::MAX_BYTES).contains(&lease.asked)
+                    || !lease.asked.is_multiple_of(crate::compression::BLOCK_BYTES as u64)
+                { return None; }
+                let va = unsafe { buffer.GetGPUVirtualAddress() };
+                remap_input_geoms(&inputs.geoms, va, lease.asked, lease.bucket, va)?;
+                Some((index, va, lease.asked, lease.bucket))
+            });
+            state.tried = true;
+            let Some((index, old_va, logical, width)) = choice else { continue };
+            let Some(buffer) = state.leases[index].buffer.as_ref() else { continue };
+            let Some(job) = resident::encode(host, list, buffer, logical) else { continue };
+            RESIDENT_INPUTS[0].fetch_add(1, Ordering::Relaxed);
+            retire(PackInputHold { _inputs: Arc::clone(inputs), job: Arc::clone(&job) });
+            state.pending = Some(PendingInput { index, old_va, logical, width, job });
+            recorded += 1;
+        }
+        recorded
+    }
+
     /// The updatable structure at `va` built again in full from its kept
     /// inputs, without `ALLOW_UPDATE` and with `ALLOW_COMPACTION`, into a
     /// structure of its own recorded into `l`; that one put in its place in
@@ -8647,12 +8802,19 @@ impl HwRtManager {
         let old = p.host.clone();
         let old_size = old.mem()?.size;
         let flags = blas_base_flags(p.flags, false);
+        let storage = inputs.storage.lock().unwrap_or_else(|e| e.into_inner());
+        let materialized = if let Some(packed) = storage.packed.as_ref() {
+            let temp = packed.data.prepare(host()?)?;
+            let geoms = remap_input_geoms(&inputs.geoms, packed.old_va, packed.logical, packed.width, temp.gpu_va())?;
+            Some((temp, geoms))
+        } else { None };
+        let geoms = materialized.as_ref().map_or(inputs.geoms.as_slice(), |(_, g)| g.as_slice());
         let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
             Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags),
-            NumDescs: inputs.geoms.len() as u32,
+            NumDescs: geoms.len() as u32,
             DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: inputs.geoms.as_ptr() },
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geoms.as_ptr() },
         };
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: valid inputs and out pointer.
@@ -8670,7 +8832,8 @@ impl HwRtManager {
         if want_compact && slot_info.is_none() {
             return None;
         }
-        let pieces: Vec<ID3D12Resource> = inputs.leases.iter().filter_map(|lease| lease.buffer.clone()).collect();
+        let pieces: Vec<ID3D12Resource> = storage.leases.iter().filter_map(|lease| lease.buffer.clone()).collect();
+        drop(storage);
         let turn = |before, after| -> Vec<D3D12_RESOURCE_BARRIER> {
             pieces.iter().map(|b| crate::host::transition(b, before, after)).collect()
         };
@@ -8682,6 +8845,12 @@ impl HwRtManager {
         // the scratch and the updatable structure; the new structure is
         // named by the ledger from here, and its size's slot is its
         // ticket's.
+        if let Some((temp, _)) = materialized.as_ref() {
+            // All build allocations succeeded. Restore the exact input only
+            // now, on this card-point list before fixed-function use.
+            let compute_list: ID3D12GraphicsCommandList = l.cast().ok()?;
+            temp.record(&compute_list);
+        }
         unsafe {
             if !to_read.is_empty() {
                 l.ResourceBarrier(&to_read);
@@ -8764,6 +8933,7 @@ impl HwRtManager {
         DEMOTE[2].fetch_add(old_size, Ordering::Relaxed);
         DEMOTE[3].fetch_add(to_size, Ordering::Relaxed);
         retire(scratch);
+        if let Some((temp, _)) = materialized { retire(temp); }
         retire(inputs);
         retire(old);
         Some(old_size)
@@ -10244,7 +10414,7 @@ impl HwRtManager {
                 let Owned { mut leases, kept } = own.own.take().unwrap_or_default();
                 if why == Uncaptured::No && !host_geoms.is_empty() {
                     DEMOTE[0].fetch_add(1, Ordering::Relaxed);
-                    let kept_inputs = Arc::new(Inputs { leases, kept, geoms: host_geoms.clone() });
+                    let kept_inputs = Arc::new(Inputs::new(leases, kept, host_geoms.clone()));
                     // (The list's builds read them: kept by it too.)
                     list.hold(Box::new(kept_inputs.clone()));
                     inputs = Some(kept_inputs);
@@ -12286,6 +12456,7 @@ pub(crate) fn interlude_due() -> bool {
     }
     manager().is_some_and(|mgr| {
         demote_due(now_ms())
+            || resident_due(now_ms())
             || pack_due(now_ms())
             || mgr
                 .compactions
@@ -12432,6 +12603,9 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
     let now = now_ms();
     if demote_due(now) {
         recorded += mgr.demote(&l, &mut tickets, &mut registry, &mut ledger, now);
+    }
+    if resident_due(now) {
+        recorded += mgr.resident_inputs(list, &registry, &ledger, now);
     }
     // Then what stays in sparse blocks, moved into fuller ones.
     if pack_due(now) {
@@ -14008,7 +14182,7 @@ mod tests {
     const UPDATABLE: i32 = FLAG_ALLOW_UPDATE | REHYDRATE_FLAGS;
 
     fn kept_inputs() -> Option<Arc<Inputs>> {
-        Some(Arc::new(Inputs { leases: Vec::new(), kept: Vec::new(), geoms: Vec::new() }))
+        Some(Arc::new(Inputs::new(Vec::new(), Vec::new(), Vec::new())))
     }
 
     /// `VA`'s structure 5 (host 500) built updatable by call 2 with its

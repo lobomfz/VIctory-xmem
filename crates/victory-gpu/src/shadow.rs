@@ -1905,15 +1905,13 @@ static CARD_RESERVED: AtomicU64 = AtomicU64::new(0);
 
 const CARD_LIMIT: u64 = 4 << 30;
 
-/// Diagnostic resident allocations borrow the existing shadow reservation
-/// budget. The generation owns this lease through its last recorded use.
-#[cfg(test)]
+/// Resident allocations borrow the existing shadow reservation budget.
+/// The generation owns this lease through its last recorded use.
 pub(crate) struct ResidentCardLease {
     used: &'static AtomicU64,
     bytes: u64,
 }
 
-#[cfg(test)]
 impl ResidentCardLease {
     fn from_counter(used: &'static AtomicU64, bytes: u64, limit: u64) -> Option<Self> {
         if bytes == 0 {
@@ -1930,7 +1928,6 @@ impl ResidentCardLease {
     }
 }
 
-#[cfg(test)]
 impl Drop for ResidentCardLease {
     fn drop(&mut self) {
         self.used.fetch_sub(self.bytes, Ordering::AcqRel);

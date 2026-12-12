@@ -1057,3 +1057,5 @@ mod resident_proof;
 
 #[cfg(test)]
 mod resident_policy;
+
+pub(crate) mod resident;
