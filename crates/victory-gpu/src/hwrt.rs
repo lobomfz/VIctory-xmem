@@ -1450,6 +1450,18 @@ const LEASE_MIN: u64 = 64 << 10;
 const LEASE_SPARE: u64 = 256 << 20;
 /// How long a spare piece nobody takes is kept (ms).
 const LEASE_IDLE_MS: u64 = 10_000;
+/// The same while the card is short of memory ([`lease_pressed`]).
+const LEASE_PRESSED_IDLE_MS: u64 = 1_000;
+/// The largest size of which the piece given back last is kept for
+/// [`LEASE_IDLE_MS`] even then: the sizes the sanitised copies take
+/// ([`HwRtManager::work`]). One piece a size, under 8 MiB in all.
+const LEASE_WARM: u64 = 4 << 20;
+
+/// Whether spare build memory goes early: the card at 92% of its budget, or
+/// an allocation refused in the last half second.
+fn lease_pressed() -> bool {
+    crate::residency::upload_refused() || crate::host::card_over_budget_lately()
+}
 
 /// Pieces of card memory for the builds' scratch, instances and sanitised
 /// copies, by size (powers of two from [`LEASE_MIN`]). A piece taken is the
@@ -1460,7 +1472,9 @@ const LEASE_IDLE_MS: u64 = 10_000;
 /// A request takes the piece of its size given back last, so the pieces in
 /// use stay in use and the others lie. With `VICTORY_HW_RT_DEMOTE=1`
 /// ([`LeasePool::aging`]) one that has lain [`LEASE_IDLE_MS`] is let go, and
-/// past [`LEASE_SPARE`] the ones that have lain longest. Without it, as
+/// past [`LEASE_SPARE`] the ones that have lain longest; while the card is
+/// short of memory one goes after [`LEASE_PRESSED_IDLE_MS`], but for the
+/// last one of each size up to [`LEASE_WARM`]. Without it, as
 /// before that switch: the piece just given back goes when the spare is
 /// full, and nothing goes for lying (in a six minute run 207 MB of the
 /// 246 MB spare was large pieces nobody took, which held the bound while
@@ -1474,8 +1488,8 @@ struct LeasePool<T> {
     low: LowWater,
     /// Spare pieces let go since the start: 0 for having lain
     /// [`LEASE_IDLE_MS`], 1 their bytes, 2 for [`LEASE_SPARE`], 3 their
-    /// bytes (info only).
-    gone: [u64; 4],
+    /// bytes, 4 for [`LEASE_PRESSED_IDLE_MS`], 5 their bytes (info only).
+    gone: [u64; 6],
     /// Whether spare pieces go for lying, and the oldest first past the
     /// bound.
     aged: bool,
@@ -1493,7 +1507,7 @@ impl<T> LeasePool<T> {
     /// A pool with a custom spare byte cap (e.g. smaller cap for ReBAR upload
     /// remap tables) (VIctory-xmem HWRT — Tim van Oudheusden, 0540cc2).
     const fn aging_with_cap(aged: bool, spare_cap: u64) -> Self {
-        Self { free: Vec::new(), free_bytes: 0, low: LowWater::new(), gone: [0; 4], aged, spare_cap }
+        Self { free: Vec::new(), free_bytes: 0, low: LowWater::new(), gone: [0; 6], aged, spare_cap }
     }
 
     /// The size of the piece that holds `bytes`.
@@ -1515,19 +1529,21 @@ impl<T> LeasePool<T> {
     /// `piece` (of size `bucket`) given back at `now`. Returns the spare
     /// pieces to let go: those [`LeasePool::trim`] takes out, or, in a pool
     /// that does not age, `piece` itself when the spare is at its most.
-    fn give(&mut self, bucket: u64, piece: T, now: u64) -> Vec<T> {
+    fn give(&mut self, bucket: u64, piece: T, now: u64, pressed: bool) -> Vec<T> {
         if !self.aged && self.free_bytes + bucket > self.spare_cap {
             return vec![piece];
         }
         self.free_bytes += bucket;
         self.free.push((bucket, piece, now));
-        self.trim(now)
+        self.trim(now, pressed)
     }
 
-    /// Takes out the spare pieces that have lain [`LEASE_IDLE_MS`] at `now`,
-    /// then, while there are more than `self.spare_cap` bytes of them, the
-    /// one given back the longest ago. Nothing in a pool that does not age.
-    fn trim(&mut self, now: u64) -> Vec<T> {
+    /// Takes out the spare pieces that have lain [`LEASE_IDLE_MS`] at `now`
+    /// (`pressed`: [`LEASE_PRESSED_IDLE_MS`], but for the piece given back
+    /// last of each size up to [`LEASE_WARM`]), then, while there are more
+    /// than `self.spare_cap` bytes of them, the one given back the longest
+    /// ago. Nothing in a pool that does not age.
+    fn trim(&mut self, now: u64, pressed: bool) -> Vec<T> {
         if !self.aged {
             self.low.see(now, self.free_bytes);
             return Vec::new();
@@ -1535,11 +1551,17 @@ impl<T> LeasePool<T> {
         let mut gone = Vec::new();
         let mut i = 0;
         while i < self.free.len() {
-            if now.saturating_sub(self.free[i].2) >= LEASE_IDLE_MS {
+            let (bucket, _, at) = self.free[i];
+            let lain = now.saturating_sub(at);
+            let early = pressed
+                && (LEASE_PRESSED_IDLE_MS..LEASE_IDLE_MS).contains(&lain)
+                && (bucket > LEASE_WARM || self.has_later(i));
+            if early || lain >= LEASE_IDLE_MS {
                 let (b, piece, _) = self.free.swap_remove(i);
                 self.free_bytes -= b;
-                self.gone[0] += 1;
-                self.gone[1] += b;
+                let why = if early { 4 } else { 0 };
+                self.gone[why] += 1;
+                self.gone[why + 1] += b;
                 gone.push(piece);
             } else {
                 i += 1;
@@ -1555,6 +1577,13 @@ impl<T> LeasePool<T> {
         }
         self.low.see(now, self.free_bytes);
         gone
+    }
+
+    /// Whether another spare piece of the size of the one at `i` was given
+    /// back after it (at the same time: stands after it).
+    fn has_later(&self, i: usize) -> bool {
+        let (bucket, _, at) = self.free[i];
+        self.free.iter().enumerate().any(|(j, &(b, _, t))| b == bucket && (t, j) > (at, i))
     }
 
     /// For the report: how many spare pieces there are of each size, the
@@ -1684,7 +1713,14 @@ impl Drop for Lease {
         }
         let gone = match manager() {
             Some(mgr) => {
-                mgr.pool_of(self.of_inputs).lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, buffer, now_ms())
+                // (Asked before the lock: it may look at the card's memory.)
+                let pressed = lease_pressed();
+                mgr.pool_of(self.of_inputs).lock().unwrap_or_else(|e| e.into_inner()).give(
+                    self.bucket,
+                    buffer,
+                    now_ms(),
+                    pressed,
+                )
             }
             None => vec![buffer],
         };
@@ -6834,8 +6870,9 @@ pub(crate) fn report_line(frames: f64) {
         );
         // (Here too, for when no list gives a piece back any more.)
         let (spare, sizes, low, gone, idle) = {
+            let pressed = lease_pressed();
             let mut leases = mgr.leases.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = leases.trim(now_ms());
+            let idle = leases.trim(now_ms(), pressed);
             (leases.free_bytes, leases.by_bucket(), leases.low.read(now_ms()), leases.gone, idle)
         };
         for buffer in idle {
@@ -6846,7 +6883,8 @@ pub(crate) fn report_line(frames: f64) {
             "hardware RT build memory (scratch, instances and sanitised copies): lists hold now {} pieces, {} MB \
              asked for in {} MB of pieces; buffers made since the start {} ({} MB) in {} ms (longest {} us); spare {} \
              pieces, {} MB, by size [{}]; of the spare, {} MB was never taken in the last {} to {} s; spare pieces let \
-             go since the start: {} ({} MB) nobody took for {} s, {} ({} MB) past the {} MB kept",
+             go since the start: {} ({} MB) nobody took for {} s, {} ({} MB) past the {} MB kept, {} ({} MB) nobody \
+             took for {} s with the card short of memory",
             LEASED[0].load(Ordering::Relaxed),
             LEASED[2].load(Ordering::Relaxed) >> 20,
             LEASED[1].load(Ordering::Relaxed) >> 20,
@@ -6866,6 +6904,9 @@ pub(crate) fn report_line(frames: f64) {
             gone[2],
             gone[3] >> 20,
             LEASE_SPARE >> 20,
+            gone[4],
+            gone[5] >> 20,
+            LEASE_PRESSED_IDLE_MS / 1000,
         );
     }
     if batch_wave_sizes() {
@@ -6975,14 +7016,16 @@ pub(crate) fn report_line(frames: f64) {
         let l = |i: usize| format!("{} ({} MB)", left[i].0, left[i].1 >> 20);
         // (Here too, for when no list gives a piece back any more.)
         let (spare, sizes, gone, idle) = {
+            let pressed = lease_pressed();
             let mut pool = mgr.kept_leases.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = pool.trim(now_ms());
+            let idle = pool.trim(now_ms(), pressed);
             (pool.free_bytes, pool.by_bucket(), pool.gone, idle)
         };
         idle.into_iter().for_each(retire_resource);
         tracing::info!(
             "hardware RT pieces of kept inputs, a pool of their own: spare {} pieces, {} MB, by size [{}]; let go \
-             since the start: {} ({} MB) nobody took for {} s, {} ({} MB) past the {} MB kept",
+             since the start: {} ({} MB) nobody took for {} s, {} ({} MB) past the {} MB kept, {} ({} MB) nobody took \
+             for {} s with the card short of memory",
             sizes.iter().map(|s| s.1).sum::<u64>(),
             spare >> 20,
             by_bucket_words(&sizes),
@@ -6992,6 +7035,9 @@ pub(crate) fn report_line(frames: f64) {
             gone[2],
             gone[3] >> 20,
             LEASE_SPARE >> 20,
+            gone[4],
+            gone[5] >> 20,
+            LEASE_PRESSED_IDLE_MS / 1000,
         );
         tracing::info!(
             "hardware RT updatable structures the title stopped updating (VICTORY_HW_RT_DEMOTE; since the start): \
@@ -13426,7 +13472,7 @@ mod tests {
         assert_eq!(LeasePool::<u32>::bucket(3 << 20), 4 << 20);
         let b = LeasePool::<u32>::bucket(1 << 20);
         assert_eq!(pool.take(b, 0), None);
-        assert!(pool.give(b, 1, 0).is_empty());
+        assert!(pool.give(b, 1, 0, false).is_empty());
         assert_eq!(pool.take(LeasePool::<u32>::bucket(2 << 20), 0), None, "another size: not that piece");
         assert_eq!(pool.take(b, 0), Some(1));
         assert_eq!(pool.take(b, 0), None, "taken: not handed out again");
@@ -13438,9 +13484,9 @@ mod tests {
     fn past_the_spare_bound_the_piece_given_back_longest_ago_goes() {
         let mut pool: LeasePool<u32> = LeasePool::aging(true);
         let (small, big) = (LeasePool::<u32>::bucket(1 << 20), LEASE_SPARE / 2);
-        assert!(pool.give(big, 2, 10).is_empty());
-        assert!(pool.give(big, 3, 20).is_empty());
-        assert_eq!(pool.give(small, 4, 30), [2], "the oldest, not the new one");
+        assert!(pool.give(big, 2, 10, false).is_empty());
+        assert!(pool.give(big, 3, 20, false).is_empty());
+        assert_eq!(pool.give(small, 4, 30, false), [2], "the oldest, not the new one");
         assert_eq!(pool.free_bytes, big + small);
         assert_eq!(pool.take(small, 31), Some(4));
         assert_eq!(pool.take(big, 32), Some(3));
@@ -13454,18 +13500,18 @@ mod tests {
     fn a_pool_that_does_not_age_lets_go_only_the_piece_given_back_past_the_bound() {
         let mut pool: LeasePool<u32> = LeasePool::aging(false);
         let (small, big) = (LeasePool::<u32>::bucket(1 << 20), LEASE_SPARE / 2);
-        assert!(pool.give(big, 2, 10).is_empty());
-        assert!(pool.give(big, 3, 20).is_empty());
-        assert_eq!(pool.give(small, 4, 30), [4], "the new one, not the oldest");
+        assert!(pool.give(big, 2, 10, false).is_empty());
+        assert!(pool.give(big, 3, 20, false).is_empty());
+        assert_eq!(pool.give(small, 4, 30, false), [4], "the new one, not the oldest");
         assert_eq!(pool.free_bytes, 2 * big);
         // Long after the idle time: still there, for a give and for a trim.
         let late = 30 + 10 * LEASE_IDLE_MS;
-        assert!(pool.trim(late).is_empty());
+        assert!(pool.trim(late, false).is_empty());
         assert_eq!(pool.take(big, late), Some(3));
-        assert!(pool.give(small, 5, late).is_empty(), "room again: kept");
+        assert!(pool.give(small, 5, late, false).is_empty(), "room again: kept");
         assert_eq!(pool.take(big, late), Some(2), "the one that lay all the while");
         assert_eq!(pool.take(small, late), Some(5));
-        assert_eq!((pool.free_bytes, pool.gone), (0, [0; 4]));
+        assert_eq!((pool.free_bytes, pool.gone), (0, [0; 6]));
     }
 
     /// A piece nobody takes goes after the idle time; one taken and given
@@ -13475,24 +13521,76 @@ mod tests {
     fn spare_pieces_nobody_takes_go_and_those_in_use_stay() {
         let mut pool: LeasePool<u32> = LeasePool::aging(true);
         let (small, big) = (LeasePool::<u32>::bucket(1), 8u64 << 20);
-        assert!(pool.give(big, 1, 0).is_empty());
-        assert!(pool.give(small, 2, 0).is_empty());
-        assert!(pool.give(small, 3, 5).is_empty());
+        assert!(pool.give(big, 1, 0, false).is_empty());
+        assert!(pool.give(small, 2, 0, false).is_empty());
+        assert!(pool.give(small, 3, 5, false).is_empty());
         assert_eq!(pool.take(small, 6), Some(3), "the one given back last");
         // In use every second: given back, taken again.
         let mut gone = Vec::new();
         for t in (1000..=LEASE_IDLE_MS + 1000).step_by(1000) {
-            gone.extend(pool.give(small, 3, t));
+            gone.extend(pool.give(small, 3, t, false));
             assert_eq!(pool.take(small, t + 1), Some(3));
         }
         gone.sort_unstable();
         assert_eq!(gone, [1, 2], "the two that lay all the while, whatever their size");
         assert_eq!(pool.free_bytes, 0);
         // With no list giving anything back, the report's trim does it.
-        assert!(pool.give(small, 3, 20_000).is_empty());
-        assert!(pool.trim(20_000 + LEASE_IDLE_MS - 1).is_empty());
-        assert_eq!(pool.trim(20_000 + LEASE_IDLE_MS), [3]);
+        assert!(pool.give(small, 3, 20_000, false).is_empty());
+        assert!(pool.trim(20_000 + LEASE_IDLE_MS - 1, false).is_empty());
+        assert_eq!(pool.trim(20_000 + LEASE_IDLE_MS, false), [3]);
         assert_eq!((pool.free_bytes, pool.free.len()), (0, 0));
+    }
+
+    /// With the card short of memory a spare piece goes after a second, but
+    /// for the last one of each small size, which keeps its ten.
+    #[test]
+    fn with_the_card_short_of_memory_spare_pieces_go_after_a_second_but_a_warm_one_a_size() {
+        let (small, warm, big) = (LEASE_MIN, LEASE_WARM, 2 * LEASE_WARM);
+        let filled = || {
+            let mut pool: LeasePool<u32> = LeasePool::aging(true);
+            for (bucket, piece, at) in [(small, 1, 0), (small, 2, 5), (warm, 3, 5), (warm, 4, 6), (big, 5, 6)] {
+                assert!(pool.give(bucket, piece, at, false).is_empty());
+            }
+            pool
+        };
+        let sorted = |mut gone: Vec<u32>| {
+            gone.sort_unstable();
+            gone
+        };
+        // Not short of memory: all stay.
+        let mut pool = filled();
+        assert!(pool.trim(6 + LEASE_PRESSED_IDLE_MS, false).is_empty());
+        // Short of it: not before the second is over, then all but the
+        // last one of each small size.
+        let mut pool = filled();
+        assert!(pool.trim(LEASE_PRESSED_IDLE_MS - 1, true).is_empty());
+        assert_eq!(sorted(pool.trim(6 + LEASE_PRESSED_IDLE_MS, true)), [1, 3, 5]);
+        assert_eq!(pool.free_bytes, small + warm);
+        assert_eq!(pool.gone, [0, 0, 0, 0, 3, small + warm + big]);
+        // The warm ones are taken as ever, and go after the ten seconds.
+        assert_eq!(pool.take(small, 2_000), Some(2));
+        assert!(pool.give(small, 2, 2_000, true).is_empty());
+        assert_eq!(pool.trim(6 + LEASE_IDLE_MS, true), [4]);
+        assert_eq!(pool.trim(2_000 + LEASE_IDLE_MS, true), [2]);
+        assert_eq!((pool.free_bytes, pool.free.len()), (0, 0));
+        // Of several given back at once, one stays.
+        let mut pool: LeasePool<u32> = LeasePool::aging(true);
+        for piece in 0..5 {
+            assert!(pool.give(small, piece, 0, true).is_empty());
+        }
+        assert_eq!(pool.trim(LEASE_PRESSED_IDLE_MS, true).len(), 4);
+        assert_eq!(pool.free_bytes, small);
+        // Pieces in use every frame stay in use under pressure.
+        let mut pool: LeasePool<u32> = LeasePool::aging(true);
+        assert!(pool.give(big, 1, 0, true).is_empty());
+        for now in (16..5_000).step_by(16) {
+            assert_eq!(pool.take(big, now), Some(1));
+            assert!(pool.give(big, 1, now, true).is_empty());
+        }
+        // A pool that does not age keeps its pieces, short of memory or not.
+        let mut pool: LeasePool<u32> = LeasePool::aging(false);
+        assert!(pool.give(big, 1, 0, true).is_empty());
+        assert!(pool.trim(LEASE_IDLE_MS, true).is_empty());
     }
 
     #[test]
@@ -13500,7 +13598,7 @@ mod tests {
         let mut pool: LeasePool<u32> = LeasePool::aging(true);
         assert_eq!(by_bucket_words(&pool.by_bucket()), "none");
         for (i, bytes) in [32u64 << 20, 4 << 20, 1, 4 << 20, 3 << 20].into_iter().enumerate() {
-            assert!(pool.give(LeasePool::<u32>::bucket(bytes), i as u32, 0).is_empty());
+            assert!(pool.give(LeasePool::<u32>::bucket(bytes), i as u32, 0, false).is_empty());
         }
         assert_eq!(pool.by_bucket(), [(LEASE_MIN, 1), (4 << 20, 3), (32 << 20, 1)]);
         assert_eq!(by_bucket_words(&pool.by_bucket()), "64 KiB: 1, 4 MiB: 3, 32 MiB: 1");
@@ -13991,14 +14089,14 @@ mod tests {
         for frame in 0..4u64 {
             for i in 0..20 {
                 one.take(small, frame);
-                gone += one.give(small, i, frame).len();
+                gone += one.give(small, i, frame, false).len();
             }
             // (All of a frame's scratch is out at once.)
             for _ in 0..8 {
                 one.take(big, frame);
             }
             for i in 0..8 {
-                gone += one.give(big, 100 + i, frame).len();
+                gone += one.give(big, 100 + i, frame, false).len();
             }
         }
         assert!(gone > 0, "the bound is filled by the large pieces");
@@ -14012,11 +14110,11 @@ mod tests {
             let taken: Vec<Option<u32>> = (0..20).map(|_| kept.take(small, frame)).collect();
             made += taken.iter().filter(|t| t.is_none()).count();
             for i in 0..20 {
-                assert!(kept.give(small, i, frame).is_empty());
+                assert!(kept.give(small, i, frame, false).is_empty());
             }
         }
         assert_eq!(made, 20, "made once, in the first frame");
-        assert_eq!(kept.gone, [0; 4]);
+        assert_eq!(kept.gone, [0; 6]);
     }
 
     // --- Updatable structures the title stopped updating ---
@@ -16394,9 +16492,9 @@ void skin(uint3 tid : SV_DispatchThreadID) {
         assert!(!in_intervals(0x9000, &intervals));
 
         let mut pool: LeasePool<u32> = LeasePool::aging_with_cap(true, 16 << 20);
-        assert!(pool.give(8 << 20, 1, 10).is_empty());
-        assert!(pool.give(8 << 20, 2, 20).is_empty());
-        assert_eq!(pool.give(8 << 20, 3, 30), vec![1]);
+        assert!(pool.give(8 << 20, 1, 10, false).is_empty());
+        assert!(pool.give(8 << 20, 2, 20, false).is_empty());
+        assert_eq!(pool.give(8 << 20, 3, 30, false), vec![1]);
         assert_eq!(pool.free_bytes, 16 << 20);
     }
 
