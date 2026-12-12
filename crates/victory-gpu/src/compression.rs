@@ -30,8 +30,22 @@ pub(crate) const BLOCK_WORDS: usize = 256;
 pub(crate) const BLOCK_BYTES: usize = BLOCK_WORDS * 4;
 /// Minimum aligned range size considered for FOR8/FOR16 upload compression.
 pub(crate) const MIN_COMPRESS_BYTES: usize = 64 << 10;
-/// Number of blocks processed per parallel worker chunk (256 KiB logical).
-const CHUNK_BLOCKS: usize = 256;
+#[inline]
+fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn parallel_chunk_blocks(blocks: usize) -> usize {
+    (blocks / 24).clamp(256, 1024)
+}
 
 /// Runtime switch (`VICTORY_SGM_COMPRESSION=0|false|off` disables compression).
 pub(crate) fn enabled() -> bool {
@@ -46,6 +60,7 @@ pub(crate) fn enabled() -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Codec {
+    #[allow(dead_code)]
     Raw,
     For8,
     For16,
@@ -57,14 +72,6 @@ pub(crate) struct PreparedUpload {
     pub blocks: usize,
     pub bases_bytes: usize,
     pub payload_bytes: usize,
-}
-
-impl PreparedUpload {
-    #[inline]
-    pub(crate) fn total_aligned_bytes(&self) -> u64 {
-        (self.bases_bytes as u64).next_multiple_of(16)
-            + (self.payload_bytes as u64).next_multiple_of(16)
-    }
 }
 
 /// Production telemetry:
@@ -92,13 +99,17 @@ pub(crate) fn record_stats(codec: Codec, logical_bytes: u64, physical_bytes: u64
     }
 }
 
+pub(crate) fn record_raw_fallbacks(count: u64) {
+    STATS[3].fetch_add(count, Ordering::Relaxed);
+}
+
 #[allow(dead_code)]
 pub(crate) fn stats_snapshot() -> [u64; 6] {
     STATS.each_ref().map(|a| a.load(Ordering::Relaxed))
 }
 
 #[inline]
-fn block_minmax(block: &[u8]) -> (u32, u32) {
+fn block_minmax_scalar(block: &[u8]) -> (u32, u32) {
     debug_assert_eq!(block.len(), BLOCK_BYTES);
     let mut mins = [u32::MAX; 8];
     let mut maxs = [0u32; 8];
@@ -117,6 +128,103 @@ fn block_minmax(block: &[u8]) -> (u32, u32) {
     let min_w = mins.into_iter().min().unwrap_or(0);
     let max_w = maxs.into_iter().max().unwrap_or(0);
     (min_w, max_w)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn block_minmax_avx2(block: &[u8]) -> (u32, u32) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(block.len(), BLOCK_BYTES);
+    unsafe {
+        let ptr = block.as_ptr().cast::<__m256i>();
+        let mut min0 = _mm256_loadu_si256(ptr);
+        let mut min1 = _mm256_loadu_si256(ptr.add(1));
+        let mut min2 = _mm256_loadu_si256(ptr.add(2));
+        let mut min3 = _mm256_loadu_si256(ptr.add(3));
+        let mut max0 = min0;
+        let mut max1 = min1;
+        let mut max2 = min2;
+        let mut max3 = min3;
+        let mut i = 4usize;
+        while i < 32 {
+            let v0 = _mm256_loadu_si256(ptr.add(i));
+            let v1 = _mm256_loadu_si256(ptr.add(i + 1));
+            let v2 = _mm256_loadu_si256(ptr.add(i + 2));
+            let v3 = _mm256_loadu_si256(ptr.add(i + 3));
+            min0 = _mm256_min_epu32(min0, v0);
+            min1 = _mm256_min_epu32(min1, v1);
+            min2 = _mm256_min_epu32(min2, v2);
+            min3 = _mm256_min_epu32(min3, v3);
+            max0 = _mm256_max_epu32(max0, v0);
+            max1 = _mm256_max_epu32(max1, v1);
+            max2 = _mm256_max_epu32(max2, v2);
+            max3 = _mm256_max_epu32(max3, v3);
+            i += 4;
+        }
+        min0 = _mm256_min_epu32(_mm256_min_epu32(min0, min1), _mm256_min_epu32(min2, min3));
+        max0 = _mm256_max_epu32(_mm256_max_epu32(max0, max1), _mm256_max_epu32(max2, max3));
+        let min_128 = _mm_min_epu32(
+            _mm256_castsi256_si128(min0),
+            _mm256_extracti128_si256::<1>(min0),
+        );
+        let min_128 = _mm_min_epu32(min_128, _mm_shuffle_epi32::<0x4E>(min_128));
+        let min_128 = _mm_min_epu32(min_128, _mm_shuffle_epi32::<0xB1>(min_128));
+        let max_128 = _mm_max_epu32(
+            _mm256_castsi256_si128(max0),
+            _mm256_extracti128_si256::<1>(max0),
+        );
+        let max_128 = _mm_max_epu32(max_128, _mm_shuffle_epi32::<0x4E>(max_128));
+        let max_128 = _mm_max_epu32(max_128, _mm_shuffle_epi32::<0xB1>(max_128));
+        (
+            _mm_cvtsi128_si32(min_128) as u32,
+            _mm_cvtsi128_si32(max_128) as u32,
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_range_avx2(
+    src_ptr: *const u8,
+    bases_ptr: *mut u32,
+    b_start: usize,
+    b_end: usize,
+    abort: Option<&AtomicBool>,
+) -> Option<u32> {
+    let mut local_max = 0u32;
+    for b in b_start..b_end {
+        if let Some(flag) = abort
+            && (b - b_start) & 63 == 0
+            && flag.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        // SAFETY: `b * BLOCK_BYTES .. (b + 1) * BLOCK_BYTES` lies inside `src_ptr`,
+        // and `bases_ptr[b]` is exclusively owned by this worker slice.
+        let block = unsafe { std::slice::from_raw_parts(src_ptr.add(b * BLOCK_BYTES), BLOCK_BYTES) };
+        let (min_w, max_w) = unsafe { block_minmax_avx2(block) };
+        let span = max_w - min_w;
+        if span > 0xFFFF {
+            if let Some(flag) = abort {
+                flag.store(true, Ordering::Relaxed);
+            }
+            return None;
+        }
+        unsafe { *bases_ptr.add(b) = min_w };
+        local_max = local_max.max(span);
+    }
+    Some(local_max)
+}
+
+#[inline]
+fn block_minmax(block: &[u8]) -> (u32, u32) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: `has_avx2()` guarantees AVX2 availability on this CPU.
+        return unsafe { block_minmax_avx2(block) };
+    }
+    block_minmax_scalar(block)
 }
 
 /// Analyzes an exact 1 KiB-aligned dirty byte range (`>= MIN_COMPRESS_BYTES`)
@@ -153,29 +261,68 @@ pub(crate) fn analyze_for_upload(bytes: &[u8]) -> Option<PreparedUpload> {
     let mut bases = vec![0u32; blocks];
     let abort = AtomicBool::new(false);
     let max_span = AtomicU32::new(0);
+    let avx2 = has_avx2();
 
     if blocks < 512 {
-        let mut local_max = 0u32;
-        for (b, block) in bytes.chunks_exact(BLOCK_BYTES).enumerate() {
-            let (min_w, max_w) = block_minmax(block);
-            let span = max_w - min_w;
-            if span > 0xFFFF {
-                return None;
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            let local_max = unsafe {
+                scan_range_avx2(bytes.as_ptr(), bases.as_mut_ptr(), 0, blocks, None)?
+            };
+            max_span.store(local_max, Ordering::Relaxed);
+        } else {
+            let mut local_max = 0u32;
+            for (b, block) in bytes.chunks_exact(BLOCK_BYTES).enumerate() {
+                let (min_w, max_w) = block_minmax_scalar(block);
+                let span = max_w - min_w;
+                if span > 0xFFFF {
+                    return None;
+                }
+                bases[b] = min_w;
+                local_max = local_max.max(span);
             }
-            bases[b] = min_w;
-            local_max = local_max.max(span);
+            max_span.store(local_max, Ordering::Relaxed);
         }
-        max_span.store(local_max, Ordering::Relaxed);
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let mut local_max = 0u32;
+            for (b, block) in bytes.chunks_exact(BLOCK_BYTES).enumerate() {
+                let (min_w, max_w) = block_minmax_scalar(block);
+                let span = max_w - min_w;
+                if span > 0xFFFF {
+                    return None;
+                }
+                bases[b] = min_w;
+                local_max = local_max.max(span);
+            }
+            max_span.store(local_max, Ordering::Relaxed);
+        }
     } else {
-        let chunks = blocks.div_ceil(CHUNK_BLOCKS);
+        let chunk_blocks = parallel_chunk_blocks(blocks);
+        let chunks = blocks.div_ceil(chunk_blocks);
         let src_ptr = bytes.as_ptr() as usize;
         let bases_ptr = bases.as_mut_ptr() as usize;
         crate::jobs::each_under(chunks, &|chunk_idx| {
             if abort.load(Ordering::Relaxed) {
                 return;
             }
-            let b_start = chunk_idx * CHUNK_BLOCKS;
-            let b_end = (b_start + CHUNK_BLOCKS).min(blocks);
+            let b_start = chunk_idx * chunk_blocks;
+            let b_end = (b_start + chunk_blocks).min(blocks);
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                if let Some(local_max) = unsafe {
+                    scan_range_avx2(
+                        src_ptr as *const u8,
+                        bases_ptr as *mut u32,
+                        b_start,
+                        b_end,
+                        Some(&abort),
+                    )
+                } {
+                    max_span.fetch_max(local_max, Ordering::Relaxed);
+                }
+                return;
+            }
             let mut local_max = 0u32;
             for b in b_start..b_end {
                 // SAFETY: `b * BLOCK_BYTES .. (b + 1) * BLOCK_BYTES` lies inside `bytes`,
@@ -186,7 +333,7 @@ pub(crate) fn analyze_for_upload(bytes: &[u8]) -> Option<PreparedUpload> {
                         BLOCK_BYTES,
                     )
                 };
-                let (min_w, max_w) = block_minmax(block);
+                let (min_w, max_w) = block_minmax_scalar(block);
                 let span = max_w - min_w;
                 if span > 0xFFFF {
                     abort.store(true, Ordering::Relaxed);
@@ -223,7 +370,7 @@ pub(crate) fn analyze_for_upload(bytes: &[u8]) -> Option<PreparedUpload> {
 }
 
 #[inline]
-unsafe fn pack_block_for8(block: &[u8], base: u32, dst: *mut u8) {
+unsafe fn pack_block_for8_scalar(block: &[u8], base: u32, dst: *mut u8) {
     let mut buf = [0u32; BLOCK_WORDS / 4];
     for (out, pack4) in buf.iter_mut().zip(block.chunks_exact(16)) {
         let d0 = u32::from_le_bytes([pack4[0], pack4[1], pack4[2], pack4[3]]) - base;
@@ -240,7 +387,7 @@ unsafe fn pack_block_for8(block: &[u8], base: u32, dst: *mut u8) {
 }
 
 #[inline]
-unsafe fn pack_block_for16(block: &[u8], base: u32, dst: *mut u8) {
+unsafe fn pack_block_for16_scalar(block: &[u8], base: u32, dst: *mut u8) {
     let mut buf = [0u32; BLOCK_WORDS / 2];
     for (out, pack2) in buf.iter_mut().zip(block.chunks_exact(8)) {
         let d0 = u32::from_le_bytes([pack2[0], pack2[1], pack2[2], pack2[3]]) - base;
@@ -251,6 +398,277 @@ unsafe fn pack_block_for16(block: &[u8], base: u32, dst: *mut u8) {
     unsafe {
         std::ptr::copy_nonoverlapping(buf.as_ptr().cast::<u8>(), dst, BLOCK_WORDS * 2);
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn pack_block_avx2<const STREAM: bool>(
+    src: *const std::arch::x86_64::__m256i,
+    out: *mut std::arch::x86_64::__m256i,
+    base_v: std::arch::x86_64::__m256i,
+    perm8: std::arch::x86_64::__m256i,
+    codec: Codec,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        match codec {
+            Codec::For8 => {
+                for i in 0..8usize {
+                    let s = i * 4;
+                    let d0 = _mm256_sub_epi32(_mm256_loadu_si256(src.add(s)), base_v);
+                    let d1 = _mm256_sub_epi32(_mm256_loadu_si256(src.add(s + 1)), base_v);
+                    let d2 = _mm256_sub_epi32(_mm256_loadu_si256(src.add(s + 2)), base_v);
+                    let d3 = _mm256_sub_epi32(_mm256_loadu_si256(src.add(s + 3)), base_v);
+                    let p01 = _mm256_packus_epi32(d0, d1);
+                    let p23 = _mm256_packus_epi32(d2, d3);
+                    let packed = _mm256_packus_epi16(p01, p23);
+                    let ordered = _mm256_permutevar8x32_epi32(packed, perm8);
+                    if STREAM {
+                        _mm256_stream_si256(out.add(i), ordered);
+                    } else {
+                        _mm256_storeu_si256(out.add(i), ordered);
+                    }
+                }
+            }
+            Codec::For16 => {
+                for i in 0..16usize {
+                    let s = i * 2;
+                    let d0 = _mm256_sub_epi32(_mm256_loadu_si256(src.add(s)), base_v);
+                    let d1 = _mm256_sub_epi32(_mm256_loadu_si256(src.add(s + 1)), base_v);
+                    let packed = _mm256_packus_epi32(d0, d1);
+                    let ordered = _mm256_permute4x64_epi64::<0xD8>(packed);
+                    if STREAM {
+                        _mm256_stream_si256(out.add(i), ordered);
+                    } else {
+                        _mm256_storeu_si256(out.add(i), ordered);
+                    }
+                }
+            }
+            Codec::Raw => unreachable!(),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_range_avx2(
+    src_ptr: *const u8,
+    bases_ptr: *const u32,
+    dst_ptr: *mut u8,
+    codec: Codec,
+    payload_stride: usize,
+    b_start: usize,
+    b_end: usize,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let perm8 = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        for b in b_start..b_end {
+            let base = *bases_ptr.add(b);
+            let base_v = _mm256_set1_epi32(base as i32);
+            let src = src_ptr.add(b * BLOCK_BYTES).cast::<__m256i>();
+            let out = dst_ptr.add(b * payload_stride).cast::<__m256i>();
+            pack_block_avx2::<false>(src, out, base_v, perm8, codec);
+        }
+    }
+}
+
+/// Probes a 1 KiB-aligned dirty byte range (`>= MIN_COMPRESS_BYTES`) and returns
+/// the speculative codec (`For8` or `For16`), or `None` for immediate `Raw` fallback.
+#[inline]
+pub(crate) fn probe_upload_codec(bytes: &[u8]) -> Option<Codec> {
+    let logical_bytes = bytes.len();
+    if logical_bytes < MIN_COMPRESS_BYTES || !logical_bytes.is_multiple_of(BLOCK_BYTES) {
+        return None;
+    }
+    let blocks = logical_bytes / BLOCK_BYTES;
+    let samples = 16usize.min(blocks);
+    let stride = (blocks / samples).max(1);
+    let mut probe_max = 0u32;
+    let mut probe_b = 0usize;
+    while probe_b < blocks {
+        let off = probe_b * BLOCK_BYTES;
+        let block = &bytes[off..off + BLOCK_BYTES];
+        let first = u32::from_le_bytes(block[..4].try_into().unwrap());
+        for word in block[4..16].chunks_exact(4) {
+            if first.abs_diff(u32::from_le_bytes(word.try_into().unwrap())) > 0xFFFF {
+                return None;
+            }
+        }
+        let (min_w, max_w) = block_minmax(block);
+        let span = max_w - min_w;
+        if span > 0xFFFF {
+            return None;
+        }
+        probe_max = probe_max.max(span);
+        probe_b += stride;
+    }
+    Some(if probe_max <= 0xFF {
+        Codec::For8
+    } else {
+        Codec::For16
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fused_range_avx2<const STREAM: bool>(
+    src_ptr: *const u8,
+    dst_bases: *mut u32,
+    dst_payload: *mut u8,
+    codec: Codec,
+    payload_stride: usize,
+    range: std::ops::Range<usize>,
+    abort: &AtomicBool,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let b_start = range.start;
+        let b_end = range.end;
+        let limit = match codec {
+            Codec::For8 => 0xFFu32,
+            Codec::For16 => 0xFFFFu32,
+            Codec::Raw => unreachable!(),
+        };
+        let perm8 = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        // Buffer 16 base words (64 bytes) so WC bursts to `dst_bases` never flush 4-byte partials.
+        let mut bases_buf = [0u32; 16];
+        let mut flush_start = b_start;
+        let mut queued = 0usize;
+
+        for b in b_start..b_end {
+            if (b - b_start) & 63 == 0 && abort.load(Ordering::Relaxed) {
+                return;
+            }
+            let block_ptr = src_ptr.add(b * BLOCK_BYTES);
+            let block = std::slice::from_raw_parts(block_ptr, BLOCK_BYTES);
+            let (min_w, max_w) = block_minmax_avx2(block);
+            if max_w - min_w > limit {
+                abort.store(true, Ordering::Relaxed);
+                return;
+            }
+            bases_buf[queued] = min_w;
+            queued += 1;
+            if queued == 16 {
+                std::ptr::copy_nonoverlapping(
+                    bases_buf.as_ptr(),
+                    dst_bases.add(flush_start),
+                    16,
+                );
+                flush_start += 16;
+                queued = 0;
+            }
+            let base_v = _mm256_set1_epi32(min_w as i32);
+            let src = block_ptr.cast::<__m256i>();
+            let out = dst_payload.add(b * payload_stride).cast::<__m256i>();
+            pack_block_avx2::<STREAM>(src, out, base_v, perm8, codec);
+        }
+        if queued > 0 {
+            std::ptr::copy_nonoverlapping(bases_buf.as_ptr(), dst_bases.add(flush_start), queued);
+        }
+        if STREAM {
+            _mm_sfence();
+        }
+    }
+}
+
+/// Scans `src` and packs bases and deltas into `dst_bases`/`dst_payload` in one pass
+/// under speculative `codec`. Returns `false` if any block exceeds `codec`'s delta limit.
+///
+/// # Safety
+/// - `src.len()` must be a nonzero multiple of `BLOCK_BYTES`.
+/// - `dst_bases` must be valid for `(src.len() / BLOCK_BYTES) * 4` non-overlapping write bytes.
+/// - `dst_payload` must be valid for non-overlapping writes of `codec`'s payload byte size.
+pub(crate) unsafe fn fused_analyze_and_pack(
+    src: &[u8],
+    codec: Codec,
+    dst_bases: *mut u8,
+    dst_payload: *mut u8,
+) -> bool {
+    let blocks = src.len() / BLOCK_BYTES;
+    debug_assert_eq!(src.len(), blocks * BLOCK_BYTES);
+    let payload_stride = match codec {
+        Codec::For8 => BLOCK_WORDS,
+        Codec::For16 => BLOCK_WORDS * 2,
+        Codec::Raw => unreachable!(),
+    };
+    let limit = match codec {
+        Codec::For8 => 0xFFu32,
+        Codec::For16 => 0xFFFFu32,
+        Codec::Raw => unreachable!(),
+    };
+    let abort = AtomicBool::new(false);
+    let avx2 = has_avx2();
+    let chunk_blocks = parallel_chunk_blocks(blocks);
+    let chunks = blocks.div_ceil(chunk_blocks);
+    let src_ptr = src.as_ptr() as usize;
+    let bases_ptr = dst_bases as usize;
+    let payload_ptr = dst_payload as usize;
+
+    let run_chunk = |chunk_idx: usize| {
+        if abort.load(Ordering::Relaxed) {
+            return;
+        }
+        let b_start = chunk_idx * chunk_blocks;
+        let b_end = (b_start + chunk_blocks).min(blocks);
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            // SAFETY: `b_start..b_end` indexes inside validated `src`, `dst_bases`, and `dst_payload`.
+            unsafe {
+                if payload_ptr & 31 == 0 {
+                    fused_range_avx2::<true>(
+                        src_ptr as *const u8,
+                        bases_ptr as *mut u32,
+                        payload_ptr as *mut u8,
+                        codec,
+                        payload_stride,
+                        b_start..b_end,
+                        &abort,
+                    );
+                } else {
+                    fused_range_avx2::<false>(
+                        src_ptr as *const u8,
+                        bases_ptr as *mut u32,
+                        payload_ptr as *mut u8,
+                        codec,
+                        payload_stride,
+                        b_start..b_end,
+                        &abort,
+                    );
+                }
+            }
+            return;
+        }
+        for b in b_start..b_end {
+            // SAFETY: `b` lies within `0..blocks`; destination slices are disjoint per chunk.
+            unsafe {
+                let block = std::slice::from_raw_parts(
+                    (src_ptr as *const u8).add(b * BLOCK_BYTES),
+                    BLOCK_BYTES,
+                );
+                let (min_w, max_w) = block_minmax_scalar(block);
+                if max_w - min_w > limit {
+                    abort.store(true, Ordering::Relaxed);
+                    return;
+                }
+                *(bases_ptr as *mut u32).add(b) = min_w;
+                let dst = (payload_ptr as *mut u8).add(b * payload_stride);
+                match codec {
+                    Codec::For8 => pack_block_for8_scalar(block, min_w, dst),
+                    Codec::For16 => pack_block_for16_scalar(block, min_w, dst),
+                    Codec::Raw => unreachable!(),
+                }
+            }
+        }
+    };
+
+    if blocks < 512 {
+        run_chunk(0);
+    } else {
+        crate::jobs::each_under(chunks, &run_chunk);
+    }
+    !abort.load(Ordering::Relaxed)
 }
 
 /// Packs `prepared.bases` into `dst_bases` and encodes delta `payload` directly
@@ -279,16 +697,32 @@ pub(crate) unsafe fn pack_into_upload(
         Codec::For16 => BLOCK_WORDS * 2,
         Codec::Raw => unreachable!(),
     };
+    let avx2 = has_avx2();
 
     if prepared.blocks < 512 {
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            unsafe {
+                pack_range_avx2(
+                    src.as_ptr(),
+                    prepared.bases.as_ptr(),
+                    dst_payload,
+                    prepared.codec,
+                    payload_stride,
+                    0,
+                    prepared.blocks,
+                );
+            }
+            return;
+        }
         for b in 0..prepared.blocks {
             let block = &src[b * BLOCK_BYTES..(b + 1) * BLOCK_BYTES];
             let base = prepared.bases[b];
             unsafe {
                 let dst = dst_payload.add(b * payload_stride);
                 match prepared.codec {
-                    Codec::For8 => pack_block_for8(block, base, dst),
-                    Codec::For16 => pack_block_for16(block, base, dst),
+                    Codec::For8 => pack_block_for8_scalar(block, base, dst),
+                    Codec::For16 => pack_block_for16_scalar(block, base, dst),
                     Codec::Raw => unreachable!(),
                 }
             }
@@ -296,15 +730,31 @@ pub(crate) unsafe fn pack_into_upload(
         return;
     }
 
-    let chunks = prepared.blocks.div_ceil(CHUNK_BLOCKS);
+    let chunk_blocks = parallel_chunk_blocks(prepared.blocks);
+    let chunks = prepared.blocks.div_ceil(chunk_blocks);
     let src_ptr = src.as_ptr() as usize;
     let bases_ptr = prepared.bases.as_ptr() as usize;
     let dst_ptr = dst_payload as usize;
     let codec = prepared.codec;
     let blocks = prepared.blocks;
     crate::jobs::each_under(chunks, &|chunk_idx| {
-        let b_start = chunk_idx * CHUNK_BLOCKS;
-        let b_end = (b_start + CHUNK_BLOCKS).min(blocks);
+        let b_start = chunk_idx * chunk_blocks;
+        let b_end = (b_start + chunk_blocks).min(blocks);
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            unsafe {
+                pack_range_avx2(
+                    src_ptr as *const u8,
+                    bases_ptr as *const u32,
+                    dst_ptr as *mut u8,
+                    codec,
+                    payload_stride,
+                    b_start,
+                    b_end,
+                );
+            }
+            return;
+        }
         for b in b_start..b_end {
             // SAFETY: each worker handles a disjoint block range inside valid buffers.
             unsafe {
@@ -315,8 +765,8 @@ pub(crate) unsafe fn pack_into_upload(
                 let base = *(bases_ptr as *const u32).add(b);
                 let dst = (dst_ptr as *mut u8).add(b * payload_stride);
                 match codec {
-                    Codec::For8 => pack_block_for8(block, base, dst),
-                    Codec::For16 => pack_block_for16(block, base, dst),
+                    Codec::For8 => pack_block_for8_scalar(block, base, dst),
+                    Codec::For16 => pack_block_for16_scalar(block, base, dst),
                     Codec::Raw => unreachable!(),
                 }
             }
@@ -413,6 +863,7 @@ pub(crate) fn decompress_pipelines(host: &Host) -> Option<&'static DecompressPip
         .as_ref()
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DispatchChunk {
     dst_off: u32,
@@ -421,6 +872,7 @@ struct DispatchChunk {
     blocks: u32,
 }
 
+#[cfg(test)]
 fn plan_dispatch_chunks(
     codec: Codec,
     mut dst_off: u32,
@@ -468,26 +920,33 @@ pub(crate) unsafe fn dispatch_decompress(
     codec: Codec,
     src_gpu: u64,
     dst_gpu: u64,
-    dst_off: u32,
-    bases_off: u32,
-    payload_off: u32,
-    blocks: u32,
+    mut dst_off: u32,
+    mut bases_off: u32,
+    mut payload_off: u32,
+    mut left: u32,
 ) {
-    let pipe = match codec {
-        Codec::For8 => &pipes.for8,
-        Codec::For16 => &pipes.for16,
+    let (pipe, payload_stride) = match codec {
+        Codec::For8 => (&pipes.for8, BLOCK_WORDS as u32),
+        Codec::For16 => (&pipes.for16, (BLOCK_WORDS * 2) as u32),
         Codec::Raw => unreachable!(),
     };
-    let chunks = plan_dispatch_chunks(codec, dst_off, bases_off, payload_off, blocks);
+    const MAX_GROUPS: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     unsafe {
         list.SetComputeRootSignature(&pipe.root);
         list.SetPipelineState(&pipe.pso);
         list.SetComputeRootShaderResourceView(1, src_gpu);
         list.SetComputeRootUnorderedAccessView(2, dst_gpu);
-        for c in chunks {
-            let args = [c.dst_off, c.bases_off, c.payload_off, c.blocks];
+        while left > 0 {
+            let n = left.min(MAX_GROUPS);
+            let args = [dst_off, bases_off, payload_off, n];
             list.SetComputeRoot32BitConstants(0, 4, args.as_ptr().cast(), 0);
-            list.Dispatch(c.blocks, 1, 1);
+            list.Dispatch(n, 1, 1);
+            left -= n;
+            if left > 0 {
+                dst_off += n * BLOCK_BYTES as u32;
+                bases_off += n * 4;
+                payload_off += n * payload_stride;
+            }
         }
     }
 }
@@ -627,6 +1086,45 @@ mod tests {
         let mut wrapped = vec![0u8; 64 << 10];
         wrapped[0..4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         assert!(analyze_for_upload(&wrapped).is_none());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_matches_scalar_minmax_and_pack_for8_for16() {
+        if !has_avx2() {
+            return;
+        }
+        for (span, base, codec, stride) in [
+            (255u32, 0xFFFF_FF00u32, Codec::For8, BLOCK_WORDS),
+            (65_535u32, 0xFFFF_0000u32, Codec::For16, BLOCK_WORDS * 2),
+        ] {
+            let data = make_pattern(600 * BLOCK_BYTES, span, base);
+            let p = analyze_for_upload(&data).expect("eligible");
+            assert_eq!(p.codec, codec);
+            for b in 0..p.blocks {
+                let block = &data[b * BLOCK_BYTES..(b + 1) * BLOCK_BYTES];
+                let scalar_mm = block_minmax_scalar(block);
+                let avx_mm = unsafe { block_minmax_avx2(block) };
+                assert_eq!(avx_mm, scalar_mm, "minmax block {b}");
+                assert_eq!(p.bases[b], scalar_mm.0);
+            }
+            let mut scalar_dst = vec![0u8; p.blocks * stride];
+            let mut avx_dst = vec![0u8; p.blocks * stride];
+            for b in 0..p.blocks {
+                let block = &data[b * BLOCK_BYTES..(b + 1) * BLOCK_BYTES];
+                unsafe {
+                    match codec {
+                        Codec::For8 => pack_block_for8_scalar(block, p.bases[b], scalar_dst.as_mut_ptr().add(b * stride)),
+                        Codec::For16 => pack_block_for16_scalar(block, p.bases[b], scalar_dst.as_mut_ptr().add(b * stride)),
+                        Codec::Raw => unreachable!(),
+                    }
+                }
+            }
+            unsafe {
+                pack_range_avx2(data.as_ptr(), p.bases.as_ptr(), avx_dst.as_mut_ptr(), codec, stride, 0, p.blocks);
+            }
+            assert_eq!(avx_dst, scalar_dst, "packed payload mismatch for {codec:?}");
+        }
     }
 
     #[test]
@@ -1049,5 +1547,121 @@ mod tests {
         println!(
             "SGM_COMPRESSION_BENCH for8_base_us={m8_b:.1} for8_cand_us={m8_c:.1} for8_delta_pct={d8_pct:.2} for16_base_us={m16_b:.1} for16_cand_us={m16_c:.1} for16_delta_pct={d16_pct:.2} control_base_us={mc_b:.1} control_cand_us={mc_c:.1} control_delta_pct={dc_pct:.2} aa0_pct={aa0_pct:.2} aa1_pct={aa1_pct:.2}"
         );
+    }
+
+    #[test]
+    fn fused_matches_twopass_for8_for16() {
+        for (blocks, span, codec) in [
+            (64usize, 240u32, Codec::For8),
+            (64usize, 50_000u32, Codec::For16),
+            (600usize, 250u32, Codec::For8),
+            (600usize, 60_000u32, Codec::For16),
+        ] {
+            let src = make_pattern(blocks * BLOCK_BYTES, span, 0xFFFF_FE00);
+            let prep = analyze_for_upload(&src).expect("compressible");
+            assert_eq!(prep.codec, codec);
+            let mut ref_bases = vec![0u8; prep.bases_bytes];
+            let mut ref_payload = vec![0u8; prep.payload_bytes];
+            unsafe {
+                pack_into_upload(&src, &prep, ref_bases.as_mut_ptr(), ref_payload.as_mut_ptr());
+            }
+
+            #[repr(align(32))]
+            struct Align32<const N: usize>([u8; N]);
+            // Test both 32B-aligned streaming (`_mm256_stream_si256`) and +16B unaligned fallback.
+            let mut fused_buf = vec![0u8; prep.payload_bytes + 64];
+            let mut fused_bases = Align32([0u8; 600 * 4]);
+            for shift in [0usize, 16usize] {
+                let offset = ((32 - (fused_buf.as_ptr() as usize & 31)) & 31) + shift;
+                let dst_payload = unsafe { fused_buf.as_mut_ptr().add(offset) };
+                fused_bases.0.fill(0);
+                let ok = unsafe {
+                    fused_analyze_and_pack(
+                        &src,
+                        codec,
+                        fused_bases.0.as_mut_ptr(),
+                        dst_payload,
+                    )
+                };
+                assert!(ok, "fused failed for blocks={blocks} codec={codec:?} shift={shift}");
+                assert_eq!(&fused_bases.0[..prep.bases_bytes], ref_bases.as_slice());
+                assert_eq!(
+                    unsafe { std::slice::from_raw_parts(dst_payload, prep.payload_bytes) },
+                    ref_payload.as_slice()
+                );
+            }
+        }
+
+        // Verify late delta overflow aborts cleanly without succeeding under For8 or For16.
+        let mut tail_for16 = make_pattern(600 * BLOCK_BYTES, 200, 0x1000);
+        let wide_block = make_pattern(BLOCK_BYTES, 40_000, 0x2000);
+        tail_for16[599 * BLOCK_BYTES..].copy_from_slice(&wide_block);
+        assert_eq!(probe_upload_codec(&tail_for16), Some(Codec::For8));
+        let mut bases = vec![0u8; 600 * 4];
+        let mut payload = vec![0u8; 600 * BLOCK_WORDS * 2];
+        assert!(!unsafe {
+            fused_analyze_and_pack(&tail_for16, Codec::For8, bases.as_mut_ptr(), payload.as_mut_ptr())
+        });
+        assert!(unsafe {
+            fused_analyze_and_pack(&tail_for16, Codec::For16, bases.as_mut_ptr(), payload.as_mut_ptr())
+        });
+    }
+
+    #[test]
+    fn fused_production_fallback_handles_late_for16_and_raw() {
+        let Some(host) = host() else {
+            return;
+        };
+        if decompress_pipelines(host).is_none() {
+            return;
+        }
+        // 4 MiB mostly For8 with a late block requiring For16 upgrade via fallback path.
+        const LEN: usize = 4 << 20;
+        let mut mixed_16 = make_pattern(LEN, 200, 0x1000);
+        let tail_16 = make_pattern(BLOCK_BYTES, 40_000, 0x2000);
+        mixed_16[LEN - BLOCK_BYTES..].copy_from_slice(&tail_16);
+        let sh16 = crate::shadow::test_two_sided(LEN as u64).unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(mixed_16.as_ptr(), sh16.card_data().cast_mut(), LEN);
+        }
+        let d16 = vec![(Arc::clone(&sh16), vec![(0usize, LEN)])];
+        let own16 = crate::host::send::take_with_compression(host, &d16, true).unwrap();
+        assert_eq!(own16.compressed_runs(), 1, "expected For16 upgrade fallback");
+        assert!(own16.upload_bytes() < (LEN as u64 * 55) / 100);
+        let list = host.new_list().unwrap();
+        unsafe { own16.record(host, &list.list, &d16) };
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        crate::host::send::give_back(own16.memory());
+
+        let rb = make_readback(host, LEN as u64);
+        let copy_res = sh16.card_side().unwrap();
+        unsafe { list.list.CopyBufferRegion(&rb, 0, copy_res, 0, LEN as u64) };
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        unsafe {
+            let mut rptr = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut rptr)).unwrap();
+            assert_eq!(
+                std::slice::from_raw_parts(rptr.cast::<u8>(), LEN),
+                mixed_16.as_slice(),
+                "late For16 fallback parity mismatch"
+            );
+            rb.Unmap(0, None);
+        }
+
+        // Same 4 MiB For8 prefix with a late >0xFFFF word pair must cleanly fall back to Raw.
+        let mut mixed_raw = make_pattern(LEN, 200, 0x1000);
+        mixed_raw[LEN - 8..].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+        let sh_raw = crate::shadow::test_two_sided(LEN as u64).unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(mixed_raw.as_ptr(), sh_raw.card_data().cast_mut(), LEN);
+        }
+        let d_raw = vec![(Arc::clone(&sh_raw), vec![(0usize, LEN)])];
+        let own_raw = crate::host::send::take_with_compression(host, &d_raw, true).unwrap();
+        assert_eq!(own_raw.compressed_runs(), 0, "expected Raw fallback on late overflow");
+        crate::host::send::give_back(own_raw.memory());
     }
 }

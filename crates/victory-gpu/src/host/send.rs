@@ -333,12 +333,21 @@ struct CompressedRun {
     codec: crate::compression::Codec,
 }
 
+enum PackPlan {
+    Fused {
+        codec: crate::compression::Codec,
+        bases_bytes: usize,
+        payload_bytes: usize,
+    },
+    Prepared(crate::compression::PreparedUpload),
+}
+
 struct PackJob {
     src_addr: usize,
     src_len: usize,
     bases_off: u32,
     payload_off: u32,
-    prepared: crate::compression::PreparedUpload,
+    plan: PackPlan,
 }
 
 /// Where a submission's bytes are taken to.
@@ -376,110 +385,11 @@ fn take_impl(
 ) -> Option<Own> {
     let began = crate::clock::Instant::now();
     pass(host)?;
-    let mut compression_ready = None;
+    #[cfg_attr(not(test), allow(unused_variables))]
+    let (memory, copies, at) = take_planned(host, dirty, compress, compress)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
-    let mut at = 0u64;
-    let mut copies = Vec::with_capacity(dirty.len());
-    let mut pack_jobs: Vec<PackJob> = Vec::new();
-    for (shadow, ranges) in dirty {
-        let mut runs = Vec::new();
-        let mut compressed = Vec::new();
-        let from = shadow.card_data() as usize;
-        let can_compress_shadow = compress && from != 0 && shadow.card_side().is_some();
-        let shadow_len = if can_compress_shadow { shadow.width() as usize } else { 0 };
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            let prefix = (16 - (a & 15)) & 15;
-            let comp_from = a + prefix;
-            if can_compress_shadow
-                && b <= shadow_len
-                && b >= comp_from + crate::compression::MIN_COMPRESS_BYTES
-                && *compression_ready.get_or_insert_with(|| {
-                    crate::compression::decompress_pipelines(host).is_some()
-                })
-            {
-                let aligned_len = ((b - comp_from) / crate::compression::BLOCK_BYTES)
-                    * crate::compression::BLOCK_BYTES;
-                if comp_from + aligned_len <= u32::MAX as usize {
-                    // SAFETY: `[comp_from, comp_from + aligned_len)` lies strictly
-                    // inside the owned dirty staging span for `shadow` taken for
-                    // this submission (`card_dirty`), with no concurrent writer.
-                    let src_slice = unsafe {
-                        std::slice::from_raw_parts((from + comp_from) as *const u8, aligned_len)
-                    };
-                    if let Some(prepared) = crate::compression::analyze_for_upload(src_slice) {
-                        let prefix_aligned = (prefix as u64).next_multiple_of(16);
-                        let tail = b - (comp_from + aligned_len);
-                        let needed = at + prefix_aligned + prepared.total_aligned_bytes();
-                        if needed <= u32::MAX as u64 {
-                            if prefix > 0 {
-                                runs.push((a, at, prefix));
-                                at += prefix_aligned;
-                            }
-                            let bases_off = at as u32;
-                            at += (prepared.bases_bytes as u64).next_multiple_of(16);
-                            let payload_off = at as u32;
-                            at += (prepared.payload_bytes as u64).next_multiple_of(16);
-                            compressed.push(CompressedRun {
-                                dst_off: comp_from as u32,
-                                bases_off,
-                                payload_off,
-                                blocks: prepared.blocks as u32,
-                                codec: prepared.codec,
-                            });
-                            pack_jobs.push(PackJob {
-                                src_addr: from + comp_from,
-                                src_len: aligned_len,
-                                bases_off,
-                                payload_off,
-                                prepared,
-                            });
-                            if tail > 0 {
-                                runs.push((comp_from + aligned_len, at, tail));
-                                at += (tail as u64).next_multiple_of(16);
-                            }
-                            continue;
-                        }
-                    }
-                }
-                crate::compression::record_stats(crate::compression::Codec::Raw, 0, 0);
-            }
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
-        }
-        let words: usize = ranges
-            .iter()
-            .filter(|r| short(r))
-            .map(|r| (r.1 - r.0) / 4)
-            .sum();
-        copies.push(Copy {
-            runs,
-            compressed,
-            pairs: (at, words as u32),
-        });
-        at += (words as u64 * 8).next_multiple_of(16);
-    }
-    if at == 0 {
-        return None;
-    }
-    let memory = memory(host, at)?;
-    for job in &pack_jobs {
-        // SAFETY: `job.src_addr..+job.src_len` lies within the taken dirty range, and
-        // `bases_off`/`payload_off` reserve disjoint regions in `memory.data`.
-        unsafe {
-            let src_slice =
-                std::slice::from_raw_parts(job.src_addr as *const u8, job.src_len);
-            let dst_bases = (memory.data as *mut u8).add(job.bases_off as usize);
-            let dst_payload = (memory.data as *mut u8).add(job.payload_off as usize);
-            crate::compression::pack_into_upload(src_slice, &job.prepared, dst_bases, dst_payload);
-        }
-        crate::compression::record_stats(
-            job.prepared.codec,
-            job.src_len as u64,
-            (job.prepared.bases_bytes + job.prepared.payload_bytes) as u64,
-        );
-    }
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
@@ -535,6 +445,196 @@ fn take_impl(
         upload_bytes: at,
         copies,
     })
+}
+
+fn take_planned(
+    host: &Host,
+    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    compress: bool,
+    allow_fused: bool,
+) -> Option<(Memory, Vec<Copy>, u64)> {
+    let mut compression_ready = None;
+    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let mut at = 0u64;
+    let mut copies = Vec::with_capacity(dirty.len());
+    let mut pack_jobs: Vec<PackJob> = Vec::new();
+    let mut raw_fallbacks = 0u64;
+    for (shadow, ranges) in dirty {
+        let mut runs = Vec::new();
+        let mut compressed = Vec::new();
+        let from = shadow.card_data() as usize;
+        let can_compress_shadow = compress && from != 0 && shadow.card_side().is_some();
+        let shadow_len = if can_compress_shadow {
+            shadow.width() as usize
+        } else {
+            0
+        };
+        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
+            let prefix = (16 - (a & 15)) & 15;
+            let comp_from = a + prefix;
+            if can_compress_shadow
+                && b <= shadow_len
+                && b >= comp_from + crate::compression::MIN_COMPRESS_BYTES
+                && *compression_ready.get_or_insert_with(|| {
+                    crate::compression::decompress_pipelines(host).is_some()
+                })
+            {
+                let aligned_len = ((b - comp_from) / crate::compression::BLOCK_BYTES)
+                    * crate::compression::BLOCK_BYTES;
+                if comp_from + aligned_len <= u32::MAX as usize {
+                    // SAFETY: `[comp_from, comp_from + aligned_len)` lies strictly
+                    // inside the owned dirty staging span for `shadow` taken for
+                    // this submission (`card_dirty`), with no concurrent writer.
+                    let src_slice = unsafe {
+                        std::slice::from_raw_parts((from + comp_from) as *const u8, aligned_len)
+                    };
+                    let planned = if allow_fused {
+                        crate::compression::probe_upload_codec(src_slice).map(|codec| {
+                            let blocks = aligned_len / crate::compression::BLOCK_BYTES;
+                            let bases_bytes = blocks * 4;
+                            let payload_bytes = match codec {
+                                crate::compression::Codec::For8 => {
+                                    blocks * crate::compression::BLOCK_WORDS
+                                }
+                                crate::compression::Codec::For16 => {
+                                    blocks * (crate::compression::BLOCK_WORDS * 2)
+                                }
+                                crate::compression::Codec::Raw => unreachable!(),
+                            };
+                            (
+                                codec,
+                                blocks,
+                                bases_bytes,
+                                payload_bytes,
+                                PackPlan::Fused {
+                                    codec,
+                                    bases_bytes,
+                                    payload_bytes,
+                                },
+                            )
+                        })
+                    } else {
+                        crate::compression::analyze_for_upload(src_slice).map(|prepared| {
+                            (
+                                prepared.codec,
+                                prepared.blocks,
+                                prepared.bases_bytes,
+                                prepared.payload_bytes,
+                                PackPlan::Prepared(prepared),
+                            )
+                        })
+                    };
+                    if let Some((codec, blocks, bases_bytes, payload_bytes, plan)) = planned {
+                        let align = if allow_fused { 32u64 } else { 16u64 };
+                        let start_at = (at + prefix as u64).next_multiple_of(align);
+                        let bases_aligned = (bases_bytes as u64).next_multiple_of(align);
+                        let payload_aligned = (payload_bytes as u64).next_multiple_of(align);
+                        let tail = b - (comp_from + aligned_len);
+                        let needed = start_at + bases_aligned + payload_aligned;
+                        if needed <= u32::MAX as u64 {
+                            if prefix > 0 {
+                                runs.push((a, at, prefix));
+                            }
+                            let bases_off = start_at as u32;
+                            let payload_off = (start_at + bases_aligned) as u32;
+                            at = needed;
+                            compressed.push(CompressedRun {
+                                dst_off: comp_from as u32,
+                                bases_off,
+                                payload_off,
+                                blocks: blocks as u32,
+                                codec,
+                            });
+                            pack_jobs.push(PackJob {
+                                src_addr: from + comp_from,
+                                src_len: aligned_len,
+                                bases_off,
+                                payload_off,
+                                plan,
+                            });
+                            if tail > 0 {
+                                runs.push((comp_from + aligned_len, at, tail));
+                                at += (tail as u64).next_multiple_of(16);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                raw_fallbacks += 1;
+            }
+            runs.push((a, at, b - a));
+            at += ((b - a) as u64).next_multiple_of(16);
+        }
+        let words: usize = ranges
+            .iter()
+            .filter(|r| short(r))
+            .map(|r| (r.1 - r.0) / 4)
+            .sum();
+        copies.push(Copy {
+            runs,
+            compressed,
+            pairs: (at, words as u32),
+        });
+        at += (words as u64 * 8).next_multiple_of(16);
+    }
+    if at == 0 {
+        if raw_fallbacks > 0 {
+            crate::compression::record_raw_fallbacks(raw_fallbacks);
+        }
+        return None;
+    }
+    let memory = memory(host, at)?;
+    for job in &pack_jobs {
+        // SAFETY: `job.src_addr..+job.src_len` lies within the taken dirty range, and
+        // `bases_off`/`payload_off` reserve disjoint regions in `memory.data`.
+        unsafe {
+            let src_slice =
+                std::slice::from_raw_parts(job.src_addr as *const u8, job.src_len);
+            let dst_bases = (memory.data as *mut u8).add(job.bases_off as usize);
+            let dst_payload = (memory.data as *mut u8).add(job.payload_off as usize);
+            match &job.plan {
+                PackPlan::Fused { codec, .. } => {
+                    if !crate::compression::fused_analyze_and_pack(
+                        src_slice,
+                        *codec,
+                        dst_bases,
+                        dst_payload,
+                    ) {
+                        // A non-probed block exceeded `codec`'s delta range; recycle
+                        // this unused staging buffer and fall back to exact two-pass.
+                        give_back(memory);
+                        return take_planned(host, dirty, compress, false);
+                    }
+                }
+                PackPlan::Prepared(prepared) => {
+                    crate::compression::pack_into_upload(
+                        src_slice,
+                        prepared,
+                        dst_bases,
+                        dst_payload,
+                    );
+                }
+            }
+        }
+    }
+    if raw_fallbacks > 0 {
+        crate::compression::record_raw_fallbacks(raw_fallbacks);
+    }
+    for job in &pack_jobs {
+        let (codec, bytes) = match &job.plan {
+            PackPlan::Fused {
+                codec,
+                bases_bytes,
+                payload_bytes,
+            } => (*codec, (bases_bytes + payload_bytes) as u64),
+            PackPlan::Prepared(prepared) => (
+                prepared.codec,
+                (prepared.bases_bytes + prepared.payload_bytes) as u64,
+            ),
+        };
+        crate::compression::record_stats(codec, job.src_len as u64, bytes);
+    }
+    Some((memory, copies, at))
 }
 
 impl Own {
