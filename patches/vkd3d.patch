@@ -1576,3 +1576,26 @@ index 26b09c1..0ef08ee 100644
      uint32_t device_has_dgc_templates;
  
      struct vkd3d_device_swapchain_info swapchain_info;
+diff --git a/libs/vkd3d-common/platform.c b/libs/vkd3d-common/platform.c
+--- a/libs/vkd3d-common/platform.c
++++ b/libs/vkd3d-common/platform.c
+@@ -301,3 +301,3 @@
+     if (FAILED(PathCchCombineEx(path, ARRAY_SIZE(path), exe_path,
+-            L"..\\..\\..\\Engine\\Binaries\\Win64\\CrashReportClient.exe", PATHCCH_NONE)))
++            L"..\\..\\..\\Engine\\Binaries\\Win64\\CrashReportClient.exe", 0)))
+         return VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN;
+@@ -307,3 +307,3 @@
+     if (FAILED(PathCchCombineEx(path, ARRAY_SIZE(path), exe_path,
+-            L"..\\..\\..\\Engine\\Binaries\\Win64\\UnrealCEFSubProcess.exe", PATHCCH_NONE)))
++            L"..\\..\\..\\Engine\\Binaries\\Win64\\UnrealCEFSubProcess.exe", 0)))
+         return VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN;
+@@ -340,3 +340,3 @@
+     if (FAILED(PathCchCombineEx(path, ARRAY_SIZE(path), exe_path,
+-            L"re_chunk_000.pak", PATHCCH_NONE)))
++            L"re_chunk_000.pak", 0)))
+         return engine_class;
+@@ -350,3 +350,3 @@
+     if (FAILED(PathCchCombineEx(path, ARRAY_SIZE(path), exe_path,
+-            L"..\\..\\Content\\Paks", PATHCCH_NONE)))
++            L"..\\..\\Content\\Paks", 0)))
+         return VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN;
