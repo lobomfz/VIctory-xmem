@@ -914,12 +914,12 @@ index 6abb751..105ff5b 100644
 -         flush_bits |= AC_BARRIER_INV_L2;
 +      if (!image_is_coherent &&
 +          (!image || !non_renderable || (image->vk.usage & VK_IMAGE_USAGE_2_STORAGE_BIT_KHR))) {
-+         if (is_buffer && radv_lazy_l2_writeback() &&
++         if (is_buffer && !pdev->info.cp_sdma_ge_use_system_memory_scope && radv_lazy_l2_writeback() &&
 +             (can_skip_buffer_l2_flushes(device) || radv_l2_lazy_noncoherent(device))) {
 +            cmd_buffer->state.l2_buf_wb_pending = true;
 +            if (radv_l2_lazy_noncoherent(device))
 +               radv_l2_kept_count(0);
-+         } else if (!image && radv_lazy_l2_writeback() &&
++         } else if (!image && !pdev->info.cp_sdma_ge_use_system_memory_scope && radv_lazy_l2_writeback() &&
 +             (can_skip_buffer_l2_flushes(device) || radv_l2_lazy_noncoherent(device))) {
 +            cmd_buffer->state.l2_wb_pending = true;
 +            if (radv_l2_lazy_noncoherent(device))
