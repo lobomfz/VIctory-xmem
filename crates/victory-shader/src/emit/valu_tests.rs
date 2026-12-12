@@ -1577,6 +1577,28 @@ fn signed_64_bit_operands_sign_extend_their_literal() {
 }
 
 #[test]
+fn inline_float_in_a_64_bit_operand_uses_double_bits() {
+    for (code, expected) in [(242, [0, 0x3ff0_0000]), (248, [0x6dc9_c882, 0x3fc4_5f30])] {
+        // v_lshlrev_b64 v[6:7], 0, inline constant.
+        let [shift_lo, shift_hi] = vop3(0x2ff, 6, 128, u16::from(code), 0);
+        for (reg, expected) in (6..=7).zip(expected) {
+            let scalar = [sop1(0x04, 6, code), vop1(0x001, 0, sgpr(reg))];
+            let vector = [shift_lo, shift_hi, vop1(0x001, 0, vgpr(reg))];
+            for (name, body) in [("s_mov_b64", &scalar[..]), ("v_lshlrev_b64", &vector[..])] {
+                let shader = build_valu_cs(body);
+                run_cases(&shader, &[[0; 4]], |backend, _, _, got| {
+                    assert_eq!(
+                        got, expected,
+                        "{backend}: {name} inline {code} dword {}",
+                        reg - 6,
+                    );
+                });
+            }
+        }
+    }
+}
+
+#[test]
 fn bfe_signed_and_unsigned_match_rdna2() {
     // v_bfe_i32 v0, v1, v2, v3 (VOP3 opcode 0x149)
     let v_signed = build_valu_cs(&vop3(0x149, 0, vgpr(1), vgpr(2), vgpr(3)));

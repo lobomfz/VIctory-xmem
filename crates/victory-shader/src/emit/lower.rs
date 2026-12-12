@@ -673,6 +673,27 @@ fn inline_f16(c: u8) -> u32 {
     ][usize::from(c - 240)]
 }
 
+/// Inline constants read through a 64-bit operand. GFX10 sign-extends the
+/// integers and supplies binary64 bits for the floating-point encodings.
+fn inline64(code: u8) -> Option<u64> {
+    const FLOATS: [u64; 9] = [
+        0x3fe0_0000_0000_0000, // 0.5
+        0xbfe0_0000_0000_0000, // -0.5
+        0x3ff0_0000_0000_0000, // 1.0
+        0xbff0_0000_0000_0000, // -1.0
+        0x4000_0000_0000_0000, // 2.0
+        0xc000_0000_0000_0000, // -2.0
+        0x4010_0000_0000_0000, // 4.0
+        0xc010_0000_0000_0000, // -4.0
+        0x3fc4_5f30_6dc9_c882, // 1/(2 pi), as encoded by the hardware
+    ];
+    match code {
+        128..=208 => crate::resource::inline(code).map(|bits| i64::from(bits as i32) as u64),
+        240..=248 => Some(FLOATS[usize::from(code - 240)]),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Numeric {
     Unorm,
@@ -10233,21 +10254,24 @@ impl<'a> Lower<'a> {
             l.operand(inst, op)
         };
         let sext16 = |l: &mut Self| l.s.m.i32(i32::from(imm.unwrap_or(0) as i16) as u32);
-        // Dword `h` of 64-bit source `k` (inline constants sign-extend).
+        // Dword `h` of 64-bit source `k`.
         let half = |l: &mut Self, k: usize, h: u8| -> Result<V, Why> {
             match src.get(k) {
-                Some(op) if h == 1 && wide_form.is_some() => {
-                    l.upper_compared(inst, op, src.get(k ^ 1))
-                }
+                // A widened ballot operation still reads its original low operand.
+                Some(op) if wide_form.is_some() => match h {
+                    0 => l.operand(inst, op),
+                    _ => l.upper_compared(inst, op, src.get(k ^ 1)),
+                },
                 Some(&Operand::Scalar { code, .. }) if code != NULL => {
                     let v = inst.read(Reg::S(code + h)).ok_or("an unread operand")?;
                     l.i32_of(v)
                 }
+                Some(op @ Operand::Const(code)) => match inline64(*code) {
+                    Some(bits) => Ok(l.s.m.i32((bits >> (32 * u32::from(h))) as u32)),
+                    None if h == 0 => l.operand(inst, op),
+                    None => Err("a special operand"),
+                },
                 Some(op) if h == 0 => l.operand(inst, op),
-                Some(Operand::Const(k)) => {
-                    let x = crate::resource::inline(*k).ok_or("a special operand")?;
-                    Ok(l.s.m.i32(if (x as i32) < 0 { u32::MAX } else { 0 }))
-                }
                 // Of a signed operand, a literal sign-extends too.
                 Some(&Operand::Literal(x)) if name.ends_with("_i64") => {
                     Ok(l.s.m.i32(if (x as i32) < 0 { u32::MAX } else { 0 }))
@@ -15764,7 +15788,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A 64-bit source (a register pair; inline constants sign-extend).
+    /// A 64-bit source, including the operand-width inline constants.
     fn src64(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -15786,9 +15810,9 @@ impl<'a> Lower<'a> {
             Operand::Scalar { code, .. } if code != NULL => {
                 pair(self, Reg::S(code), Reg::S(code + 1))
             }
-            Operand::Const(k @ 128..=208) => {
-                let x = crate::resource::inline(k).ok_or("a special operand")?;
-                Ok(self.s.m.int_const(i64t, i64::from(x as i32)))
+            Operand::Const(code @ (128..=208 | 240..=248)) => {
+                let bits = inline64(code).ok_or("a special operand")?;
+                Ok(self.s.m.int_const(i64t, bits as i64))
             }
             // A signed 64-bit operand sign-extends its 32-bit literal, as
             // the hardware does (LLVM's AMDGPU operand rules).
@@ -15824,24 +15848,8 @@ impl<'a> Lower<'a> {
             Operand::Scalar { code, .. } if code != NULL => {
                 pair(self, Reg::S(code), Reg::S(code + 1))?
             }
-            Operand::Const(code @ 128..=208) => {
-                let lo = crate::resource::inline(code).ok_or("an inline integer operand")?;
-                let hi = (lo as i32 >> 31) as u32;
-                (self.s.m.i32(lo), self.s.m.i32(hi))
-            }
-            Operand::Const(c @ 240..=248) => {
-                const INLINE_F64: [f64; 9] = [
-                    0.5,
-                    -0.5,
-                    1.0,
-                    -1.0,
-                    2.0,
-                    -2.0,
-                    4.0,
-                    -4.0,
-                    1.0 / std::f64::consts::TAU,
-                ];
-                let bits = INLINE_F64[(c - 240) as usize].to_bits();
+            Operand::Const(code @ (128..=208 | 240..=248)) => {
+                let bits = inline64(code).ok_or("a 64-bit float operand")?;
                 (self.s.m.i32(bits as u32), self.s.m.i32((bits >> 32) as u32))
             }
             // GFX10 places a 32-bit literal in the high 32 bits of a 64-bit float operand.
