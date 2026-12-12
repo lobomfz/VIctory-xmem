@@ -1264,6 +1264,71 @@ fn v_cvt_pk_u16_u32_and_i16_i32_saturate_each_half() {
 }
 
 #[test]
+fn half_integer_add_selects_a_word_of_a_dword_inline_float() {
+    const INLINE_ONE: u16 = 242;
+    const V_ADD_NC_U16: u16 = 0x303;
+
+    // The integer operation sees 0x3f800000 for inline 1.0.
+    for (selector, expected) in [(0, 3), (1 << 11, 0x3f83)] {
+        let [lo, hi] = vop3(V_ADD_NC_U16, 0, INLINE_ONE, vgpr(1), 0);
+        let shader = build_valu_cs(&[lo | selector, hi]);
+        run_cases(&shader, &[[3, 0, 0, 0]], |backend, _, _, actual| {
+            assert_eq!(
+                actual, expected,
+                "{backend}: integer add with selector {selector:#x}"
+            );
+            eprintln!("{backend}: verified half operand {actual:#x}");
+        });
+    }
+
+    // An f16 operation sees 0x3c00 in the low word.
+    let shader = build_valu_cs(&vop3(0x132, 0, INLINE_ONE, vgpr(1), 0));
+    run_cases(&shader, &[[0x3c00, 0, 0, 0]], |backend, _, _, actual| {
+        assert_eq!(actual, 0x4000, "{backend}: f16 add of 1.0 and 1.0");
+        eprintln!("{backend}: verified half operand {actual:#x}");
+    });
+}
+
+#[test]
+fn half_integer_conversion_uses_the_low_word_of_a_dword_inline_float() {
+    const INLINE_ONE: u16 = 242;
+    const V_CVT_F16_U16: u16 = 0x050;
+    const V_CVT_F16_I16: u16 = 0x051;
+
+    for op in [V_CVT_F16_U16, V_CVT_F16_I16] {
+        let shader = build_valu_cs(&[vop1(op, 0, INLINE_ONE)]);
+        run_cases(&shader, &[[0; 4]], |backend, _, _, actual| {
+            assert_eq!(
+                actual, 0,
+                "{backend}: conversion {op:#x} sees a zero low word"
+            );
+            eprintln!("{backend}: verified half operand {actual:#x}");
+        });
+    }
+}
+
+#[test]
+fn half_integer_compare_selects_a_word_of_a_dword_inline_float() {
+    const INLINE_ONE: u16 = 242;
+    const V_CMP_EQ_U16: u16 = 0x0aa;
+
+    for (selector, matching) in [(0, 0), (1 << 11, 0x3f80)] {
+        let [lo, hi] = vop3(V_CMP_EQ_U16, 6, INLINE_ONE, vgpr(1), 0);
+        let [select_lo, select_hi] = vop3(0x101, 0, 128, 129, sgpr(6));
+        let shader = build_valu_cs(&[lo | selector, hi, select_lo, select_hi]);
+        let inputs = [[matching, 0, 0, 0], [matching ^ 1, 0, 0, 0]];
+        run_cases(&shader, &inputs, |backend, index, _, actual| {
+            assert_eq!(
+                actual,
+                u32::from(index == 0),
+                "{backend}: integer compare with selector {selector:#x}"
+            );
+            eprintln!("{backend}: verified half operand {actual:#x}");
+        });
+    }
+}
+
+#[test]
 fn v_cvt_f16_u16_and_i16_widen_the_integer_first() {
     // v_mov_b32 v0, 0; v_cvt_f16_u16 / v_cvt_f16_i16 v0, v1 (VOP1 0x050 / 0x051).
     // Only integers f16 holds exactly: how the others round is the narrowing's
