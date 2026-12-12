@@ -113,4 +113,6 @@
 //! by default in `bitcode/opt`, and static upper-bound SGPR loop proof in `counted`.
 //! 20: Unreachable CFG blocks pruned before SSA (old-main `31e7e781`, with
 //! `ccfd8463`; there the bump was `64ced94c`, TRANSLATOR_VERSION 20 to 21).
-pub const FORK_TRANSLATOR_REVISION: u32 = 20;
+//! 21: Look up a buffer view's stride and format after a scalar selection
+//! or control-flow join of heap or table descriptors.
+pub const FORK_TRANSLATOR_REVISION: u32 = 21;
