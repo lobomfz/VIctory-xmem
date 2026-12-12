@@ -290,6 +290,9 @@ fn build() -> [u8; 32] {
         // Default-on Stage 2 switches: named only when disabled so default keys stay concise.
         if !victory_shader::emit::lds_bounds_on() {
             bytes.extend_from_slice(b"VICTORY_LDS_BOUNDS=0\0");
+            if victory_shader::emit::guard_idle_lds_reads() {
+                bytes.extend_from_slice(b"idle LDS read address v1\0");
+            }
         }
         if !victory_shader::emit::hdr_clamp_on() {
             bytes.extend_from_slice(b"VICTORY_HDR_CLAMP=0\0");

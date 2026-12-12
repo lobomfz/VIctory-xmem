@@ -8554,6 +8554,11 @@ impl<'a> Lower<'a> {
         } else {
             0
         };
+        let read_guard = if name.starts_with("ds_read") && super::guard_idle_lds_reads() {
+            guard
+        } else {
+            None
+        };
         let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
@@ -8562,6 +8567,13 @@ impl<'a> Lower<'a> {
             let index = l.s.m.bin(c, Bin::LShr, at, two);
             let lds = l.s.lds();
             if limit == 0 {
+                let index = if let Some(active) = read_guard {
+                    // Inactive lanes keep their destination but still reach the load.
+                    let zero = l.s.m.i32(0);
+                    l.s.m.select(c, active, index, zero)
+                } else {
+                    index
+                };
                 return (l.s.m.element(c, lds, index), None);
             }
             let end = l.s.m.i32(limit);
