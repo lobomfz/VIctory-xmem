@@ -792,6 +792,71 @@ pub fn emit_with_retries(
     }
 }
 
+/// A numeric assignment behind EXECZ is defined once per guest wave. Find
+/// straight-line arms whose scalar result is read after the EXEC restore.
+fn scalar_execz_splits(p: &ir::Program, st: &structure::Structured) -> Vec<usize> {
+    use crate::gfx10::{Fields, Operand};
+    use crate::ir::{EXEC, Exit, Reg};
+
+    let splits: Vec<_> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(guard, block)| {
+            let Exit::Branch { taken, not_taken } = block.exit else {
+                return None;
+            };
+            if !block.insts.last().is_some_and(|inst| inst.name() == "s_cbranch_execz")
+                || st.wave_any.get(guard).copied().flatten().is_none()
+            {
+                return None;
+            }
+            let arm = &p.blocks[not_taken];
+            if arm.preds != [guard] || arm.exit != Exit::Jump(taken) {
+                return None;
+            }
+            let join = &p.blocks[taken];
+            let edge = join.preds.iter().position(|&pred| pred == not_taken)?;
+            let restore = join.insts.first()?;
+            if !matches!(restore.name(), "s_mov_b32" | "s_mov_b64" | "s_or_b32" | "s_or_b64")
+                || restore.write(Reg::S(EXEC)).is_none()
+            {
+                return None;
+            }
+            join.phis
+                .iter()
+                .any(|phi| {
+                    let Reg::S(reg @ 0..=105) = phi.reg else {
+                        return false;
+                    };
+                    !st.masks.contains_key(&phi.value)
+                        && !st.highs.contains_key(&phi.value)
+                        && arm.insts.iter().any(|inst| {
+                            matches!(inst.fields, Fields::Sop { .. })
+                                && inst.write(phi.reg) == Some(phi.args[edge])
+                        })
+                        && join.insts[1..].iter().any(|inst| {
+                            let Fields::Valu(valu) = &inst.fields else {
+                                return false;
+                            };
+                            inst.read(phi.reg) == Some(phi.value)
+                                && valu.src.iter().any(|operand| {
+                                    matches!(operand, Operand::Scalar { code, .. } if *code == reg)
+                                })
+                        })
+                })
+                .then_some(guard)
+        })
+        .collect();
+
+    // Keep the existing lowering for programs that need a group barrier.
+    // Different guest waves can select different arms.
+    if !splits.is_empty() && p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier") {
+        return Vec::new();
+    }
+    splits
+}
+
 /// Emits a program whose earlier stages already ran.
 pub(crate) fn emit(
     c: &Container,
@@ -804,6 +869,17 @@ pub(crate) fn emit(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     if native.stage == HwStage::Cs {
+        let scalar_joins = scalar_execz_splits(p, st);
+        if !scalar_joins.is_empty() {
+            let halves = native.wave64 && lower::host_max_wave() == 32;
+            let why = crate::envs::var_os("VICTORY_WAVE_WHY").is_some();
+            if let Ok((shader, wave)) = widen(c, native, p, &scalar_joins, why)
+                && !(halves && wave == Some(64))
+            {
+                return Ok(shader);
+            }
+            lower::take_needs();
+        }
         let splits = lower::lane_op_splits(p, st).unwrap_or_default();
         if !splits.is_empty() {
             let why = crate::envs::var_os("VICTORY_WAVE_WHY").is_some();

@@ -2192,3 +2192,55 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+#[test]
+fn execz_numeric_scalar_join_preserves_the_guest_wave_value() {
+    // A single selected lane sets s16. After restoring EXEC, every lane in
+    // that console wave observes the same value; the other wave still sees 1.
+    let mut words = vec![
+        sop1(0x03, 16, k(1)),
+        vopc(0xc2, 0, 0), // v_cmp_eq_u32 vcc, s0, v0
+        sop1(0x24, 20, VCC),
+        sopp(0x08, 1),
+        sop1(0x03, 16, k(2)),
+        sop1(0x04, EXEC, 20),
+        vop1(1, 5, 16),
+    ];
+    words.extend(stores([5; 4]));
+    let native = native_of(&words, true, 128);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let container = crate::Container {
+        digest: [0; 16],
+        version: (0, 0),
+        parts: Vec::new(),
+        bytes: &[],
+    };
+
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let Some((64, _)) = host.translation_caps() else {
+        eprintln!("no 64-lane hardware device; not run");
+        return;
+    };
+    let previous = lower::TEST_HOST_WAVE.replace(Some(64));
+    let shader = super::emit(&container, &native, &p, &st, &io, &res);
+    lower::TEST_HOST_WAVE.set(previous);
+    let shader = shader.unwrap();
+    for selected in [0u32, 32, 64, 255] {
+        let lanes = run_lanes(&shader, [selected, 0, 0, 0], 128 * 4)
+            .expect("the hardware adapter must accept the scalar fixture");
+        for (lane, words) in lanes.chunks_exact(4).enumerate() {
+            let expected = 1 + u32::from(lane as u32 / 64 == selected / 64);
+            assert_eq!(words, [expected; 4], "selected lane {selected}, read lane {lane}");
+        }
+    }
+    eprintln!("EXECZ scalar lanes verified on {}", host.adapter_name().unwrap_or_default());
+}
