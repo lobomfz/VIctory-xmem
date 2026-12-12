@@ -286,7 +286,14 @@ fn resident_local_allocation_and_generation_reads_exact() {
     drop(raw);
 
     let after_raw = host.video_memory_groups();
+    // This isolated consumer owns all possible accesses to its source.
+    let mut owner = super::resident_policy::Owner::new(super::resident_policy::AccessContract {
+        specialized_only: true,
+        ..Default::default()
+    });
+    let old_ticket = owner.begin().unwrap();
     let old = upload(host, 1, &bytes, true).unwrap();
+    assert!(owner.publish(&old_ticket, Arc::clone(&old)).is_ok());
     let compressed_usage = host.video_memory_groups();
     // Driver-reported usage is diagnostic: query timing and allocator caches
     // may obscure deltas, so do not equate these with allocation requirements.
@@ -296,9 +303,14 @@ fn resident_local_allocation_and_generation_reads_exact() {
     for first in (0..old.layout.logical / 4).step_by(WINDOW_BYTES / 4) {
         check_window(host, &old, &reader8, &scratch, &rb, &bytes, first, (WINDOW_BYTES / 4) as u32, 1);
     }
-    let old_lease = Arc::clone(&old);
+    let old_lease = owner.lease(&old_ticket).unwrap();
+    owner.invalidate();
+    assert!(owner.lease(&old_ticket).is_none());
+    let next_ticket = owner.begin().unwrap();
     let next_bytes = pattern(MAX_LOGICAL, 65535, 0xFFFF0000);
     let next = upload(host, 2, &next_bytes, true).unwrap();
+    assert!(owner.publish(&old_ticket, Arc::clone(&old)).is_err());
+    assert!(owner.publish(&next_ticket, Arc::clone(&next)).is_ok());
     assert_eq!(next.layout.codec, Codec::For16);
     assert!(next.allocation * 100 < raw_allocation * 60);
     for first in (0..next.layout.logical / 4).step_by(WINDOW_BYTES / 4) {
@@ -342,6 +354,9 @@ fn resident_local_allocation_and_generation_reads_exact() {
         x ^= x << 13; x ^= x >> 17; x ^= x << 5;
         w.copy_from_slice(&x.to_le_bytes());
     }
+    owner.require_raw();
+    assert!(owner.lease(&next_ticket).is_none());
+    assert!(owner.begin().is_none());
     let fallback = upload(host, 3, &random, true).unwrap();
     assert_eq!(fallback.layout.codec, Codec::Raw);
     check_window(host, &fallback, &raw_reader, &scratch, &rb, &random, 0, (WINDOW_BYTES / 4) as u32, 1);
