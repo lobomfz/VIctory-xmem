@@ -1408,6 +1408,55 @@ fn v_fmac_f32_takes_the_accumulator_modifiers() {
     }
 }
 
+fn check_signed_scalar_scc(
+    name: &str,
+    instruction: u32,
+    expected: impl Fn(i32, i32) -> bool,
+) {
+    let shader = build_valu_cs(&[
+        instruction,
+        sop2(0x0A, 7, 129, 128), // s_cselect_b32 s7, 1, 0
+        vop1(0x001, 0, sgpr(7)),
+    ]);
+    let cases = [
+        [i32::MAX as u32, 1, 0, 0],
+        [i32::MIN as u32, (-1i32) as u32, 0, 0],
+        [i32::MIN as u32, 1, 0, 0],
+        [i32::MAX as u32, (-1i32) as u32, 0, 0],
+        [(-1i32) as u32, 1, 0, 0],
+        [0, i32::MIN as u32, 0, 0],
+    ];
+    run_cases(&shader, &cases, |backend, _, [a, b, _, _], actual| {
+        let (a, b) = (a as i32, b as i32);
+        let want = u32::from(expected(a, b));
+        assert_eq!(actual, want, "{backend}: {name} with {a}, {b}");
+        eprintln!("{backend}: verified signed scalar SCC for {name} with {a}, {b}");
+    });
+}
+
+#[test]
+fn signed_scalar_scc_add() {
+    check_signed_scalar_scc("s_add_i32", sop2(0x02, 6, 0, 1), |a, b| {
+        a.overflowing_add(b).1
+    });
+}
+
+#[test]
+fn signed_scalar_scc_sub() {
+    check_signed_scalar_scc("s_sub_i32", sop2(0x03, 6, 0, 1), |a, b| {
+        a.overflowing_sub(b).1
+    });
+}
+
+#[test]
+fn signed_scalar_scc_addk() {
+    for imm in [i16::MIN, i16::MAX] {
+        check_signed_scalar_scc("s_addk_i32", sopk(0x0F, 0, imm as u16), |a, _| {
+            a.overflowing_add(i32::from(imm)).1
+        });
+    }
+}
+
 #[test]
 fn s_cmpk_compares_against_the_extended_immediate() {
     // s_cmpk_<cond>_<type> s0, imm; s_cselect_b32 s6, 1, 0 (SOP2 0x0a, on SCC);
