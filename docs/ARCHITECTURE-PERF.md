@@ -6632,3 +6632,32 @@ Audited all 12 open PRs from `@nightvertex` (`#1060`–`#1071`, originally based
 
 
 
+
+## Linux 16 GiB Host Tuning: Transparent Huge Pages (`defrag=never`)
+
+- **Problem on 16 GiB Linux hosts:** Under the default Linux Transparent Huge Page compaction mode (`/sys/kernel/mm/transparent_hugepage/defrag=madvise`), allocations that request `MADV_HUGEPAGE` (including Wine/Proton and Mesa/RADV large anonymous arenas) can stall synchronously inside kernel memory compaction and direct page reclaim (`pgscan_direct`) once system RAM becomes fragmented during streaming or long sessions.
+- **Host-side mitigation (launch-only, zero code changes):** Set `/sys/kernel/mm/transparent_hugepage/defrag` to `never` only while the game runs and restore the original setting (typically `madvise`) on exit via a shell `trap`, keeping `/sys/kernel/mm/transparent_hugepage/enabled` untouched so background hugepage allocations remain available without synchronous foreground stalls.
+- **Measured impact (`Ryzen 5 7640U / 16 GiB RAM / RX 7600M XT 8 GB Linux`):**
+  - **Open-world gameplay:** **`+2.09%` to `+2.46%`** average FPS and **`+14%`** 1% low FPS vs. `defrag=madvise`.
+  - **Fragmented-RAM heavy storm load:** **`+16.71%`** base FPS and **`-75%`** direct page-reclaim (`pgscan_direct`) stalls vs. `defrag=madvise`.
+- **Reversible launch-only wrapper:**
+
+```sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+THP_DEFRAG="/sys/kernel/mm/transparent_hugepage/defrag"
+ORIG_DEFRAG="$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$THP_DEFRAG")"
+
+restore_thp_defrag() {
+  if [[ -n "${ORIG_DEFRAG:-}" ]]; then
+    printf '%s\n' "$ORIG_DEFRAG" | sudo tee "$THP_DEFRAG" >/dev/null || true
+  fi
+}
+trap restore_thp_defrag EXIT INT TERM
+
+# Disable synchronous THP compaction for this session only
+# (leaves /sys/kernel/mm/transparent_hugepage/enabled untouched).
+printf 'never\n' | sudo tee "$THP_DEFRAG" >/dev/null
+./run.sh play "$@"
+```
